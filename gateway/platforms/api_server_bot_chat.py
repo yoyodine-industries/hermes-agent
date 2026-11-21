@@ -105,7 +105,7 @@ def _refusal(authority, tip, exc):
         budget = f'the {klass} cap' + (f' of {int(cap)}' if isinstance(cap, int) else '')
         facts = f'{budget} is full' + (f' ({measured})' if measured else '')
         return reason, (f'Bot Chat admission refused: queue_full ({facts}); nothing was admitted - '
-                        f'safe to resend in {float(wait):.0f}s')
+                        f'safe to resend in {float(wait):.0f}s (retry after that wait)')
     return reason, f'Bot Chat admission refused: {reason}'
 
 
