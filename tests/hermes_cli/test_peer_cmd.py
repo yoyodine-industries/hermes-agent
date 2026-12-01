@@ -805,6 +805,92 @@ def test_a_no_peer_refusal_files_one_card_on_the_ops_board(monkeypatch, capsys):
     assert "Reported:" in err and "t_card1234" in err
 
 
+# ── a no-peer refusal must NAME THE FIX (measured 2026-12-01) ─────────────────
+#
+# `hermes peer dm default` passed the PROFILE id where the registry name is the HOST. The
+# refusal was correct and was reported, but it named no correction: the reader saw an unknown
+# name and nothing about '<peer>/<profile>'. The message now carries the fix, and the token is
+# NEVER resolved - a guessed host could deliver to the wrong place.
+
+
+@pytest.fixture
+def profile_farm(tmp_path, monkeypatch):
+    """A root ~/.hermes with one identity-marked profile, and HERMES_HOME pointing at it."""
+    root = tmp_path / ".hermes"
+    profile = root / "profiles" / "platform-stl"
+    profile.mkdir(parents=True)
+    (profile / "config.yaml").write_text("model: x\n")
+    monkeypatch.setattr(Path, "home", lambda: tmp_path)
+    monkeypatch.setenv("HERMES_HOME", str(profile))
+    return root, profile
+
+
+def test_no_peer_bare_profile_name_suggests_the_slash_form(profile_farm, monkeypatch):
+    """The token IS a local profile and exactly ONE peer is registered: name it, ready to paste."""
+    monkeypatch.setattr(peer_cmd, "_load_peers", lambda: {"yoyodine": {"url": "http://x"}})
+
+    with pytest.raises(LookupError) as excinfo:
+        peer_cmd._resolve_peer_target("default")
+
+    message = str(excinfo.value)
+    assert "Did you mean 'yoyodine/default'?" in message
+    assert "the profile follows a slash" in message
+    # never auto-resolved: the refusal stands
+    assert message.startswith("No peer named 'default'.")
+
+
+def test_no_peer_bare_profile_name_lists_every_registered_peer(profile_farm, monkeypatch):
+    """Several registered peers: give the form for EACH - picking one for the caller is not ours."""
+    monkeypatch.setattr(peer_cmd, "_load_peers", lambda: {
+        "yoyodine": {"url": "http://x"}, "spark": {"url": "http://y"}})
+
+    with pytest.raises(LookupError) as excinfo:
+        peer_cmd._resolve_peer_target("default")
+
+    assert "Did you mean one of: spark/default, yoyodine/default?" in str(excinfo.value)
+
+
+def test_no_peer_unknown_name_gets_no_suggestion_but_lists_the_registry(profile_farm, monkeypatch):
+    """Not a profile: today's text, plus what IS registered (a bare unknown name is a typo)."""
+    monkeypatch.setattr(peer_cmd, "_load_peers", lambda: {"yoyodine": {"url": "http://x"}})
+
+    with pytest.raises(LookupError) as excinfo:
+        peer_cmd._resolve_peer_target("yoyodin")
+
+    message = str(excinfo.value)
+    assert message.startswith("No peer named 'yoyodin'. Run: hermes peer list")
+    assert "Did you mean" not in message
+    assert "Registered peers: yoyodine." in message
+
+
+def test_no_peer_refusal_still_files_one_no_peer_card_carrying_the_hint(profile_farm, monkeypatch):
+    """The alert half is untouched: exit 1, class `no-peer`, and the card's detail names the fix."""
+    monkeypatch.setattr(peer_cmd, "_load_peers", lambda: {"yoyodine": {"url": "http://x"}})
+    reported = []
+    monkeypatch.setattr(peer_cmd, "_report_refusal",
+                        lambda peer_name, klass, detail: reported.append((peer_name, klass, detail)))
+
+    rc = peer_cmd.cmd_peer(SimpleNamespace(peer_action="dm", target="default", message="hi",
+                                           json=False))
+
+    assert rc == 1
+    assert reported == [("default", "no-peer", reported[0][2])]
+    assert "Did you mean 'yoyodine/default'?" in reported[0][2]
+
+
+def test_no_peer_bare_profile_with_no_registered_peer_still_names_the_form(profile_farm, monkeypatch):
+    """No peer registered at all: still say the token is a profile and what the target looks like."""
+    monkeypatch.setattr(peer_cmd, "_load_peers", dict)
+
+    with pytest.raises(LookupError) as excinfo:
+        peer_cmd._resolve_peer_target("default")
+
+    message = str(excinfo.value)
+    assert "'default' is a local PROFILE, not a peer" in message
+    assert "<peer>/<profile>" in message
+    assert "Did you mean" not in message
+
+
 def test_a_missing_key_refusal_files_a_card_keyed_by_class(monkeypatch, capsys):
     calls = []
     monkeypatch.setattr(peer_cmd, "_create_card", _recording_filer(calls))
