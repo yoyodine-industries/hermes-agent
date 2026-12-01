@@ -421,6 +421,28 @@ class HubLockFile(_JsonStateFile):
 
         self._update(record, ensure_ascii=False)
 
+    def record_routability(self, name: str, block: dict[str, Any]) -> None:
+        """Record an index-line measurement for a skill with no hub install entry.
+
+        Bundled seeding (``tools.skills_sync``) copies skills the lock never lists, so their
+        measurement lives in the lock file's top-level ``routability`` map rather than an
+        ``installed`` entry's metadata. Absent == not measured, never "passed".
+        """
+        safe_name = _validate_skill_name(name)
+
+        def record(data: dict) -> bool:
+            data.setdefault("routability", {})[safe_name] = block
+            return True
+
+        self._update(record, ensure_ascii=False)
+
+    def get_routability(self, name: str) -> Optional[dict[str, Any]]:
+        """The measurement for ``name``: install metadata first, then the bundled-seed map."""
+        data = self._read()
+        entry = (data.get("installed") or {}).get(name) or {}
+        block = (entry.get("metadata") or {}).get("routability")
+        return block or (data.get("routability") or {}).get(name)
+
     def record_uninstall(self, name: str) -> None:
         def forget(data: dict) -> bool:
             data.setdefault("installed", {}).pop(name, None)
