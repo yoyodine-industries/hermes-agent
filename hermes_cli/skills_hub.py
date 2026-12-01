@@ -983,7 +983,11 @@ def _install_skill(identifier: str, category: str, force: bool, c: Console, skip
             return bundle, None, None
 
         try:
-            install_dir = install_from_quarantine(q_path, bundle.name, category, bundle, result)
+            install_dir = install_from_quarantine(
+                q_path, bundle.name, category, bundle, result,
+                # Routing quality never gates the install; say it once, where the scan report printed.
+                routability_notice=lambda msg: c.print(f"[yellow]{msg}[/]"),
+            )
         except AdmissionRefused as exc:
             # Refused for what the bundle SAYS, not for a malformed bundle: say so, and name the
             # skill it collided with (the refusal text carries the fold target and the fix).

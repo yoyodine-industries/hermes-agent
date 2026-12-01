@@ -307,6 +307,26 @@ def _defer_to_external(st: _SyncState, skill_name: str, dest: Path, bundled_hash
         st.manifest.pop(skill_name, None)
 
 
+def _record_bundled_routability(st: "_SyncState", skill_name: str, skill_dir: Path) -> None:
+    """Measure a freshly seeded/updated bundled skill's index line; record it, warn once.
+
+    Same canonical measurement as the hub seam (``tools.skills_hub_install.measure_index_line``),
+    and never a gate: a failure here leaves today's behaviour intact (no key, no warning).
+    """
+    try:
+        from tools.skills_hub import HubLockFile
+        from tools.skills_hub_install import measure_index_line, routability_warning
+        block = measure_index_line(skill_dir / "SKILL.md")
+        if block is None:
+            return
+        HubLockFile().record_routability(skill_name, block)
+        notice = routability_warning(skill_name, block)
+        if notice:
+            st.say(f"  {notice}")
+    except Exception:
+        logger.debug("Could not measure the index line for bundled skill %s", skill_name, exc_info=True)
+
+
 def _install_new_skill(st: _SyncState, skill_name: str, skill_src: Path, dest: Path, bundled_hash: str) -> None:
     """Handle a skill never offered before (not in manifest)."""
     try:
@@ -326,6 +346,7 @@ def _install_new_skill(st: _SyncState, skill_name: str, skill_src: Path, dest: P
             st.copied.append(skill_name)
             st.manifest[skill_name] = bundled_hash
             st.say(f"  + {skill_name}")
+            _record_bundled_routability(st, skill_name, dest)
     except OSError as e:
         st.say(f"  ! Failed to copy {skill_name}: {e}")  # not in manifest — next sync retries
 
@@ -379,6 +400,8 @@ def _update_existing_skill(st: _SyncState, skill_name: str, skill_src: Path, des
     st.manifest[skill_name] = bundled_hash
     st.updated.append(skill_name)
     st.say(f"  ↑ {skill_name} (updated)")
+    # Only the pack's own bytes are measured: the user-modified leg returned above.
+    _record_bundled_routability(st, skill_name, dest)
 
 
 def _seed_category_descriptions(bundled_dir: Path, only_dirs: Optional[set[Path]]) -> None:
