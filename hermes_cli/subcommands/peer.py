@@ -417,12 +417,59 @@ def _http_error_detail(exc: urllib.error.HTTPError) -> str:
         return sanitize_display_text(str(exc))
 
 
+def _local_profile_ids() -> list[str]:
+    """The LOCAL profile ids a bare no-peer token could actually be.
+
+    The same listing ``hermes profile list`` uses (``list_profile_names``: identity-marked dirs
+    only, tombstones skipped), so a suggestion only ever names a profile the caller can address.
+    A listing failure must not turn a refusal into a crash or invent a profile: it yields no
+    candidates and the refusal keeps its plain text.
+    """
+    try:
+        from hermes_cli.profiles import list_profile_names
+        return sorted({name.strip().lower() for name in list_profile_names() if name})
+    except Exception:
+        return []
+
+
+def _no_peer_message(peer_name: str, registered: list[str]) -> str:
+    """The no-peer refusal, WITH THE FIX (measured 2026-12-01).
+
+    A lane routinely passes the PROFILE id where the registry name (the HOST) belongs:
+    ``hermes peer dm default`` refused correctly but told the reader nothing about why. The
+    message now names the correction - the token IS a local profile, so the target is
+    ``'<peer>/<profile>'``; otherwise a bare unknown name is most often a typo, so it lists
+    what IS registered. It NEVER resolves the token: guessing a host could deliver to the
+    wrong place, so the raise (and the caller's exit 1) is unchanged.
+    """
+    message = f"No peer named '{peer_name}'. Run: hermes peer list"
+    try:
+        from hermes_cli.profiles import normalize_profile_name
+        token = normalize_profile_name(peer_name)
+    except Exception:
+        token = ""
+    if token and token in _local_profile_ids():
+        if not registered:
+            return (message + f"\n'{peer_name}' is a local PROFILE, not a peer: the target is "
+                    "'<peer>/<profile>' - the registry name is the HOST and the profile follows "
+                    "a slash - and no peer is registered here to name.")
+        forms = [f"{name}/{token}" for name in registered]
+        if len(forms) == 1:
+            return (message + f"\nDid you mean '{forms[0]}'? The registry name is the HOST; "
+                    "the profile follows a slash.")
+        return message + "\nDid you mean one of: " + ", ".join(forms) + "?"
+    if registered:
+        return message + "\nRegistered peers: " + ", ".join(registered) + "."
+    return message
+
+
 def _resolve_peer_target(target: str) -> tuple[str, str | None, dict, str]:
     """Resolve a registered target to ``(name, profile, config, key)``."""
     peer_name, profile = _parse_target(target)
-    peer = _load_peers().get(peer_name)
+    peers = _load_peers()
+    peer = peers.get(peer_name)
     if not isinstance(peer, dict) or not peer.get("url"):
-        raise LookupError(f"No peer named '{peer_name}'. Run: hermes peer list")
+        raise LookupError(_no_peer_message(peer_name, sorted(peers)))
     key = _peer_secret(peer_name)
     if not key:
         raise PermissionError(
