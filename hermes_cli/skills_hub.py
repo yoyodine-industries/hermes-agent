@@ -885,6 +885,19 @@ def do_install(identifier: str, category: str = "", force: bool = False,
         return installed
 
 
+def _routability_notice_printer(c: Console):
+    """Printer for the install seam's routability notice.
+
+    The notice quotes the skill's own (third-party) description, so it must be printed as
+    plain text: rich markup would raise ``MarkupError`` on a description containing ``[/bold]``
+    (after the install has already landed) and silently drop a bracketed word like ``[tool]``
+    from the line the warning exists to quote.
+    """
+    def _print(msg: str) -> None:
+        c.print(msg, style="yellow", markup=False, highlight=False)
+    return _print
+
+
 def _install_skill(identifier: str, category: str, force: bool, c: Console, skip_confirm: bool,
                    invalidate_cache: bool, name_override: str, source_id: Optional[str],
                    attempt: Optional[dict] = None, reinstall_existing: bool = False) -> tuple:
@@ -986,7 +999,7 @@ def _install_skill(identifier: str, category: str, force: bool, c: Console, skip
             install_dir = install_from_quarantine(
                 q_path, bundle.name, category, bundle, result,
                 # Routing quality never gates the install; say it once, where the scan report printed.
-                routability_notice=lambda msg: c.print(f"[yellow]{msg}[/]"),
+                routability_notice=_routability_notice_printer(c),
             )
         except AdmissionRefused as exc:
             # Refused for what the bundle SAYS, not for a malformed bundle: say so, and name the
