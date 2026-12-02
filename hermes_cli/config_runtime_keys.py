@@ -31,6 +31,7 @@ logger = logging.getLogger(__name__)
 CORE_RUNTIME_KEYS: dict[str, str] = {
     "computer_use.backend": "plugins/computer_use/__init__.py configured_backend_name() (unset = cua)",
     "dashboard.kanban": "plugins/kanban/dashboard/plugin_api.py (bundled dashboard tab preferences)",
+    "bot_peer_refusals": "hermes_cli/subcommands/peer.py _refusal_target() (fork-only overlay; board/assignee/priority of refusal cards)",
 }
 
 
