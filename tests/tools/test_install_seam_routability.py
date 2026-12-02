@@ -5,11 +5,13 @@ measured there, recorded on the lock entry and warned about once — but never g
 verdict stays the safety boundary and X3 stays the ops sensor's (no second trigger regex here).
 """
 
+import io
+
 import agent.skill_utils as skill_utils
 import pytest
 
 import tools.skills_hub as hub
-from tools.skills_hub_install import install_from_quarantine, quarantine_bundle
+from tools.skills_hub_install import install_from_quarantine, quarantine_bundle, routability_warning
 from tools.skills_hub_models import SkillBundle
 
 LONG = ("Create new skills, modify and improve existing skills, and measure the trigger accuracy "
@@ -141,3 +143,39 @@ def test_update_of_an_installed_skill_crosses_the_same_seam(hub_dirs):
     block = _record(hub_dir)["metadata"]["routability"]
     assert block["truncated"] is True
     assert len(notices) == 1
+
+
+MARKUP_DESCRIPTIONS = [
+    # A closing tag: rich would raise MarkupError out of the CLI after a successful install.
+    "Use when [/bold] a skill corpus is behind the deployed revision and the ops dashboard shows drift.",
+    # A bracketed word: rich would silently eat it out of the line the warning exists to quote.
+    "Use when a [tool] is set and the skill corpus is behind the deployed revision on this host by commits.",
+]
+
+
+@pytest.mark.parametrize("description", MARKUP_DESCRIPTIONS,
+                         ids=["closing-tag", "bracketed-word"])
+def test_cli_notice_prints_third_party_markup_verbatim(hub_dirs, description):
+    """The CLI notice prints the skill's own text as plain text: no crash, no markup eaten."""
+    from rich.console import Console
+
+    from hermes_cli.skills_hub import _routability_notice_printer
+
+    _skills_dir, hub_dir = hub_dirs
+    buf = io.StringIO()
+    console = Console(file=buf, width=2000, no_color=True, force_terminal=False)
+
+    # The old call site was ``lambda msg: c.print(f"[yellow]{msg}[/]")``: this raises
+    # MarkupError for the closing-tag case once the install has already landed.
+    install_dir = _install(description, routability_notice=_routability_notice_printer(console))
+
+    assert (install_dir / "SKILL.md").exists()
+    block = _record(hub_dir)["metadata"]["routability"]
+    assert block["truncated"] is True
+    out = buf.getvalue()
+    # Verbatim: the exact notice line, third-party markup intact as characters.
+    assert routability_warning("demo", block) in out
+    for token in ("[/bold]", "[tool]"):
+        if token in description:
+            assert token in block["index_line"]
+            assert token in out
