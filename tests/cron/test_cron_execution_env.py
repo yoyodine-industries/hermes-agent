@@ -123,3 +123,92 @@ def test_manual_fire_omits_the_absent_occurrence(tmp_path, monkeypatch):
     assert exported["HERMES_CRON_JOB_ID"] == "env-probe"
     assert exported["HERMES_CRON_EXECUTION_ID"] == execution["id"]
     assert exported["HERMES_CRON_SOURCE"] == execution["source"] == "builtin"
+
+
+def _external_worker_env(tmp_path, monkeypatch, job: dict) -> dict[str, str]:
+    """Drive the REAL external-worker launch with the spawn stubbed; return the env Popen received.
+
+    This launch runs in ``run_one_job`` BEFORE ``_start_owned_run`` binds the fire's ContextVar, so
+    the child-env bridge (``cron_identity_child_env``) has no fire to apply and cannot delete an
+    inherited name: the env built here is the only carrier of the contract on this path. The worker
+    acknowledges the handoff and is then observed running → completed, like a real adoption.
+    """
+    from unittest.mock import Mock
+
+    from cron import scheduler
+    from tools.process_registry import GatewayChildDispatch
+
+    execution_id = job["execution_id"]
+    monkeypatch.setattr(scheduler, "_get_hermes_home", lambda: tmp_path)
+    monkeypatch.setattr(
+        "tools.process_registry.restart_safe_gateway_child_argv",
+        lambda command, **_: GatewayChildDispatch("scoped", ["scope", "--", *command]),
+    )
+    monkeypatch.setattr(
+        scheduler, "mark_execution_handoff_pending",
+        lambda _eid: {"id": execution_id, "handoff_pending": 1},
+    )
+
+    spawned: list[dict[str, str]] = []
+
+    class FakeProcess:
+        returncode = None
+
+        def poll(self):
+            return self.returncode
+
+        def wait(self, timeout=None):
+            # The background reaper thread calls this with no timeout once the ledger is terminal;
+            # returning at once ends it cleanly instead of leaking a TimeoutExpired warning.
+            return 0
+
+    def popen(command, **kwargs):
+        spawned.append(kwargs["env"])
+        Path(command[command.index("--ack-file") + 1]).write_text(
+            json.dumps({"pid": 4321, "execution_id": execution_id}), encoding="utf-8")
+        return FakeProcess()
+
+    monkeypatch.setattr(scheduler.subprocess, "Popen", popen)
+    statuses = iter([{"id": execution_id, "status": "running"},
+                     {"id": execution_id, "status": "completed"}])
+    monkeypatch.setattr(
+        scheduler, "get_execution",
+        Mock(side_effect=lambda _execution_id: next(statuses)),
+    )
+
+    assert scheduler._launch_external_cron_worker(job) is True
+    (env,) = spawned
+    return env
+
+
+def test_manual_external_worker_fire_deletes_an_inherited_occurrence(tmp_path, monkeypatch):
+    """A scheduler launched BY a cron fire carries that fire's four names, and the external-worker
+    launch happens before the fire is bound — so a manual fire must DELETE the stale occurrence
+    rather than inherit it: a restart-safe worker's grandchildren would otherwise report an
+    occurrence this fire never had, and presence is what a consumer reads."""
+    monkeypatch.setenv("HERMES_CRON_SCHEDULED_INSTANT", "2026-01-01T00:00:00+00:00")
+    monkeypatch.setenv("HERMES_CRON_EXECUTION_ID", "stale-exec")
+    monkeypatch.setenv("HERMES_CRON_SOURCE", "builtin")
+
+    env = _external_worker_env(tmp_path, monkeypatch, {
+        "id": "job-x", "execution_id": "exec-new", "source": "direct", "prompt": "work",
+    })
+
+    assert "HERMES_CRON_SCHEDULED_INSTANT" not in env
+    assert env["HERMES_CRON_JOB_ID"] == "job-x"
+    assert env["HERMES_CRON_EXECUTION_ID"] == "exec-new"
+    assert env["HERMES_CRON_SOURCE"] == "direct"
+
+
+def test_scheduled_external_worker_fire_exports_its_own_occurrence(tmp_path, monkeypatch):
+    """A scheduled fire's worker carries its own ledger instant VERBATIM, even when the launching
+    process inherited a different one."""
+    monkeypatch.setenv("HERMES_CRON_SCHEDULED_INSTANT", "2026-01-01T00:00:00+00:00")
+
+    env = _external_worker_env(tmp_path, monkeypatch, {
+        "id": "job-x", "execution_id": "exec-new", "source": "builtin",
+        "_scheduled_instant": "2026-12-03T09:00:00+00:00", "prompt": "work",
+    })
+
+    assert env["HERMES_CRON_SCHEDULED_INSTANT"] == "2026-12-03T09:00:00+00:00"
+    assert env["HERMES_CRON_EXECUTION_ID"] == "exec-new"

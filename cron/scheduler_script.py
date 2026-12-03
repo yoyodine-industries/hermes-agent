@@ -550,10 +550,11 @@ def _run_job_script(
         # env itself — no raw copy at the spawn site (test_subprocess_env_guard).
         env = build_subprocess_env(strip_launch_profile=True)
         env.update(env_overlay)
-        # The occurrence identity goes on LAST: the sanitizer inside build_subprocess_env
-        # strips Hermes-owned names (HERMES_CRON_*), so an overlay applied before it would
-        # vanish — the same reason env_overlay is applied here. ``identity`` is None for a
-        # caller with no fire (cron/monitor.py), which is not an error.
+        # The occurrence identity goes on LAST so the FIRE's values win over anything the built env
+        # inherited. The child-env sanitizer does NOT strip Hermes-owned names: a stale
+        # HERMES_CRON_* already in the launching process's env survives build_subprocess_env, so an
+        # overlay applied before it would be overwritten. ``identity`` is None for a caller with no
+        # fire (cron/monitor.py), which is not an error.
         env.update(identity or {})
         # Subprocess cwd only (default: scripts-dir parent). NEVER os.chdir() the process.
         # Use the job's workdir as the subprocess cwd when configured, otherwise default to the scripts-dir
