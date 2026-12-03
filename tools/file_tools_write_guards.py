@@ -202,7 +202,8 @@ def _check_consent_surface(paths: list[str], task_id: str = "default",
 
 # ── Protected agent-instruction files (always-ask approval gate) ─────────
 # Files that steer FUTURE agent behavior are a prompt-injection persistence
-# vector (AGENTS.md / CLAUDE.md / SOUL.md / .cursorrules / project .hermes tree).
+# vector (AGENTS.md / CLAUDE.md / SOUL.md / .cursorrules / .hermes.md / project
+# .hermes tree).
 # Writes ALWAYS require human approval — even under --yolo — and fail closed
 # without a human channel. Basenames match in ANY directory, case-insensitively.
 # Ported from: RooCodeInc/Roo-Code RooProtectedController (Apache-2.0). Companion: the terminal-tool vector
@@ -213,7 +214,21 @@ def _check_consent_surface(paths: list[str], task_id: str = "default",
 # case-insensitive filesystems (macOS/Windows) cannot slip past; on case-sensitive filesystems most loaders
 # probe common case variants too, so the stricter behavior is kept uniform.
 _PROTECTED_INSTRUCTION_BASENAMES = frozenset({
-    "agents.md", "claude.md", "soul.md", ".cursorrules"})
+    "agents.md", "claude.md", "soul.md", ".cursorrules",
+    # Project-context type 1: ``agent/prompt_builder.py`` loads ``.hermes.md`` /
+    # ``HERMES.md`` as the FIRST project context file (``_find_hermes_md`` -- nearest
+    # match walking cwd up to the git root), and only ONE project context type loads,
+    # first found wins. That makes it SHADOW every ``AGENTS.md`` in the tree, so it is
+    # the highest-priority instruction file an injected agent could rewrite -- and it
+    # was the one such file with no gate at all.
+    ".hermes.md", "hermes.md"})
+
+#: The two project-context basenames above are the agent's PROJECT, not the agent's own
+#: store: a ``.hermes.md`` living inside the Hermes home must not start prompting for
+#: state-store writes. The home exemption therefore wins for this pair ONLY -- every
+#: other protected basename (SOUL.md / AGENTS.md / operator patterns) still gates inside
+#: the home (#92146).
+_PROJECT_CONTEXT_BASENAMES = frozenset({".hermes.md", "hermes.md"})
 
 
 def _protected_instruction_config() -> tuple[bool, list[str]]:
@@ -258,11 +273,12 @@ def _protected_instruction_reason(filepath: str, task_id: str = "default",
     protected file (#41351) nor a protected name that is itself a symlink escapes the gate. ``..`` traversal
     is neutralized by normpath/realpath before the basename compare.
 
-    ONE narrow exemption runs before the match: the Hermes home tree(s)
-    (``_hermes_exempt_homes`` — the agent's own store, which has its own config hard-block
-    and mirror guard). Project-local files have NO tree exemption, because the tree
-    exemption is the bypass ruling ``t_cd80bb5a`` D2 retired (see
-    ``_protected_instruction_config``).
+    ONE narrow exemption: the Hermes home tree(s) (``_hermes_exempt_homes`` -- the
+    agent's own store, which has its own config hard-block and mirror guard) is not
+    gated for the project-context pair (``.hermes.md``/``HERMES.md``) nor by the
+    ``.hermes`` component rule; every other basename still gates inside it. Project-local
+    files have NO tree exemption, because the tree exemption is the bypass ruling
+    ``t_cd80bb5a`` D2 retired (see ``_protected_instruction_config``).
 
     This is also the ONE match set of the consent surface's ``project-instruction-file``
     class: ``hermes_cli.consent_surface_doors.protected_write_target`` calls this function
@@ -289,24 +305,30 @@ def _protected_instruction_reason(filepath: str, task_id: str = "default",
     except (OSError, ValueError, RuntimeError):
         resolved = normalized if hosted else os.path.realpath(normalized)
 
-    # Basenames and operator patterns gate EVERYWHERE, the Hermes home included:
-    # the live SOUL.md / AGENTS.md and cron ``scripts/`` there steer the agent and
-    # no other file-tool guard covers them (#92146).
+    # The Hermes home exemption is computed FIRST because the project-context pair
+    # (``.hermes.md``/``HERMES.md``) is the one basename class it wins over -- see
+    # ``_PROJECT_CONTEXT_BASENAMES``. Every other basename and operator pattern gates
+    # in the home too: the live SOUL.md / AGENTS.md and cron ``scripts/`` there steer
+    # the agent and no other file-tool guard covers them (#92146).
+    in_home = any(resolved == real_home or resolved.startswith(real_home + os.sep)
+                  for real_home in _hermes_exempt_homes())
+
     for candidate in (normalized, resolved):
         base = os.path.basename(candidate)
         base_lower = base.lower()
         if any(fnmatch.fnmatch(base_lower, pattern.lower()) for pattern in extra_patterns):
             return base
         if base_lower in _PROTECTED_INSTRUCTION_BASENAMES:
+            if in_home and base_lower in _PROJECT_CONTEXT_BASENAMES:
+                continue
             return base
 
     # The ``.hermes`` component rule below targets PROJECT-LOCAL config, and the home
     # itself is usually named ``.hermes``; without this every state/cache/session write
     # there would prompt. ``_hermes_exempt_homes`` also covers the ROOT when the active
     # home is a named profile (#110630).
-    for real_home in _hermes_exempt_homes():
-        if resolved == real_home or resolved.startswith(real_home + os.sep):
-            return None
+    if in_home:
+        return None
 
     for candidate in (normalized, resolved):
         # Project-local .hermes config dirs (<repo>/.hermes/config.yaml) steer

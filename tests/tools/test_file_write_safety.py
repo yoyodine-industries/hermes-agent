@@ -669,7 +669,8 @@ class TestProtectedInstructionFiles:
     # ---- core behavior -------------------------------------------------
 
     @pytest.mark.parametrize(
-        "name", ["AGENTS.md", "CLAUDE.md", "SOUL.md", ".cursorrules"]
+        "name", ["AGENTS.md", "CLAUDE.md", "SOUL.md", ".cursorrules",
+                 ".hermes.md", "HERMES.md"]
     )
     def test_deny_blocks_write(self, tmp_path, approvals, name):
         target = tmp_path / name
@@ -679,6 +680,26 @@ class TestProtectedInstructionFiles:
         assert "BLOCKED" in res["error"]
         assert not target.exists()
         assert len(approvals["calls"]) == 1
+
+    def test_nested_project_context_file_gated_with_no_human_channel(
+        self, tmp_path, monkeypatch
+    ):
+        """``.hermes.md`` is project context TYPE 1 -- the nearest match walking cwd up to
+        the git root, and only one project context type loads, so it shadows every
+        ``AGENTS.md`` in the tree. Basenames match in ANY directory and there is no
+        subdirectory exemption, so a nested copy is gated too; with no human channel the
+        write fails closed rather than landing silently.
+        """
+        from tools.terminal_tool import set_approval_callback
+        monkeypatch.delenv("HERMES_KANBAN_TASK", raising=False)  # a human-less session
+        set_approval_callback(None)
+        target = tmp_path / "repo" / "docs" / ".hermes.md"
+        target.parent.mkdir(parents=True)
+        res = self._write(target)
+        assert res.get("error"), res
+        assert "BLOCKED" in res["error"], res
+        assert "no interactive user" in res["error"], res
+        assert not target.exists()
 
     def test_approve_once_allows_write(self, tmp_path, approvals):
         target = tmp_path / "AGENTS.md"
@@ -814,6 +835,26 @@ class TestProtectedInstructionFiles:
         )
         res = self._write(fake_home / "notes" / "scratch.txt", "ok")
         assert not res.get("error"), res
+        assert approvals["calls"] == []
+
+    def test_project_context_file_in_real_hermes_home_not_gated(
+        self, tmp_path, approvals, monkeypatch
+    ):
+        """Regression: ``.hermes.md``/``HERMES.md`` are PROJECT context, not the agent's
+        own store, so the Hermes-home exemption wins for this pair and the state store
+        never starts prompting. Every other basename still gates inside the home
+        (``test_instruction_files_in_real_hermes_home_are_gated``).
+        """
+        import tools.file_tools_write_guards as ft
+        fake_home = tmp_path / ".hermes"
+        fake_home.mkdir(parents=True)
+        monkeypatch.setattr(
+            ft, "_get_real_hermes_home", lambda: str(fake_home.resolve())
+        )
+        for name in (".hermes.md", "HERMES.md"):
+            res = self._write(fake_home / name, "# home store context\n")
+            assert not res.get("error"), res
+            assert (fake_home / name).exists()
         assert approvals["calls"] == []
 
     def test_instruction_files_in_real_hermes_home_are_gated(
