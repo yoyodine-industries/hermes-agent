@@ -17,7 +17,8 @@ from agent.file_safety import SHELL_RC_FILES
 from tools import approval_parser_budget as _parser_budget
 from tools.approval_parser_budget import _scan_backtick_end, _scan_dollar_paren_end, _scan_shell
 from tools.approval_ansi_c import _is_shell_comment_start, expand_ansi_c_quotes
-from tools.approval_git_options import _GIT, _GIT_PUSH, _GIT_PUSH_ARGS, _join_escaped_word_chars
+from tools.approval_git_options import (_GIT, _GIT_PUSH, _GIT_PUSH_ARGS, _git_push_args_with,
+                                        _join_escaped_word_chars)
 from tools.approval_config_set import _HERMES_CONFIG_SET_APPROVAL_POLICY
 from tools.approval_env_split import _env_split_payload
 from tools.approval_fetch_exec import (
@@ -817,22 +818,21 @@ DANGEROUS_PATTERNS = [
     # returns the FIRST matching pattern — so the scope guards come first and keep the BARE key
     # for everything outside the authorized shape: a leased push whose destination (or lease ref)
     # is main/master, and the bulk `--all` / `--mirror` / `-a` forms, which are never "the
-    # caller's own branch". Segment-bounded (`[^;&|\n]`, quotes are atoms inside _GIT_PUSH_ARGS)
-    # so an unrelated later command cannot contaminate the verdict. An ABBREVIATED spelling
+    # caller's own branch". `_git_push_args_with` keeps each token inside the PUSH's own command
+    # segment (quotes are atoms inside _GIT_PUSH_ARGS) so an unrelated later command cannot
+    # contaminate the verdict, and scans for each token with its own linear lookahead. The token
+    # pair is a conjunction, not a sequence: both orders carried the same key and verdict. An
+    # ABBREVIATED spelling
     # (`--force-with-leas`, which git resolves) does not match the lease pattern below and falls
     # through to the bare key: it fails CLOSED.
-    (rf'{_GIT_PUSH}{_GIT_PUSH_ARGS}[^;&|\n]*--force-with-lease[^;&|\n]*{_PUSH_MAIN_REF}',
+    (_GIT_PUSH + _git_push_args_with('--force-with-lease', _PUSH_MAIN_REF),
      "git force push (rewrites remote history)"),
-    (rf'{_GIT_PUSH}{_GIT_PUSH_ARGS}[^;&|\n]*{_PUSH_MAIN_REF}[^;&|\n]*--force-with-lease',
-     "git force push (rewrites remote history)"),
-    (rf'{_GIT_PUSH}{_GIT_PUSH_ARGS}[^;&|\n]*--force-with-lease[^;&|\n]*(?:\s)(?:--(?:mirror|all)|-a)\b',
-     "git force push (rewrites remote history)"),
-    (rf'{_GIT_PUSH}{_GIT_PUSH_ARGS}[^;&|\n]*(?:\s)(?:--(?:mirror|all)|-a)\b[^;&|\n]*--force-with-lease',
+    (_GIT_PUSH + _git_push_args_with('--force-with-lease', r'(?:\s)(?:--(?:mirror|all)|-a)\b'),
      "git force push (rewrites remote history)"),
     # The lease-checked form itself, with its OWN key so a profile can pre-approve exactly this
     # verb and nothing wider. Covers `--force-with-lease` and `--force-with-lease=<ref>` (`\b`
     # sits between the flag name and `=`).
-    (rf'{_GIT_PUSH}{_GIT_PUSH_ARGS}[^;&|\n]*--force-with-lease\b',
+    (_GIT_PUSH + _git_push_args_with(r'--force-with-lease\b'),
      "git push --force-with-lease (lease-checked force push)"),
     # Git force push. The flag search is bounded to the PUSH's own command segment, so a LATER
     # command's `-f` (grep -f, pkill -f) no longer trips the force-push prompt on a plain push.
