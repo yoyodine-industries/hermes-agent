@@ -42,6 +42,20 @@ _GIT_PUSH_ARGS = (r'''(?:(?>'[^']*'|"(?:[^"\\]|\\[\s\S])*")|'(?![^']*')|"(?![^"]
                   r'''|\\[\s\S]|(?!''' + _GIT_PUSH + r''')[^;&|\n'"\\]|(?<=[<>])&|(?<![<>])&(?=>)|(?<=>)\|)*''')
 
 
+def _git_push_args_with(*tokens: str) -> str:
+    """Lookaheads asserting each *token* occurs inside the push's OWN arguments.
+
+    `_GIT_PUSH_ARGS` is bounded to one command segment and stops at a nested `git push`, whose own
+    match covers what follows, so every lookahead here scans only this push's arguments. One
+    lookahead per token, each restarted from the same position, is what keeps a row linear: the
+    older `_GIT_PUSH_ARGS[^;&|\n]*<token>` shape left the token to be re-found from every
+    backtrack position of the scan, which is quadratic on a repeated `git` word (a 3000-token
+    `git push ...` command took ~12s). The tokens are a conjunction, not a sequence: a lease flag
+    and a ref (or a bulk flag) match in either order, and every order carried the same key.
+    """
+    return ''.join(f'(?={_GIT_PUSH_ARGS}{token})' for token in tokens)
+
+
 def _join_escaped_word_chars(command: str) -> str:
     """Turn each escaped `;`/`&`/`|`, space, tab or quote into `_`, so it stays literal text inside its
     word after normalization strips the backslash. Inside single quotes a backslash is literal, so only
