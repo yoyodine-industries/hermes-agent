@@ -27,7 +27,7 @@ from hermes_cli.update_completion import run_completion
 from hermes_cli.update_channel import adopt_retired_channel
 from pm.receipt import accept_worker_receipt as _accept_completion_pm_receipt
 from hermes_cli import update_receipt as _completion_receipt, update_cmd_config as _completion_config
-from hermes_cli._old_updater import stop_for_relaunch
+from hermes_cli._old_updater import stop_for_relaunch, stop_historical_updater
 from hermes_cli._early_recovery import git_operation_in_progress, interrupted_pull_marker, is_object_id
 from hermes_cli import update_cmd_commit as _commit
 from hermes_cli import update_cmd_posix_pause as _posix_pause
@@ -92,15 +92,18 @@ from hermes_cli.update_cmd_validation import (
 from hermes_cli.old_updater_deps import (
     _capture_active_lazy_features, _npm_lockfile_changed, _path_uid,
     _rebuild_desktop_after_update, _refresh_active_lazy_features,
-    _refresh_active_memory_provider_dependencies, _update_node_dependencies)
+    _refresh_active_memory_provider_dependencies, _update_node_dependencies,
+    _write_update_incomplete_marker)
 from hermes_cli.update_cmd_git import (
     OFFICIAL_REPO_URL, OFFICIAL_REPO_URLS, SKIP_UPSTREAM_PROMPT_FILE, _ORPHAN_RESCUE_REFS_TO_KEEP,
     _ORPHAN_RESCUE_REF_MAX_AGE_DAYS, _add_upstream_remote, _assess_parked_branch_switch,
     _branch_head_label, _branch_head_suffix, _classify_fetch_failure, _count_commits_between,
-    _discard_lockfile_churn, _ensure_non_trampoline_git, _get_origin_url, _git_is_trampoline,
+    _damaged_checkout_message, _discard_lockfile_churn, _enclosing_repo_of_checkout, _ensure_non_trampoline_git,
+    _get_origin_url, _git_is_trampoline,
     _has_upstream_remote, _is_fork, _locate_real_git, _mark_skip_upstream_prompt,
     _normalize_managed_eol, _park_detached_head, _portable_git_candidates, _print_fetch_failure,
-    _print_parked_branch_kept_notice, _print_parked_branch_skip_warning,
+    _print_owed_branch_refusal, _print_parked_branch_kept_notice, _print_parked_branch_skip_warning,
+    owed_branch,
     _prune_orphan_rescue_refs, _push_synced_fork, _should_skip_upstream_prompt, _sync_fork_with_upstream,
     _sync_with_upstream_if_needed, UpstreamTargetBroken)
 from hermes_cli.update_cmd_maint import (
@@ -123,27 +126,27 @@ logger = logging.getLogger(__name__)
 
 def get_default_hermes_root() -> NoReturn:
     # Shim to suppress old updater work until relaunch. No path is safe to invent.
-    stop_for_relaunch()
+    stop_historical_updater("hermes_cli.update_cmd.get_default_hermes_root")
 
 
 def _ensure_uv_for_termux(pip_cmd: list[str]) -> NoReturn:
     # Shim to stop the old updater doing work until relaunch, not bootstrap uv.
-    stop_for_relaunch()
+    stop_historical_updater("hermes_cli.update_cmd._ensure_uv_for_termux")
 
 
 def _ensure_venv_pip(pip_cmd: list, python_exe: str) -> NoReturn:
     # Shim to stop the old updater doing work until relaunch, not bootstrap pip.
-    stop_for_relaunch()
+    stop_historical_updater("hermes_cli.update_cmd._ensure_venv_pip")
 
 
 def _pip_install_prefix(uv_bin) -> NoReturn:
     # Shim to stop the old updater doing work until relaunch, not form an install.
-    stop_for_relaunch()
+    stop_historical_updater("hermes_cli.update_cmd._pip_install_prefix")
 
 
 def _refuse_update_for_contended_shims(exc: BaseException) -> NoReturn:
     # Shim to stop the old updater doing work until relaunch. Write no markers.
-    stop_for_relaunch()
+    stop_historical_updater("hermes_cli.update_cmd._refuse_update_for_contended_shims")
 
 
 def _shim_quarantine_error_type() -> type[Exception]:
@@ -200,9 +203,10 @@ def _map_ssl_cert_file_for_git(git_cmd) -> None:
     os.environ["GIT_SSL_CAINFO"] = bundle
 
 
-# Compiled before (preflight) and after (post-pull guard, ZIP gate) every tree move. The first rows
-# are what the launcher and ``hermes_bootstrap`` import before any application code (review G3);
-# test_update_post_pull_syntax_guard derives that set from the real entry paths and pins it here.
+# Startup files of a tree that does not declare its own (pyproject ``[tool.hermes]
+# update-startup-files``, read by ``update_cmd_commit.startup_files``): every release before the
+# declaration has this layout, so the list stays as it is when files move. The first rows are what
+# the launcher and ``hermes_bootstrap`` import before any application code (review G3).
 _UPDATE_CRITICAL_FILES = (
     "hermes_bootstrap.py", "hermes_cli/_parser.py", "hermes_cli/_launchers.py",
     "hermes_cli/_early_recovery.py", "hermes_cli/update_lock.py", "hermes_cli/update_custody.py",
@@ -255,7 +259,74 @@ def _record_pre_update_backup_outcome(args, snapshot_id) -> None:
 
 def _record_snapshot_stage(args, snapshot_id) -> None:
     skipped = not snapshot_id and _resolve_pre_update_backup_mode(args) == "off"
-    _completion_receipt.record_stage("snapshot", "success" if snapshot_id else "skipped" if skipped else "failed")
+    _completion_receipt.record_stage(
+        "snapshot", "success" if snapshot_id else "skipped" if skipped else "failed",
+        **({"snapshot_id": str(snapshot_id)} if snapshot_id else {}))
+
+
+_RESUME_ANNOUNCED = False
+
+
+def _resumable_stage() -> dict:
+    """The stage the previous run started and never finished (``{}`` when there is none).
+
+    Read AFTER ``_begin_update_receipt_and_plan``: opening the receipt reconciles the dead run and
+    keeps its unfinished stage, so this is the one place a resume decision may come from.
+    """
+    global _RESUME_ANNOUNCED
+    with suppress(Exception):
+        from hermes_cli.update_receipt import resumable_stage
+        stage = resumable_stage() or {}
+        if stage and not _RESUME_ANNOUNCED:
+            # R2 item 3 (t_3cd65f01): a resume is a NAMED event on the new run, announced once —
+            # `resumed_at_stage` — so "this update continued what the killed one started" is a fact
+            # in the record, not an inference from the absence of a refusal.
+            _RESUME_ANNOUNCED = True
+            with suppress(Exception):
+                from hermes_cli.update_receipt import record_event
+                record_event("resumed_at_stage",
+                             stage=str(stage.get("name") or ""),
+                             snapshot_id=str(stage.get("snapshot_id") or ""),
+                             target_sha=str(stage.get("target_sha") or ""),
+                             resumed_update_id=str(stage.get("update_id") or ""))
+        return stage
+    return {}
+
+
+def _resume_snapshot_id() -> str | None:
+    """The snapshot the interrupted run captured, so its work is reused instead of redone."""
+    stage = _resumable_stage()
+    snapshot_id = stage.get("snapshot_id")
+    if not isinstance(snapshot_id, str) or not snapshot_id.strip():
+        return None
+    if stage.get("name") not in (None, "snapshot", "apply"):
+        return None
+    return snapshot_id.strip()
+
+
+def _resume_interrupted_apply(completion_request: dict | None) -> dict | None:
+    """The previous run died inside ``apply`` and the tree ALREADY sits at its target commit.
+
+    Returns ``{"target_sha": <recorded>, "head": <current>}`` when the apply must be COMPLETED
+    rather than restarted, else ``None``. Re-running the pull would be a no-op at best and a
+    second, unrecorded move at worst: the receipt's own start mark names the commit the killed
+    run was moving to, so a checkout already there has nothing left to apply.
+    """
+    stage = _resumable_stage()
+    if stage.get("name") != "apply":
+        return None
+    target = str(stage.get("target_sha") or "").strip().lower()
+    head = (_current_checkout_sha() or "").strip().lower()
+    if not target or not head:
+        return None
+    if not (head.startswith(target) or target.startswith(head)):
+        return None
+    if completion_request is not None:
+        # Pin the completion to the code that is already on disk: the resume must not be
+        # re-derived from a later fetch and start a second move.
+        completion_request["expected_sha"] = head
+    return {"target_sha": target, "head": head}
+
 
 
 
@@ -321,6 +392,31 @@ def _capture_head_sha(git_cmd, cwd) -> str | None:
         return None
 
 
+def _tree_clean_at(git_cmd, sha: str | None, cwd) -> bool:
+    """True when HEAD is exactly *sha* and no tracked path is modified — git's own proof that an
+    aborted move left the worktree whole (R4, t_3cd65f01 remainder).
+
+    ``merge --abort`` (and every refusal that fires before git writes) lands the checkout back on
+    the pre-pull tip with a clean index, so the tree state is KNOWN after those aborts. Only an
+    interrupt that tore the move leaves it unknown — and that is exactly what this measures, so no
+    exit path has to be trusted by name. Untracked files are not counted: git's abort does not
+    touch them, and the ones the autostash parked belong to the restore that follows.
+    """
+    if not sha:
+        return False
+    if _capture_head_sha(git_cmd, cwd) != sha:
+        return False
+    try:
+        from hermes_cli.update_custody import run_git
+
+        status = run_git(git_cmd, ["status", "--porcelain", "--untracked-files=no"], cwd=cwd,
+                         capture_output=True, text=True, encoding="utf-8", errors="replace",
+                         check=True)
+        return not (status.stdout or "").strip()
+    except (subprocess.CalledProcessError, OSError):
+        return False
+
+
 # Files that define the editable install. A pull that touches none of them
 # cannot have invalidated it.
 
@@ -346,28 +442,6 @@ def _validate_python_files_syntax(
             except OSError as exc:
                 return False, str(path), f"could not read: {exc}"
     return True, None, None
-
-
-def _validate_critical_files_syntax(root) -> tuple[bool, str | None, str | None]:
-    """Compile each file in ``_UPDATE_CRITICAL_FILES`` to catch SyntaxErrors.
-
-    These are the files imported on every ``hermes`` startup; if any of them
-    has a syntax error (orphan merge-conflict markers, bad ref to a name
-    that no longer exists, etc.) the CLI can't bootstrap at all. We validate
-    them after a successful ``git pull`` so we can auto-roll-back instead of
-    leaving the user with a bricked install.
-
-    The compiled ``.pyc`` is written to a temp directory rather than the
-    source tree's ``__pycache__/`` so we don't race with concurrent test
-    workers that walk the same dir, and so we don't leave a stale pyc
-    behind in production if the next interpreter run picks a different
-    Python version. The pyc is discarded on function return either way —
-    we only care about the compile-or-not signal.
-
-    Returns ``(ok, failing_path, error_message)``. ``ok=True`` means every
-    file parsed cleanly.
-    """
-    return _validate_python_files_syntax(root, _UPDATE_CRITICAL_FILES)
 
 
 # Modules imported on every agent startup. Unlike _UPDATE_CRITICAL_FILES (which
@@ -533,14 +607,9 @@ def _print_called_process_error_tail(
 # scripts/write_install_stamp.py.
 
 
-def _write_update_incomplete_marker() -> None:
-    # Historical updater hook. PM's successful facts determine completion.
-    stop_for_relaunch()
-
-
 def _write_lazy_refresh_incomplete_marker() -> None:
     # Historical updater hook. There is no separate lazy-refresh transaction.
-    stop_for_relaunch()
+    stop_historical_updater("hermes_cli.update_cmd._write_lazy_refresh_incomplete_marker")
 
 
 
@@ -548,7 +617,7 @@ def _filter_non_gateway_concurrent_instances(
     matches: list[tuple[int, str]],
 ) -> list[tuple[int, str]]:
     # Historical updater hook; PM never replaces a running venv's executables.
-    stop_for_relaunch()
+    stop_historical_updater("hermes_cli.update_cmd._filter_non_gateway_concurrent_instances")
 
 
 def _log_only_write(text: str) -> None:
@@ -556,7 +625,7 @@ def _log_only_write(text: str) -> None:
 
     During ``hermes update`` ``sys.stdout`` is an ``_UpdateOutputStream`` that
     mirrors to both the terminal and ``update.log``. Loud, low-signal
-    subprocess output (npm installs, the Electron/vite build, the cua-driver
+    subprocess output (pnpm installs, the Electron/vite build, the cua-driver
     installer's "Next steps" wall) should be captured and tucked into the log
     so failures stay debuggable, without flooding the user's terminal. This
     reaches past the mirroring stream straight to the underlying log handle.
@@ -710,19 +779,6 @@ def _is_shallow_checkout(git_cmd) -> bool:
 def _tip_shas(git_cmd, target_ref: str, base: str = "HEAD") -> tuple[str, str]:
     """``(<base> sha, <target_ref> sha)`` as printed by rev-parse ("" when unresolvable)."""
     return tuple(_git_run(git_cmd, ["rev-parse", ref]).stdout.strip() for ref in (base, target_ref))
-
-
-def _print_update_check_result(behind: int | None, compare_branch: str) -> None:
-    """Report ``--check``'s verdict: up to date, N commits behind, or behind by an unknown count."""
-    if behind == 0:
-        print("✓ Already up to date.")
-        return
-    if behind is not None:
-        print(f"☤ Update available: {behind} {'commit' if behind == 1 else 'commits'} behind {compare_branch}.")
-    else:
-        print(f"☤ Update available (behind {compare_branch}).")
-    from hermes_cli.config import recommended_update_command
-    print(f"  Run '{recommended_update_command()}' to install.")
 
 
 def _source_completion_request(opts, plan, snapshot_id, windows_resume, desktop, gateway_mode) -> dict:
@@ -923,17 +979,12 @@ def _reconcile_diverged_checkout(git_cmd, branch: str, pre_pull_sha, *, target_r
 
 
 def _rollback_if_pulled_syntax_error(git_cmd, pre_pull_sha, *, rollback_branch=None, _windows_gateway_resume=None) -> None:
-    """Post-pull syntax guard: roll back to *pre_pull_sha* and ``sys.exit(1)`` when a critical
-    file no longer compiles (a bad admin-merge past CI must not brick the CLI)."""
-    pyproject = Path(_m().PROJECT_ROOT) / "pyproject.toml"
-    if pyproject.is_file() and _commit.requires_other_python(pyproject.read_bytes()):
-        # A newer Python's syntax: judged by an installed interpreter the target admits (N15).
-        broken = _commit.tree_syntax_error(_m().PROJECT_ROOT, _UPDATE_CRITICAL_FILES)
-        syntax_ok, failing_path, syntax_error = (broken is None, *(broken or (None, None)))
-    else:
-        syntax_ok, failing_path, syntax_error = _validate_critical_files_syntax(_m().PROJECT_ROOT)
-    if not syntax_ok:
-        _roll_back_broken_update(git_cmd, pre_pull_sha, failing_path, syntax_error, rollback_branch=rollback_branch,
+    """Post-pull syntax guard: roll back to *pre_pull_sha* and ``sys.exit(1)`` when a startup file
+    the pulled tree declares is missing or no longer compiles (a bad admin-merge past CI must not
+    brick the CLI), judged by an interpreter the tree's ``requires-python`` admits (N15)."""
+    broken = _commit.tree_syntax_error(_m().PROJECT_ROOT, _UPDATE_CRITICAL_FILES)
+    if broken is not None:
+        _roll_back_broken_update(git_cmd, pre_pull_sha, *broken, rollback_branch=rollback_branch,
                                  _windows_gateway_resume=_windows_gateway_resume)
 
 
@@ -1182,11 +1233,28 @@ def _pull_updates(
         update_succeeded = True
     finally:
         if auto_stash_ref is not None:
-            # No stash restore if the update failed — tree state is unknown.
-            if not update_succeeded:
+            # R4 (t_3cd65f01 remainder): "no restore if the update failed — tree state is unknown"
+            # was only half true. It IS unknown when the move tore (a kill, a Ctrl-C that reached
+            # git), and then the stash must stay parked. But every ABORT git completed — the
+            # divergence path's `merge --abort`, a refused commit point, an unresolved target —
+            # leaves HEAD on pre_pull_sha with a clean index: the user's edits have one obvious
+            # home, and clearing the pending pointer there manufactured a SECOND, unrelated stop
+            # (`carry-lost`) on every clean abort. Measure the tree; never infer it from the exit.
+            if not update_succeeded and auto_stash_ref is not None \
+                    and _tree_clean_at(git_cmd, pre_pull_sha, _m().PROJECT_ROOT):
+                print("  → The update aborted with the checkout intact — putting your local changes back.")
+                restored = _m()._restore_stashed_changes(
+                    git_cmd, _m().PROJECT_ROOT, auto_stash_ref, prompt_user=prompt_for_restore,
+                    input_fn=gw_input_fn, checkout_move=_moves_for(_windows_gateway_resume))
+                if not restored:
+                    # The restore itself conflicted: the stash and the pending pointer both STAY —
+                    # clearing the pointer is forbidden on a clean abort, or the carry is lost.
+                    print(f"  ℹ️  Local changes are still parked in the stash (ref: {auto_stash_ref})")
+                    print("  Resolve the conflicts above, then: git stash drop")
+            elif not update_succeeded:
                 print(f"  ℹ️  Local changes preserved in stash (ref: {auto_stash_ref})")
                 print("  Restore manually with: git stash apply")
-                _clear_pending_autostash()  # named just above; a later boundary must not repeat it
+                _clear_pending_autostash()  # the tree is TORN; a later boundary must not re-apply it
             elif discard_local_changes:
                 # Non-interactive + updates.non_interactive_local_changes: discard.
                 _m()._discard_stashed_changes(git_cmd, _m().PROJECT_ROOT, auto_stash_ref)
@@ -1369,11 +1437,21 @@ def _apply_parked_branch_guard(
         resolve_parked_branch_action,
     )
 
-    _strategy = "switch"
+    _updates_cfg: dict = {}
     with _best_effort('Could not read updates.parked_branch_strategy: %s'):
-        _strategy = _updates_config().get("parked_branch_strategy", "switch") or "switch"
+        _updates_cfg = _updates_config() or {}
+    _strategy = _updates_cfg.get("parked_branch_strategy", "switch") or "switch"
     action, _action_reason = resolve_parked_branch_action(
         switch_safe, switch_block_reason, _strategy, switch_branch)
+    if action == PARKED_ACTION_KEPT and not switch_branch and owed_branch(current_branch, _updates_cfg):
+        # The override set is owed work, not a badge: moving the checkout to the update target
+        # leaves every fork commit on a branch nothing runs (2026-11-06, card t_391ae86c), so
+        # refuse and name exactly which commits are still unapplied. `--switch-branch` is an
+        # operator asking for the switch explicitly; it is not overridden.
+        _print_owed_branch_refusal(git_cmd, _m().PROJECT_ROOT, current_branch, branch)
+        _m()._resume_windows_gateways_after_update(_windows_gateway_resume)
+        _record_stop("parked_branch_owed")
+        sys.exit(1)
     if action == PARKED_ACTION_BLOCKED:
         _m()._print_parked_branch_skip_warning(
             git_cmd, _m().PROJECT_ROOT, current_branch, branch, switch_block_reason)
@@ -1544,6 +1622,7 @@ class _UpdateOptions:
     switch_branch: bool
     discard_local_changes: bool
     no_gateway_restart: bool = False
+    force: bool = False
 
 
 def _resolve_update_options(args, gateway_mode: bool) -> _UpdateOptions:
@@ -1578,7 +1657,7 @@ def _resolve_update_options(args, gateway_mode: bool) -> _UpdateOptions:
         pre_update_version=pre_update_version,
         gw_input_fn=gw_input_fn, assume_yes=assume_yes, keep_stash=keep_stash,
         switch_branch=switch_branch, discard_local_changes=discard_local_changes,
-        no_gateway_restart=no_gateway_restart)
+        no_gateway_restart=no_gateway_restart, force=bool(getattr(args, "force", False)))
 
 
 def _begin_update_receipt_and_plan(args):
@@ -1647,6 +1726,12 @@ def _prepare_git_command(*, checkout_move=None) -> tuple[bool, list, bool]:
     # swap in a real binary up front so git survives instead of degrading to ZIP.
     # See #87876.
     git_cmd = _ensure_non_trampoline_git(git_cmd)
+    if git_dir.exists() and (enclosing := _enclosing_repo_of_checkout(git_cmd, _m().PROJECT_ROOT)):
+        print(f"✗ git resolves this checkout to the enclosing repository {enclosing}; refusing to"
+              " stash, reset or clean it.")
+        print(_damaged_checkout_message(_m().PROJECT_ROOT))
+        _record_stop("not_git_checkout")
+        sys.exit(1)
 
     # Before stash/branch logic: npm rewrites package-lock.json non-deterministically and
     # line-ending churn is machine-made dirt; both would otherwise force an autostash every update.
@@ -1815,7 +1900,7 @@ def _pause_gateways_for_update(opts):
     """Windows pauses here (venv locks); Linux/macOS only arm a pause the commit point performs."""
     try:
         return _m()._pause_windows_gateways_for_update() or _posix_pause.arm_pause(
-            no_gateway_restart=opts.no_gateway_restart)
+            no_gateway_restart=opts.no_gateway_restart, force=opts.force)
     except RuntimeError:  # update_cmd_windows._abort_on_error / ServicePauseFailed: nothing moved
         _record_stop("gateway_pause_failed")
         raise
@@ -1873,7 +1958,18 @@ def _cmd_update_impl(args, gateway_mode: bool):
     # Backup before any git/file mutation; the snapshot id (None if disabled/failed) feeds
     # the post-update cron-jobs safety net. A deliberate opt-out is recorded as a skip with its
     # reason, not as a failed step (see _record_pre_update_backup_outcome).
-    pre_update_snapshot_id = _m()._run_pre_update_backup(args)
+    # A run killed inside the backup leaves its start mark; one killed afterwards leaves the id as
+    # a fact. Either way the snapshot is work already paid for, so it is reused, not re-taken.
+    _completion_receipt.begin_stage("snapshot", mode=_resolve_pre_update_backup_mode(args))
+    resumed_snapshot_id = _resume_snapshot_id()
+    if resumed_snapshot_id:
+        print(f"  ✓ Reusing the pre-update snapshot the interrupted run captured ({resumed_snapshot_id})")
+        _record_update_step("pre_update_backup_resumed", True, f"snapshot={resumed_snapshot_id}")
+    pre_update_snapshot_id = resumed_snapshot_id or _m()._run_pre_update_backup(args)
+    if pre_update_snapshot_id and not resumed_snapshot_id:
+        # Durable the moment it exists: the id must survive a kill that lands on the next stage.
+        _completion_receipt.record_fact("pre_update_snapshot_id", str(pre_update_snapshot_id))
+        _completion_receipt.persist_running_receipt()
     _record_pre_update_backup_outcome(args, pre_update_snapshot_id)
     _record_snapshot_stage(args, pre_update_snapshot_id)
     from hermes_cli.update_stage import publish_stage
@@ -1996,6 +2092,21 @@ def _cmd_update_impl(args, gateway_mode: bool):
             print("→ Updates available (commit count unknown on this shallow checkout)")
 
         print("→ Pulling updates...")
+        # The tree move is the one stage that must never be repeated blindly: mark its START with
+        # the commit it is moving to, so a run killed mid-apply is COMPLETED, not re-fired.
+        _completion_receipt.begin_stage(
+            "apply", mode=completion_request.get("apply_mode", "git") if completion_request else "git",
+            target_sha=str(completion_request.get("expected_sha") or release_sha or "") if completion_request
+            else str(release_sha or ""))
+        resumed_apply = _resume_interrupted_apply(completion_request)
+        if resumed_apply is not None:
+            print(f"→ The previous update was interrupted after the tree moved to "
+                  f"{resumed_apply['head'][:10]}; completing it instead of re-applying.")
+            _record_update_step("apply_resumed", True, f"target={resumed_apply['head'][:12]}")
+            _apply_pulled_update(
+                git_cmd, branch, None, _plan,
+                _windows_gateway_resume=_windows_gateway_resume, completion_request=completion_request)
+            return
         movement_baseline = _pull_updates(
             git_cmd, branch, _plan.auto_stash_ref, prompt_for_restore=_plan.prompt_for_restore,
             gw_input_fn=gw_input_fn, discard_local_changes=opts.discard_local_changes,

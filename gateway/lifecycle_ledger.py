@@ -153,12 +153,32 @@ def _suspected_oom(mem: dict[str, Any]) -> bool:
     )
 
 
+_pending_unclean_evidence: Optional[dict[str, Any]] = None
+
+
 def detect_unclean_exit(home: Optional[Path] = None) -> Optional[dict[str, Any]]:
-    """Evidence dict when the previous life died uncleanly, else ``None``. Read-only."""
+    """Evidence dict when the previous life died uncleanly, else ``None``. Read-only.
+
+    Evidence captured by :func:`claim_starting` before it overwrote the sentinel is returned
+    first (single use): at a gateway boot the "starting" claim happens minutes before the
+    ``record_startup`` that reports it, and the sentinel it replaced was the only proof the
+    predecessor died.
+    """
+    global _pending_unclean_evidence
+    if _pending_unclean_evidence is not None:
+        evidence, _pending_unclean_evidence = _pending_unclean_evidence, None
+        return evidence
     sentinel = _read_json(get_lifecycle_sentinel_path(home))
     if not sentinel or sentinel.get("phase") != "running":
         return None
-    if _pid_is_sentinel_owner(sentinel.get("pid"), sentinel.get("start_time"), sentinel.get("create_time")):
+    from hermes_state_pidns import persistent_record_pidns_checkable
+    if not persistent_record_pidns_checkable(sentinel.get("pidns")):
+        # Written in another PID namespace, so its pid means nothing here (#123081). The home's
+        # gateway.lock flock does: held by another process = that life is still running.
+        from gateway.runtime_ownership import runtime_lock_held_elsewhere
+        if runtime_lock_held_elsewhere(_home_path(home)):
+            return None
+    elif _pid_is_sentinel_owner(sentinel.get("pid"), sentinel.get("start_time"), sentinel.get("create_time")):
         return None  # live owner — planned takeover in flight, not a death
     evidence: dict[str, Any] = {
         "prior_pid": sentinel.get("pid"), "prior_started_at": sentinel.get("started_at"),
@@ -255,7 +275,9 @@ def check_state_db_integrity(home: Optional[Path] = None, *, deadline_s: Optiona
         except (TypeError, ValueError):
             deadline_at = None
     try:
-        with closing(sqlite3.connect(str(path))) as conn:
+        from hermes_cli.sqlite_safe_read import connect_tracked  # tracked: raw byte probes must see this reader
+
+        with closing(connect_tracked(str(path), tracking_path=path)) as conn:
             _install_integrity_check_lease(conn, deadline_at=deadline_at)
             row = conn.execute("PRAGMA quick_check(1)").fetchone()
     except Exception as exc:
@@ -271,9 +293,10 @@ def _state_db_journal_mode(path: Path) -> Optional[str]:
     """On-disk journal mode of ``path`` via one ``PRAGMA journal_mode`` read on a short-lived
     connection (no lock outlives it); ``None`` when undeterminable.  Never raises."""
     try:
+        from hermes_cli.sqlite_safe_read import connect_tracked
         from hermes_state_wal import _on_disk_journal_mode
 
-        with closing(sqlite3.connect(str(path), timeout=1.0)) as conn:
+        with closing(connect_tracked(str(path), timeout=1.0, tracking_path=path)) as conn:
             return _on_disk_journal_mode(conn) or None
     except Exception:
         logger.debug("Could not read state.db journal mode", exc_info=True)
@@ -326,7 +349,9 @@ def record_startup(home: Optional[Path] = None, *, defer_integrity_check: bool =
     except Exception:
         logger.debug("Unclean-exit detection failed", exc_info=True)
     try:
-        claim: dict[str, Any] = {"phase": "running", "pid": os.getpid(), "start_time": time.time(), "started_at": _now_iso()}
+        from hermes_state_pidns import pid_namespace_id
+        claim: dict[str, Any] = {"phase": "running", "pid": os.getpid(), "pidns": pid_namespace_id(),
+                                 "start_time": time.time(), "started_at": _now_iso()}
         # Process birth (psutil), distinct from ``start_time`` (the ledger claim, seconds later once
         # imports finish): the Windows start attestation binds PIDs to birth time (#110020 review).
         from hermes_cli.process_identity import _process_create_time
@@ -345,6 +370,40 @@ def record_startup(home: Optional[Path] = None, *, defer_integrity_check: bool =
     except Exception:
         logger.debug("Failed to claim lifecycle sentinel", exc_info=True)
     return evidence
+
+
+def claim_starting(home: Optional[Path] = None) -> None:
+    """Cycle the sentinel to ``phase="starting"`` for THIS life at the PID-file claim.
+
+    A cold start can take minutes before ``record_startup`` claims ``phase="running"``; without
+    this, every reader of ``state/gateway.lifecycle.json`` sees the PREVIOUS (dead) pid as
+    ``running`` for the whole window. The previous life's unclean-exit evidence is captured
+    HERE, before the sentinel is overwritten, and handed to the later :func:`record_startup`
+    through ``_pending_unclean_evidence`` — otherwise the starting claim would erase the only
+    proof that a SIGKILL/OOM'd predecessor ever ran. Best-effort; never raises.
+    """
+    global _pending_unclean_evidence
+    evidence: Optional[dict[str, Any]] = None
+    try:
+        evidence = detect_unclean_exit(home)
+    except Exception:
+        logger.debug("Unclean-exit detection at the starting claim failed", exc_info=True)
+    try:
+        from hermes_state_pidns import pid_namespace_id
+
+        claim: dict[str, Any] = {"phase": "starting", "pid": os.getpid(),
+                                 "pidns": pid_namespace_id(), "start_time": time.time(),
+                                 "started_at": _now_iso()}
+        from hermes_cli.process_identity import _process_create_time
+
+        create_time = _process_create_time(os.getpid())
+        if create_time is not None:
+            claim["create_time"] = create_time
+        _write_sentinel(claim, home)
+    except Exception:
+        logger.debug("Failed to claim the starting lifecycle sentinel", exc_info=True)
+    if evidence is not None:
+        _pending_unclean_evidence = evidence
 
 
 def run_deferred_integrity_check(
@@ -474,7 +533,8 @@ def read_prior_exit_label(profile_home: Path) -> str:
     """``clean``/``unclean``/``unknown`` for the profile's last gateway life; annotates
     ``container-boot.log``.  ``running`` is unclean: the old PID namespace is gone at container boot."""
     try:
-        phase = (_read_json(get_lifecycle_sentinel_path(profile_home)) or {}).get("phase")
-        return {"exited": "clean", "running": "unclean"}.get(phase, "unknown")
+        phase = str((_read_json(get_lifecycle_sentinel_path(profile_home)) or {}).get("phase") or "")
+        # "starting" is a life that claimed the host and died before it ever ran: unclean too.
+        return {"exited": "clean", "running": "unclean", "starting": "unclean"}.get(phase, "unknown")
     except Exception:
         return "unknown"

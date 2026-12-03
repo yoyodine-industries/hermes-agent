@@ -35,10 +35,14 @@ from hermes_constants import get_hermes_home
 from cron.constants import CLAIM_TTL_INACTIVITY_HEADROOM, FIRE_CLAIM_SKEW_SECONDS, FIRE_CLAIM_TTL_SECONDS
 from cron.env_settings import cron_env_setting
 from cron.jobs_invariants import _validate_job_mode_invariants, validate_schedule_knobs
+from cron.jobs_tristate import normalize_catch_up as _normalize_catch_up, normalize_wrap_response
 from cron.jobs_model_pin import _main_model_pin
+from cron.jobs_normalize import (
+    _normalize_base_url, _normalize_context_from, _normalize_failure_deliver, _normalize_job_optional_text,
+)
 from cron import jobs_time
 from cron.scheduler_ownership import _claim_owner_is_dead
-from cron import extra_fire, store_health
+from cron import extra_fire, jobs_error_text, store_health
 from typing import Optional, Dict, List, Any, Callable, Set, Tuple, Union, Collection
 
 logger = logging.getLogger(__name__)
@@ -118,6 +122,12 @@ _fire_fence_lock_state = threading.local()
 _JOBS_LOCK_TIMEOUT_SECONDS = 30.0
 OUTPUT_DIR = CRON_DIR / "output"
 ONESHOT_GRACE_SECONDS = 120
+
+# Resume re-derivation (card t-dd76635fb1). The persisted finding stamp lives on the job record so
+# a later reader can see it; the in-memory set makes the report ONE per resume rather than one per
+# tick, keyed by (job id, resume instant) because the instant is what identifies the resume.
+_RESUME_STALE_KEY = "resume_stale"
+_resume_stale_reported: set[tuple[str, str]] = set()
 
 
 @dataclass(frozen=True)
@@ -1061,12 +1071,14 @@ def _schedule_cadence_seconds(schedule: dict[str, Any]) -> Optional[float]:
     return result
 
 
-def _append_telemetry_record(filename: str, entry: dict[str, Any], recent: list) -> None:
+def _append_telemetry_record(filename: str, entry: dict[str, Any], recent: list) -> bool:
     """Record ``entry`` in the bounded ``recent`` list and append to ``<cron_dir>/<filename>``
-    (best effort — telemetry must never break a tick). Counters stay module-level ints per
-    metric because tests reset them by name."""
-    recent.append(entry)
-    del recent[:-_TELEMETRY_RECENT_HISTORY]
+    (best effort — telemetry must never break a tick). Returns whether the LINE LANDED.
+
+    The return value exists because a caller that needs the row as its report must not consume a
+    de-dup key for a write that failed: "best effort" means the TICK is never broken, not that the
+    caller may not know. Counters stay module-level ints per metric because tests reset them by name.
+    """
     try:
         path = _current_cron_store().cron_dir / filename
         _ensure_cron_dir(path.parent)
@@ -1074,6 +1086,10 @@ def _append_telemetry_record(filename: str, entry: dict[str, Any], recent: list)
             fh.write(json.dumps(entry) + "\n")
     except Exception as exc:
         logger.debug("Could not append %s record: %s", filename, exc)
+        return False
+    recent.append(entry)
+    del recent[:-_TELEMETRY_RECENT_HISTORY]
+    return True
 
 
 def _record_persisted_error_recovery(job: dict[str, Any], previous_next_run: str) -> None:
@@ -1190,12 +1206,22 @@ def get_timezone_migration_catchup_stats() -> dict[str, Any]:
 
 def compute_next_run(
     schedule: dict[str, Any], last_run_at: Optional[str] = None, *, timezone: Any = None,
+    started_at: Optional[str] = None,
 ) -> Optional[str]:
     """Compute the next run time for a schedule as an ISO string, or None if no more runs.
 
     *timezone* is the job's pinned IANA zone (a job record or a bare zone name); None inherits
     the profile's configured zone. Every caller that advances a job's ``next_run_at`` must pass
-    it, or a pinned job is computed in the wrong zone and jumps a slot."""
+    it, or a pinned job is computed in the wrong zone and jumps a slot.
+
+    *started_at* is when the run that is finishing STARTED. For ``kind == "interval"`` a cadence
+    is a promise about DEPARTURES, so the interval lattice is anchored on that stamp rather than
+    on the completion stamp in *last_run_at*: anchoring on completion stretches every gap by the
+    pass duration (a 90-minute row over a 55-85 minute pass delivers 145-175 minute gaps while
+    still displaying "every 90m"). Callers that do not know the start keep the old behaviour.
+    The next fire is the first lattice point STRICTLY after *last_run_at*, so a run longer than
+    its interval skips the slots it overran instead of re-firing the instant it finishes.
+    """
     now = _hermes_now()
     if not isinstance(schedule, dict):
         return None
@@ -1211,7 +1237,20 @@ def compute_next_run(
         if minutes is None:
             return None
         # Add in UTC so an interval keeps its duration when the profile's UTC offset changes.
-        next_run = base_time.astimezone(UTC) + timedelta(minutes=minutes)
+        span = timedelta(minutes=minutes)
+        anchor = _parse_aware(started_at) if started_at else None
+        if anchor is not None and span > timedelta(0):
+            # START-ANCHORED LATTICE (see the docstring): the first start+k*interval that is
+            # strictly after this run's completion. `int(elapsed / span) + 1` is exactly that k,
+            # and it is what keeps an interval shorter than the runtime from busy-looping:
+            # the fire lands a full slot after the overrun, not on the completion stamp.
+            anchor_utc = anchor.astimezone(UTC)
+            completion_utc = base_time.astimezone(UTC)
+            elapsed = completion_utc - anchor_utc
+            steps = max(1, int(elapsed / span) + 1)
+            next_run = anchor_utc + span * steps
+            return next_run.astimezone(base_time.tzinfo).isoformat()
+        next_run = base_time.astimezone(UTC) + span
         return next_run.astimezone(base_time.tzinfo).isoformat()
     if kind == "cron":
         expr = schedule.get("expr")
@@ -1776,23 +1815,6 @@ def _main_model_pin() -> tuple[Optional[str], Optional[str]]:
     return (provider.lower() if provider else None), model
 
 
-def _normalize_job_optional_text(
-    value: Any, *, strip_trailing_slash: bool = False
-) -> Optional[str]:
-    if not isinstance(value, str):
-        return None
-    return (value.strip().rstrip("/") if strip_trailing_slash else value.strip()) or None
-
-
-def _normalize_base_url(value: Any) -> Optional[str]:
-    return _normalize_job_optional_text(value, strip_trailing_slash=True)
-
-
-def _normalize_str_list(items: Any) -> Optional[list[str]]:
-    """Non-blank stripped items of *items*, or None when nothing remains."""
-    return [str(j).strip() for j in items if str(j).strip()] or None
-
-
 def _normalize_enabled_toolsets(value: Any) -> Optional[list[str]]:
     """Per-job toolset allowlist. An explicitly-set EMPTY list means 'nothing allowed' and must
     persist as [] — normalizing it to None would read back as 'no restriction' (#82010). Absent
@@ -1802,22 +1824,6 @@ def _normalize_enabled_toolsets(value: Any) -> Optional[list[str]]:
     if not isinstance(value, list):
         raise ValueError("enabled_toolsets must be a list of toolset names (or [] for none).")
     return [str(j).strip() for j in value if str(j).strip()]
-
-
-def _normalize_context_from(value: Any) -> Optional[list[str]]:
-    """Accept a job id or a list of ids; anything else is None."""
-    if isinstance(value, str):
-        value = [value]
-    return _normalize_str_list(value) if isinstance(value, list) else None
-
-
-def _normalize_failure_deliver(value: Any) -> Optional[str]:
-    """failure_deliver shares deliver's value grammar; flatten str/list like the tool layer's
-    _normalize_deliver_param for direct create_job callers. Semantic validation happens at
-    resolution time via the shared deliver path."""
-    if isinstance(value, (list, tuple)):
-        return ",".join(str(p).strip() for p in value if str(p).strip()) or None
-    return _normalize_job_optional_text(value)
 
 
 def _normalize_reasoning_effort(value: Any) -> Optional[str]:
@@ -1871,13 +1877,6 @@ def _normalize_job_script_timeout(value: Any) -> Optional[int]:
 
 # Normalizers for create_job (all fields) / update_job (present fields). Invalid values raise BEFORE
 # storing.
-def _normalize_catch_up(value: Any) -> Optional[bool]:
-    """``catch_up``: True runs one catch-up for missed slots, False skips them, None = default."""
-    if value is None or isinstance(value, bool):
-        return value
-    raise ValueError("catch_up must be true, false, or null (use the default).")
-
-
 _CREATE_FIELD_NORMALIZERS: dict[str, Callable[[Any], Any]] = {
     "model": _normalize_job_optional_text,
     "provider": _normalize_job_optional_text,
@@ -1894,6 +1893,7 @@ _CREATE_FIELD_NORMALIZERS: dict[str, Callable[[Any], Any]] = {
     "timezone": jobs_time.normalize_timezone,
     "grace_minutes": jobs_time.normalize_grace_minutes,
     "catch_up": _normalize_catch_up,
+    "wrap_response": normalize_wrap_response,
     "script_timeout_seconds": _normalize_job_script_timeout,
 }
 _UPDATE_FIELD_NORMALIZERS: dict[str, Callable[[Any], Any]] = {
@@ -1909,6 +1909,7 @@ _UPDATE_FIELD_NORMALIZERS: dict[str, Callable[[Any], Any]] = {
     "timezone": jobs_time.normalize_timezone,
     "grace_minutes": jobs_time.normalize_grace_minutes,
     "catch_up": _normalize_catch_up,
+    "wrap_response": normalize_wrap_response,
     "script_timeout_seconds": _normalize_job_script_timeout,
 }
 
@@ -1965,6 +1966,7 @@ def create_job(
     interpreter: Optional[str] = None,
     timezone: Optional[str] = None,
     grace_minutes: Optional[int] = None,
+    wrap_response: Optional[bool] = None,
 ) -> dict[str, Any]:
     """Create a new cron job and return the stored record.
 
@@ -1979,7 +1981,7 @@ def create_job(
     interpreter: absolute/``~`` Python for ``.py`` script/monitor_script, validated at run time
     (a venv can be rebuilt or moved after creation). timezone: IANA key pinning the schedule's
     wall clock (None/'' = inherit the profile zone). grace_minutes: catch-up window override
-    (0 = never catch up)."""
+    (0 = never catch up). wrap_response: None inherits cron.wrap_response, a bool overrides it."""
     if not isinstance(paused, bool):
         raise ValueError("paused must be a boolean.")
     if paused_reason is not None and not isinstance(paused_reason, str):
@@ -2082,7 +2084,7 @@ def create_job(
         ("attach_to_session", normalized_attach), ("reasoning_effort", normalized_reasoning_effort),
         ("failure_deliver", f["failure_deliver"]), ("interpreter", f["interpreter"]),
         ("timezone", f["timezone"]), ("grace_minutes", f["grace_minutes"]),
-        ("catch_up", f["catch_up"]),
+        ("catch_up", f["catch_up"]), ("wrap_response", f["wrap_response"]),
         ("script_timeout_seconds", f["script_timeout_seconds"]),
     ):
         if value is not None:
@@ -2344,44 +2346,212 @@ def pause_job(job_id: str, reason: Optional[str] = None) -> Optional[dict[str, A
     })
 
 
-def resume_job(job_id: str) -> Optional[dict[str, Any]]:
-    """Resume a paused job. Accepts a job ID or name.
+def _resume_measurement(job: dict[str, Any], carried: Optional[str],
+                        derived: Optional[str], now: datetime) -> dict[str, Any]:
+    """How far out of date the carried slot was at the resume — MEASURED, UNMEASURED, or N/A.
 
-    A recurring job paused across one of its slots must not lose that slot silently: the stored
-    ``next_run_at`` (already past) survives resume as the due instant, and the ordinary late /
-    catch-up / ``cron.catch_up_missed`` policy in the due scan decides what happens to it — one
-    fire or a logged skip, never a silent re-anchor past it (#113603). One-shots and future
-    instants recompute from now as before.
+    A resume re-derives the slot (card t-dd76635fb1), so a job paused for hours no longer fires at
+    the operator's minute — but the re-anchoring must not be SILENT either: how far out of date the
+    stored instant was is the only evidence of how long the pause really lasted, and a silent
+    correction destroys it.
+
+    THE UNMEASURED CASE IS ITS OWN STATE (review, t-dd76635fb1 §3). With croniter missing the
+    cadence cannot be computed, and writing ``stale: false`` there is indistinguishable from a
+    resume measured to be inside one interval — "nothing to report" and "nothing could be
+    measured" would share a row. So every row carries ``measured`` and a ``reason``, and the
+    unmeasured row states ``cadence_seconds: null, measured: false, cadence_unknown``. The
+    no-page rule still holds: an unmeasurable lateness is not a FINDING, only an unmeasured row.
+    """
+    measurement: dict[str, Any] = {
+        "carried_next_run_at": carried,
+        "derived_next_run_at": derived,
+        "resumed_at": now.isoformat(),
+        "late_seconds": None,
+        "cadence_seconds": None,
+        "intervals_late": None,
+        "measured": False,
+        "stale": False,
+        "reason": None,
+    }
+    if job["schedule"].get("kind") not in {"cron", "interval"}:
+        measurement["reason"] = "not_a_cadence_schedule"   # a one-shot keeps its own grace rule
+        return measurement
+    if not carried:
+        measurement["reason"] = "no_carried_slot"
+        return measurement
+    carried_dt = _parse_aware(carried)
+    if carried_dt is None:
+        measurement["reason"] = "carried_unparseable"
+        return measurement
+    if not _instant_at_or_before(carried_dt, now):
+        measurement["reason"] = "carried_in_future"
+        return measurement
+    late = (now - carried_dt).total_seconds()
+    measurement["late_seconds"] = round(late, 1)
+    cadence = _schedule_cadence_seconds(job["schedule"])
+    if not cadence:
+        measurement["reason"] = "cadence_unknown"          # croniter missing: NOT "fresh"
+        return measurement
+    measurement.update({
+        "measured": True,
+        "cadence_seconds": cadence,
+        "intervals_late": round(late / cadence, 2),
+        # One interval is expected to elapse while paused (the job was paused across it); MORE
+        # than one means the stored instant stopped describing this job's cadence.
+        "stale": late > cadence,
+        "reason": "stale" if late > cadence else "within_one_interval",
+    })
+    return measurement
+
+
+def _resume_stale_finding(job: dict[str, Any], carried: Optional[str],
+                          derived: Optional[str], now: datetime) -> Optional[dict[str, Any]]:
+    """The NAMED finding for a resume whose carried slot is more than one interval stale.
+
+    A thin view over :func:`_resume_measurement`: the finding exists only when the lateness was
+    MEASURED and exceeded one interval. An unmeasured lateness (croniter missing) is a row, never
+    a finding — every resume on a box without croniter would page someone — and a measured-fresh
+    resume is a row with ``reason: within_one_interval``.
+    """
+    measurement = _resume_measurement(job, carried, derived, now)
+    return measurement if measurement.get("stale") else None
+
+
+#: How many resume rows stay in the file before it is rotated. Every resume appends a row, and a
+#: resume is not rare, so this file grows for the life of the install; keep the newest half.
+_RESUME_PAIR_MAX_LINES = 5_000
+
+
+def _rotate_resume_pairs(path: Any) -> None:
+    """Keep the newest half of ``cron_resumes.jsonl`` once it passes the cap (best effort)."""
+    try:
+        lines = path.read_text(encoding="utf-8", errors="replace").splitlines()
+        if len(lines) <= _RESUME_PAIR_MAX_LINES:
+            return
+        keep = lines[-(_RESUME_PAIR_MAX_LINES // 2):]
+        tmp = path.with_suffix(path.suffix + ".tmp")
+        tmp.write_text("\n".join(keep) + "\n", encoding="utf-8")
+        os.replace(tmp, path)
+    except Exception as exc:                      # retention must never break a resume
+        logger.debug("Could not rotate %s: %s", path, exc)
+
+
+def _record_resume_pair(job: dict[str, Any], measurement: dict[str, Any], door: str) -> None:
+    """Append the ``carried -> derived`` pair for one resume, stale or not.
+
+    Recorded on EVERY resume, because the pair is the receipt for clause (a) and a reader cannot
+    reconstruct it afterwards: the stored instant is overwritten by the very operation being
+    accounted for. The row carries the DOOR that resumed (four callers reach ``resume_job``, and a
+    receipt-path resume must be legible as one) and the measurement, including the unmeasured case.
+    """
+    entry = {
+        "job_id": job.get("id"),
+        "name": job.get("name") or job.get("id"),
+        "door": door,
+    }
+    entry.update(measurement)
+    if _append_telemetry_record("cron_resumes.jsonl", entry, []):
+        try:
+            _rotate_resume_pairs(_current_cron_store().cron_dir / "cron_resumes.jsonl")
+        except Exception:                          # retention is never allowed to break a resume
+            pass
+    return
+
+
+def report_resume_stale(job: dict[str, Any], now: Optional[datetime] = None) -> None:
+    """Raise the resume finding ONCE, on the first tick after the job was resumed.
+
+    Clause (c) of card t-dd76635fb1: the re-derivation happens at resume, but the reader who needs
+    to know is the operator watching the SCHEDULE, and the tick is where a schedule is read.
+
+    THE RECORD IS THE AUTHORITY (review §2). De-dup used to live in a per-process set that cleared
+    past 512 keys, so a gateway restart re-warned a resume already reported, a gateway and a CLI
+    caller each reported the same resume, and after 512 findings every prior key was forgotten.
+    The persisted stamp on the record now carries ``reported_at``, set only after the row LANDED;
+    the in-process set stays as an optimisation and is never the mechanism.
+
+    A WRITE THAT FAILED IS NOT A REPORT (review §1): the row is appended first and the warning,
+    the stamp and the key all follow a successful append, so a failed telemetry write leaves the
+    finding reportable on the next tick instead of consuming its own de-dup key.
+    """
+    finding = job.get(_RESUME_STALE_KEY)
+    if not isinstance(finding, dict):
+        return
+    if finding.get("reported_at"):
+        return                                     # already reported, by any process
+    key = (str(job.get("id")), str(finding.get("resumed_at")))
+    if key in _resume_stale_reported:              # in-process optimisation only
+        return
+    observed_at = (now or _hermes_now()).isoformat()
+    row = dict(finding, job_id=job.get("id"), name=job.get("name") or job.get("id"),
+               observed_at=observed_at)
+    if not _append_telemetry_record("cron_resume_stale.jsonl", row, []):
+        logger.debug("Resume-stale row for job %s did not land; it stays unreported for the next "
+                     "tick rather than being consumed here.", job.get("id"))
+        return
+    logger.warning(
+        "Cron job '%s' resumed %.0f MINUTES late (%s intervals of %ss): carried %s, derived %s "
+        "at the resume. The stored instant was more than one interval stale, so this is a NAMED "
+        "finding and not a catch-up (card t-dd76635fb1).",
+        job.get("name") or job.get("id"),
+        (finding.get("late_seconds") or 0) / 60.0, finding.get("intervals_late"),
+        finding.get("cadence_seconds"), finding.get("carried_next_run_at"),
+        finding.get("derived_next_run_at"))
+    try:
+        update_job(job.get("id"), {_RESUME_STALE_KEY: dict(finding, reported_at=observed_at)})
+    except Exception as exc:                       # the row exists; a retry would duplicate it
+        logger.debug("Could not stamp reported_at on job %s: %s", job.get("id"), exc)
+    _resume_stale_reported.add(key)
+    if len(_resume_stale_reported) > 512:
+        _resume_stale_reported.clear()
+        _resume_stale_reported.add(key)
+
+
+def resume_job(job_id: str, door: str = "cli") -> Optional[dict[str, Any]]:
+    """Resume a paused job. Accepts a job ID or name; ``door`` names the caller that did it.
+
+    THE SLOT IS ALWAYS RE-DERIVED FROM THE JOB'S OWN SCHEDULE, in this operation (card
+    t-dd76635fb1). A paused job used to resume carrying the instant it was paused across, so a
+    job due 10.5h ago fired at whatever minute the operator resumed it — the departure then
+    proved the hand and not the schedule, the same shape as a launcher reporting its own status.
+
+    Clause (b): the derived instant is the NEXT occurrence of the job's own expression, so a
+    stale job never fires at the resume minute. A catch-up is a decision, never an accident of
+    when someone typed `resume`. Clause (c): a carried instant more than one interval behind the
+    resume is a NAMED finding on the first post-resume tick (``report_resume_stale``), so the
+    re-anchoring is measured rather than silent. Clause (a): the pair carried -> derived is
+    appended to ``cron_resumes.jsonl`` for every resume, with the door and the measurement.
+
+    One-shots keep their own rule: a `once` job whose time has passed the grace window can never
+    fire and raises, because there is no expression to derive the next occurrence from.
     """
     job = resolve_job_ref(job_id)
     if not job:
         return None
-    stored_next = job.get("next_run_at")
-    stored_dt = _parse_aware(stored_next) if stored_next else None
-    if (
-        job["schedule"].get("kind") in {"cron", "interval"}
-        and stored_dt is not None
-        and _instant_at_or_before(stored_dt, _hermes_now())
-    ):
-        next_run_at = stored_next
-        logger.info(
-            "Job '%s' resumed with occurrence %s that elapsed while paused kept due; the next "
-            "tick fires it (late/catch-up) or logs the skip.",
-            job.get("name", job["id"]), stored_next)
-    else:
-        next_run_at = compute_next_run(job["schedule"], timezone=job.get("timezone"))
+    carried = job.get("next_run_at")
+    now = _hermes_now()
+    next_run_at = compute_next_run(job["schedule"], timezone=job.get("timezone"))
     if next_run_at is None and job["schedule"].get("kind") == "once":
         run_at = job["schedule"].get("run_at", "unknown")
         raise ValueError(
             f"Cannot resume: one-shot time {run_at} is in the past "
             f"(grace window: {ONESHOT_GRACE_SECONDS}s) and will never fire.")
-    return update_job(job["id"], {
+    measurement = _resume_measurement(job, carried, next_run_at, now)
+    finding = measurement if measurement.get("stale") else None
+    update: dict[str, Any] = {
         "enabled": True,
         "state": "scheduled",
         "paused_at": None,
         "paused_reason": None,
         "next_run_at": next_run_at,
-    })
+    }
+    if finding:
+        update[_RESUME_STALE_KEY] = finding
+    elif _RESUME_STALE_KEY in job:
+        update[_RESUME_STALE_KEY] = None
+    resumed = update_job(job["id"], update)
+    _record_resume_pair(job, measurement, door)
+    return resumed
 
 
 def trigger_job(job_id: str, extra_prompt: Optional[str] = None) -> Optional[dict[str, Any]]:
@@ -2543,7 +2713,7 @@ def note_fire_forward_failure(job_id: str, detail: str) -> bool:
     clears it."""
     def apply(jobs, _i, job):
         job["last_fire_error"] = {
-            "at": _hermes_now().isoformat(), "detail": str(detail or "")[:500]}
+            "at": _hermes_now().isoformat(), "detail": jobs_error_text.sanitize_persisted_error(str(detail or ""))[:500]}
         save_jobs(jobs)
         return True
 
@@ -2564,7 +2734,7 @@ def _record_run_outcome(
     job["last_status"] = status or (
         "error" if not success else ("delivery_failed" if delivery_failed else "ok"))
     cancelled = status == "cancelled"  # an operator stop is not a failure
-    job["last_error"] = None if success or cancelled else error
+    job["last_error"] = None if success or cancelled else jobs_error_text.sanitize_persisted_error(error)
     if success:
         # Healthy run: drop the alert-once dedup markers so a FUTURE break re-alerts, and clear
         # the forward-failure stamp so it only describes CURRENT auto-fire health.
@@ -2580,8 +2750,8 @@ def _record_run_outcome(
         # a monitor sampling jobs.json then sees a permanently green job. last_failure
         # survives success (latest failure wins); the recency window is the consumer's
         # call. Delivery failures keep their own sticky last_delivery_error.
-        job["last_failure"] = {"at": now, "detail": error or (status or "run failed")}
-    job["last_delivery_error"] = delivery_error
+        job["last_failure"] = {"at": now, "detail": jobs_error_text.sanitize_persisted_error(error) or (status or "run failed")}
+    job["last_delivery_error"] = jobs_error_text.sanitize_persisted_error(delivery_error)
     # Clear both claims: the run is over, so the job is claimable again.
     job["fire_claim"] = None
     job.pop("pending_slot", None)
@@ -2620,8 +2790,16 @@ def _advance_after_run(job: dict[str, Any], now: str, *, ladder_rung: bool = Fal
             _complete_job_record(job)
             return
 
+    # THE SCHEDULE REPORTS THE RUN, SO AN INTERVAL COUNTS DEPARTURES (card t_f7d817aa C): the
+    # dispatch stamp is when THIS occurrence STARTED, and it is the anchor an interval must use.
+    # Only a dispatch writes it (`_due_scan`), so a manual run or a resumed job hands over the
+    # last dispatched start - still the last departure, which is what a cadence counts.
+    dispatch = job.get("last_dispatch")
+    started_at = None
+    if isinstance(dispatch, dict):
+        started_at = str(dispatch.get("dispatched_at") or "") or None
     job["next_run_at"] = compute_next_run(
-        job["schedule"], now, timezone=job.get("timezone"))
+        job["schedule"], now, timezone=job.get("timezone"), started_at=started_at)
     if job["next_run_at"] is not None:
         if job.get("state") != "paused":
             job["state"] = "scheduled"
@@ -2711,6 +2889,9 @@ def mark_job_run(
             quota_hold.plan_hold(job, quota_hold_seconds, recover_consumed_fire=recover_consumed_fire)
         else:
             quota_hold.clear_state(job)
+        # A run rewrites all jobs, including legacy failure stamps on idle siblings.
+        for stored_job in jobs:
+            jobs_error_text.scrub_retained_stamps(stored_job)
         save_jobs(jobs)
         return True
 
@@ -3334,12 +3515,106 @@ def _restore_unclaimed_slot(job: dict[str, Any], scan: _DueScan) -> Optional[str
     return slot
 
 
-def _evaluate_due_job(job: dict[str, Any], scan: _DueScan, run_claim_ttl: float) -> bool:
+# --------------------------------------------------------------------------- #
+# THE CRON SEAM OF THE FLEET HOLD (card t_2f60a701)
+#
+# ``agent.estop.work_admitted`` is the ONE predicate for "may new work start in this lane", and
+# the kanban dispatch seam already gates on it. CRON DID NOT, and that gap is why a maintenance
+# window could not produce a lull: every job in every home kept firing straight through the
+# window's own hold, so a gate that parked the fleet and then measured for quiet only ever
+# measured its own cadence. (Measured 2026-11-03: fourteen consecutive departures died at
+# ``drain_gate`` classified ``cadence``.)
+#
+# The rule is deliberately stronger than "do not dispatch": a slot that elapses under a hold is
+# COLLAPSED to the next live slot -- never fired late, never replayed on release. A hold lifted
+# after nine jobs missed an occurrence must not fire those nine at one instant.
+# --------------------------------------------------------------------------- #
+
+_HOLD_LOG_INTERVAL_S = 600.0
+_hold_logged: Dict[Tuple[str, str], float] = {}
+
+
+def cron_store_lane(store: "_CronStorePaths | None" = None) -> str:
+    """The lane a cron store belongs to: ``default`` at a hermes home, else ``profiles/<lane>``.
+
+    Read from the STORE'S OWN PATH -- the same rule the fleet's hold scoping uses -- so a job is
+    attributed to the home it lives in and never to whichever profile happens to be scheduling.
+    """
+    try:
+        home = Path((store or _current_cron_store()).cron_dir).parent
+    except Exception:
+        return ""
+    if home.parent.name == "profiles":
+        return home.name
+    return "default"
+
+
+def hold_admission():
+    """``(work_admitted, state, lane)`` while a hold is live for this home, else ``None``.
+
+    Read ONCE per scan so a single tick can never see two different modes. FAIL-OPEN on purpose:
+    a scheduler that stops because the estop helper could not be read is a fleet-wide silent stop
+    with no owner, which is worse than one late job. An unreadable hold therefore changes nothing.
+    """
+    try:
+        from agent import estop
+
+        state = estop.read_state()
+    except Exception:  # noqa: BLE001 - see fail-open above
+        logger.debug("cron: estop state unreadable; no hold applied", exc_info=True)
+        return None
+    if not getattr(state, "engaged", False):
+        return None
+    lane = cron_store_lane()
+    if not lane:
+        return None
+    return (estop.work_admitted, state, lane)
+
+
+def _defer_under_hold(d: "_DueJob", recurring: bool, admission) -> bool:
+    """True when this job's slot must be COLLAPSED instead of dispatched: its lane is held."""
+    if admission is None:
+        return False
+    admitted, state, lane = admission
+    try:
+        if admitted(lane, state=state):
+            return False
+    except Exception:  # noqa: BLE001 - fail open, exactly as hold_admission() does
+        return False
+    key = (lane, str(d.job.get("id") or ""))
+    now_mono = time.monotonic()
+    last = _hold_logged.get(key)
+    if last is None or now_mono - last >= _HOLD_LOG_INTERVAL_S:
+        if len(_hold_logged) > 512:
+            _hold_logged.clear()
+        _hold_logged[key] = now_mono
+        logger.info(
+            "cron: job '%s' is due but lane '%s' is HELD by an estop hold - slot %s is "
+            "collapsed to the next live slot, never fired late",
+            d.label, lane, d.next_run)
+    if recurring:
+        new_next = d.recompute_next()
+        if new_next:
+            d.scan.persist(d.job["id"], next_run_at=new_next)
+    else:
+        # A one-shot is an INTENT, not a cadence: it keeps its place, slid forward to now so the
+        # ordinary grace gate cannot retire it while the hold is up, and fires once on release.
+        d.scan.persist(d.job["id"], next_run_at=d.scan.now.isoformat())
+    return True
+
+
+def _evaluate_due_job(job: dict[str, Any], scan: _DueScan, run_claim_ttl: float,
+                      admission=None) -> bool:
     """Decide whether one enabled, non-terminal job fires this tick, persisting any repairs.
     Ordering matters: recover missing next_run_at, repair timezone shifts, re-arm stale-error
     recurring jobs; then once due: re-anchor stale cron instants, fast-forward missed recurring
     runs, retire/guard one-shots, and finally stamp the run claim / dispatch record."""
     now = scan.now
+    # Clause (c) of t-dd76635fb1: a resume that re-anchored a slot more than one interval stale
+    # raises its NAMED finding HERE, on the first tick the job is seen after the resume - the
+    # schedule is read at the tick, so the tick is where a re-anchoring has to be legible.
+    if job.get(_RESUME_STALE_KEY):
+        report_resume_stale(job, now)
     # Cross-process guard: another process's live one-shot run_claim (younger than TTL) — do NOT
     # re-dispatch. Malformed/future-dated claims (clock/TZ skew) count as stale, never eternally
     # fresh.
@@ -3378,6 +3653,12 @@ def _evaluate_due_job(job: dict[str, Any], scan: _DueScan, run_claim_ttl: float)
         return False
     d.next_run_dt = _rearm_stale_error_recurring(d)
     if _instant_after(d.next_run_dt, now):
+        return False
+
+    # THE HOLD GATE (card t_2f60a701). A due job whose lane is held never dispatches, and its slot
+    # collapses: the maintenance window parks the fleet BEFORE it measures, so the lull it waits
+    # for is one it can actually reach. A manual trigger is a direct operator act and is not held.
+    if not manual_run and _defer_under_hold(d, recurring, admission):
         return False
 
     # Only the dispatch snapshot carries this field; never infer it from a later stamp.
@@ -3434,6 +3715,9 @@ def _get_due_jobs_locked() -> list[dict[str, Any]]:
     jobs = [_apply_skill_fields(j) for j in copy.deepcopy(raw_jobs)]
     # One-shot run-claim TTL, resolved once per scan (see _oneshot_run_claim_ttl_seconds).
     run_claim_ttl = _oneshot_run_claim_ttl_seconds()
+    # THE FLEET HOLD, read ONCE for the whole tick (card t_2f60a701): every job in this store is
+    # judged against the same state, so one tick can never see two different modes.
+    admission = hold_admission()
 
     # Retention sweep: completed one-shots are kept for inspection but must not accumulate forever.
     if _sweep_completed_oneshots(raw_jobs, scan.now, removed_ids=scan.removed):
@@ -3453,7 +3737,7 @@ def _get_due_jobs_locked() -> list[dict[str, Any]]:
             if _has_pause_marker(job):
                 _self_disable_half_paused(job, scan)
                 continue
-            if _evaluate_due_job(job, scan, run_claim_ttl):
+            if _evaluate_due_job(job, scan, run_claim_ttl, admission):
                 due.append(job)
         except Exception:
             logger.exception(

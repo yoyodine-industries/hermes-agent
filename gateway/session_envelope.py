@@ -314,6 +314,8 @@ def restore_native(payload, runner=None):
                         message_type=MessageType(envelope.get('message_type', 'text')),
                         media_urls=restore_native_media(envelope.get('media', [])),
                         **deepcopy(envelope['event']))
+    from gateway.session_moa_turn import restore_moa_turn
+    restore_moa_turn(envelope, event)
     if 'automation' in envelope:
         event.internal = True
         if envelope['automation'].get('heartbeat'):
@@ -323,6 +325,10 @@ def restore_native(payload, runner=None):
         from gateway.session_automation import automation_display_metadata, automation_notification_metadata
         event.metadata.update(automation_notification_metadata(envelope['automation']))
         event.metadata.update(automation_display_metadata(envelope['automation']))
+        if envelope['automation'].get('turn_author') is not None:
+            # A relayed peer DM keeps its author on the way back in, so the replayed event is the
+            # same fact the FIFO classified: no notice ever carries one (gateway/session_automation).
+            event.metadata['turn_author'] = deepcopy(envelope['automation']['turn_author'])
     return event
 
 

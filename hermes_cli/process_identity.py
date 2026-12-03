@@ -56,12 +56,9 @@ _LEDGER_LOCK = threading.Lock()
 def install_id(project_root: Optional[Path] = None) -> str:
     """Stable 12-hex identifier for THIS install (derived from its path)."""
     if project_root is None:
-        try:
-            from hermes_constants import PROJECT_ROOT as _root
+        from hermes_cli._startup_fast import project_root_str
 
-            project_root = Path(_root)
-        except Exception:
-            project_root = Path(__file__).resolve().parent.parent
+        project_root = Path(project_root_str())
     try:
         canonical = str(Path(project_root).resolve()).lower()
     except OSError:
@@ -90,6 +87,32 @@ def process_birth(proc) -> float:
             except TypeError:  # a psutil without the monotonic read: fall back to the adjusted one
                 pass
     return float(proc.create_time())
+
+
+def birth_uses_adjusted_reference(proc) -> bool:
+    """True when ``process_birth(proc)`` is psutil's ADJUSTED ``create_time()``.
+
+    Only the adjusted reading carries psutil's boot-reference shift (``INIT_BOOT_TIME`` vs
+    ``boot_time()``), so only it needs the caller to undo that shift. On macOS ``process_birth``
+    takes the kernel's monotonic start, which NO psutil generation adjusts -- undoing a shift it
+    never applied moves a live process's reading by exactly the clock step, which is the same false
+    dead read from the other side. Measured on psutil 7.2.2 / Python 3.14.8: with
+    ``INIT_BOOT_TIME = boot_time() + 9``, ``adjust_proc_create_time()`` shifts by 9.0 s and a fresh
+    ``Process.create_time()`` moves by 9.0 s, while the monotonic reading does not move at all.
+    """
+    import psutil
+    if not getattr(psutil, "MACOS", False):
+        return False  # Linux/Windows apply no per-process reference (see process_birth)
+    platform_proc = getattr(proc, "_proc", None)
+    if platform_proc is None:
+        return True  # process_birth falls back to the adjusted read
+    try:
+        platform_proc.create_time(monotonic=True)
+    except TypeError:  # a psutil without the monotonic read: process_birth used the adjusted one
+        return True
+    except Exception:
+        return False
+    return False
 
 
 def worker_birth(proc) -> float:
@@ -134,11 +157,31 @@ def _process_create_time(pid: Optional[int] = None) -> Optional[float]:
 
 @functools.lru_cache(maxsize=1)
 def _live_boot_id() -> Optional[str]:
-    """The kernel's id for the running boot (Linux); ``None`` elsewhere or when unreadable."""
+    """The kernel's id for the running boot; ``None`` when the platform cannot tell us.
+
+    Linux reads ``/proc/sys/kernel/random/boot_id``. macOS has no such file, but
+    ``kern.boottime`` is the boot's wall-clock second: constant for the life of the boot and
+    distinct across reboots, which is exactly the identity a stale claim needs (R1,
+    t_38413d8f). Cached: one ``sysctl`` per process, never per marker probe. A platform that
+    cannot name its boot records no id at all, so its claims fall back to the age ceiling
+    instead of comparing ``None`` to ``None``.
+    """
     try:
         return Path("/proc/sys/kernel/random/boot_id").read_text(encoding="utf-8").strip() or None
     except OSError:
-        return None
+        pass
+    if sys.platform == "darwin":
+        with suppress(Exception):
+            out = subprocess.run(["sysctl", "-n", "kern.boottime"], capture_output=True,
+                                 text=True, timeout=3, check=False).stdout
+            digits = "".join(ch for ch in (out.partition("sec = ")[2].partition(",")[0]) if ch.isdigit())
+            return f"mac:{digits}" if digits else None
+    return None
+
+
+def live_boot_id() -> Optional[str]:
+    """Public spelling of :func:`_live_boot_id` for claim/liveness readers (update marker)."""
+    return _live_boot_id()
 
 
 # No live process has a negative boot_start, so an entry from an earlier boot never matches.

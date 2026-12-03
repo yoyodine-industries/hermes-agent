@@ -28,7 +28,7 @@ from hermes_cli.kanban_filing_policy import is_refusal as kb_is_filing_refusal
 from hermes_cli.kanban_output import (
     _ATTACHMENT_FIELDS, _RUNS_RUN_FIELDS, _SHOW_RUN_FIELDS, BOARD_PIN_REMEDY, _bulk_apply, _err,
     _fmt_counts, _fmt_task_line, _fmt_ts, _json_out, _obj_dict, _print_json,
-    _task_to_dict,
+    _task_to_dict, fmt_loss_line,
 )
 from hermes_cli.kanban_boards import _dispatch_boards
 from hermes_cli.kanban_ops import (
@@ -454,6 +454,41 @@ def _cmd_assignees(args: argparse.Namespace) -> int:
     return 0
 
 
+def _priority_receipt_lines(trail, stored):
+    """The create receipt, every number taken FROM the card's own records.
+
+    Two things a reader must be able to tell without diffing two numbers by hand: whether the
+    value was CLAMPED or honoured (the birth record says so, in words), and whether the value
+    the card now holds is still the one it was born with. The second matters because a card can
+    be re-ranked after birth by the gate invariant, and a birth record printed as if it were the
+    current value would be a second, wrong number for one filing.
+    """
+    birth = (trail or {}).get("birth") or {}
+    moved = (trail or {}).get("moved") or {}
+    if not birth:
+        return []
+
+    def num(value):
+        return "-" if value is None else value
+
+    tier = (birth.get("queue_tier") or birth.get("target_band")
+            or birth.get("tier_from_assignee") or "-")
+    lines = ["priority record: asked %s -> born %s | tier %s | clamped %s | rule %s | %s" % (
+        num(birth.get("asked")), num(birth.get("applied")), tier,
+        "yes" if birth.get("clamped") else "no", birth.get("rule") or "policy",
+        birth.get("reason") or birth.get("error") or "-")]
+    born = birth.get("applied")
+    if born is not None and stored is not None and str(born) != str(stored):
+        if moved:
+            lines.append("priority moved after birth: %s -> %s (cause %s, gate %s at %s)" % (
+                num(born), num(stored), moved.get("cause") or "-", moved.get("gate") or "-",
+                num(moved.get("gate_priority"))))
+        else:
+            lines.append("priority moved after birth: %s -> %s (NO RECORD of the move: the "
+                         "stored value is unaccounted for)" % (num(born), num(stored)))
+    return lines
+
+
 def _cmd_create(args: argparse.Namespace) -> int:
     from agent.delegation_context import is_dispatcher_owned_worker_context
 
@@ -546,14 +581,25 @@ def _cmd_create(args: argparse.Namespace) -> int:
                     print(f"filing policy: {record.get('policy', '-')}", file=sys.stderr)
                 return 3
             task = kb.get_task(conn, task_id)
+            # Read the decision the door ALREADY wrote, inside the same connection: the receipt
+            # is the record, and a reader must never have to re-derive it from two numbers.
+            priority_trail = kb.priority_receipt(conn, task_id, task.priority)
     except InboxRefusal as exc:
         # A usage refusal, not a board fault: rc 2 so a shell can tell "the provenance could
         # not be proved" from "the card said no", and nothing was written.
         return _err(f"kanban: --from-inbox: {exc}", 2)
     if getattr(args, "json", False):
-        _print_json({**_task_to_dict(task), **kb.receipt_fields(outcome)})
+        payload = {**_task_to_dict(task), **kb.receipt_fields(outcome)}
+        if priority_trail.get("birth") or priority_trail.get("moved"):
+            payload["priority_receipt"] = priority_trail
+        _print_json(payload)
     else:
-        print(f"Created {task_id}  ({task.status}, assignee={task.assignee or '-'})")
+        # The STORED priority on every create, even when it equals the ask: "Created" is never
+        # the whole story about a field the caller set.
+        print(f"Created {task_id}  ({task.status}, assignee={task.assignee or '-'}, "
+              f"priority={task.priority})")
+        for line in _priority_receipt_lines(priority_trail, task.priority):
+            print("  " + line)
         # Same words as `hermes kanban link`: a card FILED behind a parent nobody will finish
         # is the same silent park, and stderr keeps `Created <id>` parsable on stdout.
         if outcome.parents:
@@ -653,6 +699,21 @@ def _cmd_list(args: argparse.Namespace) -> int:
             include_archived=args.archived, order_by=getattr(args, "sort", None),
             workflow_template_id=args.workflow_template_id, current_step_key=args.current_step_key,
         )
+        # A listing that SHOWS the reserved tranche must DECLARE the order it is showing it in
+        # (ruling platform-stl 2026-11-08 item 2, card t_a1890b04). An ordinary listing stays
+        # quiet: the declaration is about a rung, not about every listing. `--sort` overrides
+        # the dispatcher's order, so the declaration carries the sort ACTUALLY in force too —
+        # otherwise it would describe a query the list did not run (review round 1, item 2).
+        if any(kb.priority_in_tranche(getattr(t, "priority", None)) for t in tasks):
+            order_lines = kb.tranche_order_lines(
+                conn, listing_sort=getattr(args, "sort", None)
+            )
+        else:
+            order_lines = []
+    # Machine readers: this array SHAPE is the `ls --json` contract, so the declaration rides
+    # `dispatch --json` (`tranche_order`) rather than a top-level key here — wrapping the array
+    # would break every existing consumer. Machine LISTINGS are out of scope by decision
+    # (platform-stl review round 1, item 3, card t_a1890b04).
     if _json_out(args, [_task_to_dict(t) for t in tasks]):
         return 0
     # Passive discoverability: only multi-board users see which board this is.
@@ -667,6 +728,10 @@ def _cmd_list(args: argparse.Namespace) -> int:
     if not tasks:
         print("(no matching tasks)")
         return 0
+    if order_lines:
+        for line in order_lines:
+            print(line)
+        print()
     for t in tasks:
         print(_fmt_task_line(t))
     return 0
@@ -701,7 +766,9 @@ def _cmd_show(args: argparse.Namespace) -> int:
     if rc:
         return rc
     graph = None
+    lane_ctx = None
     want_json = getattr(args, "json", False)
+    from hermes_cli import kanban_diagnostics as kd
     with kbc.connect_closing() as conn:
         task = kb.get_task(conn, args.task_id)
         if not task:
@@ -715,6 +782,9 @@ def _cmd_show(args: argparse.Namespace) -> int:
         latest_summary = kb.latest_summary(conn, args.task_id)
         if not want_json:
             graph = kb.task_graph_context(conn, task.id)
+            # Lane START evidence: stranded_in_ready triggers on a failed start or
+            # a dead lane, never on queue depth.
+            lane_ctx = kd.build_lane_context(conn)
 
     if want_json:
         _print_json({
@@ -765,10 +835,9 @@ def _cmd_show(args: argparse.Namespace) -> int:
     field("created", f"{_fmt_ts(task.created_at)} by {task.created_by or '-'}")
 
     # Diagnostics up top so CLI users see distress signals before scrolling.
-    from hermes_cli import kanban_diagnostics as kd
     diags = kd.compute_task_diagnostics(
         task, events, runs, graph=graph,
-    )
+        config={"_lane_context": lane_ctx} if lane_ctx else None)
     if diags:
         print(f"\n  Diagnostics ({len(diags)}):")
         _print_diagnostics(diags, "    ", with_kind=False)
@@ -806,6 +875,9 @@ def _cmd_show(args: argparse.Namespace) -> int:
                 print(f"        → {r.summary.splitlines()[0][:160]}")
             if r.error:
                 print(f"        ! {r.error.splitlines()[0][:160]}")
+            loss_line = fmt_loss_line(r, prefix="        ")
+            if loss_line:
+                print(loss_line)
     return 0
 
 
@@ -867,12 +939,18 @@ def _cmd_reassign(args: argparse.Namespace) -> int:
     )
 
 
-def _rows_by_task(conn, table: str, ids: list[str]) -> dict[str, list]:
-    """``{task_id: [rows ordered by id]}`` for every id (empty list when none)."""
+def _rows_by_task(conn, table: str, ids: list[str], chunk: int = 500) -> dict[str, list]:
+    """``{task_id: [rows ordered by id]}`` for every id (empty list when none).
+
+    Chunked: a fleet-wide pass over a large board blows SQLite's bound-variable
+    limit (``too many SQL variables``) if every id rides one ``IN (...)``.
+    """
     by = {i: [] for i in ids}
-    placeholders = ",".join(["?"] * len(ids))
-    for row in conn.execute(f"SELECT * FROM {table} WHERE task_id IN ({placeholders}) ORDER BY id", tuple(ids)):
-        by.setdefault(row["task_id"], []).append(row)
+    for offset in range(0, len(ids), chunk):
+        part = ids[offset:offset + chunk]
+        placeholders = ",".join(["?"] * len(part))
+        for row in conn.execute(f"SELECT * FROM {table} WHERE task_id IN ({placeholders}) ORDER BY id", tuple(part)):
+            by.setdefault(row["task_id"], []).append(row)
     return by
 
 
@@ -891,6 +969,12 @@ def _cmd_diagnostics(args: argparse.Namespace) -> int:
     fleet_mode = not getattr(args, "task", None)
     unresolved_workspaces: list[str] = []
     with kbc.connect_closing() as conn:
+        # Lane START evidence, built once for the whole board (claims, failed
+        # starts, live profiles). Depth is context; a failed start is the trigger.
+        try:
+            diag_config = {**diag_config, "_lane_context": kd.build_lane_context(conn)}
+        except Exception:  # pragma: no cover - defensive
+            pass
         if fleet_mode:
             # A path-less ``worktree`` card anchors on the board's ``default_workdir``, so the
             # workspace rule needs that value to answer for one. Best-effort: a board with no
@@ -1299,12 +1383,51 @@ def _cmd_retarget(args: argparse.Namespace) -> int:
     return 0
 
 
-def _commented(conn, reason: Optional[str], author, prefix: str, op):
-    """Wrap a per-task ``op`` so a ``reason`` is first recorded as a ``PREFIX: reason`` comment."""
+#: The writer's OWN marker for a ``_commented`` verb outcome. Because a comment PREFIX is
+#: caller prose, it cannot corroborate itself: no reader can tell ``BLOCKED: parked`` written
+#: by the verb from the same sentence typed by a lane, so a census built on the prefix can
+#: only ever answer UNRESOLVABLE. The durable record of what the WRITER did therefore belongs
+#: on the event stream, written where the outcome is known: payload carries ``verb`` and
+#: ``applied`` (plus the prefix/reason the claim would have carried), one row per id per
+#: invocation, so refusal-vs-success is decidable at the writer forever (t_0b5d5988).
+VERB_OUTCOME_EVENT = "verb_outcome"
+
+
+def _commented(conn, reason: Optional[str], author, prefix: str, op, *, verb: str = ""):
+    """Wrap a per-task ``op`` so ``reason`` is recorded **only once the transition applied**.
+
+    ORDER IS THE CONTRACT, and it used to be backwards: the comment was written first and
+    asserted ``PREFIX: reason`` unconditionally, so a REFUSED block left a board row that read
+    "BLOCKED: ..." authored by the caller while the task never moved (measured: financially
+    t_58e17240 comment 7263 said BLOCKED, the row still read in_progress). Every gate, sweep,
+    dashboard and next reader trusts that record, and the refusal itself survived only in a
+    terminal's stderr and an exit code -- the lie durable, the truth transient. So:
+
+    * ``op(tid)`` runs FIRST; a True return is what licenses the ``PREFIX: reason`` comment.
+    * A REFUSAL WRITES NO COMMENT. A ``REFUSED: ...`` sentence would be the same caller prose
+      in a different costume; the honest record is a :data:`VERB_OUTCOME_EVENT` with
+      ``applied: false``, which no prefix can counterfeit.
+    * The marker lands in the SAME TRANSACTION as the comment (one ``write_txn``), so the two
+      can never disagree, and it is written for every invocation -- applied or not, reason or
+      not -- so the writer's record is total rather than only where a comment happened to be.
+    * DECIDED PER ID: ``_bulk_apply`` calls this once per id, so a mixed batch records exactly
+      the cards that moved instead of narrating the whole batch from the first one.
+    """
+    verb = verb or prefix.lower()
+
     def run(tid):
-        if reason:
-            kb.add_comment(conn, tid, author, f"{prefix}: {reason}")
-        return op(tid)
+        applied = bool(op(tid))
+        with kb.write_txn(conn, allow_nested=True):
+            kb._append_event(conn, tid, VERB_OUTCOME_EVENT, {
+                "verb": verb,
+                "applied": applied,
+                "prefix": prefix,
+                "reason": reason or None,
+            })
+            if applied and reason:
+                kb.add_comment(conn, tid, author, f"{prefix}: {reason}")
+        return applied
+
     return run
 
 
@@ -1379,7 +1502,7 @@ def _cmd_block(args: argparse.Namespace) -> int:
                 return f"{tid} → triage (unblock loop detected — {verdict}){suffix}"
             return f"Blocked {tid}{suffix}{fence_note}"
 
-        op = _commented(conn, reason, author, "BLOCKED", op)
+        op = _commented(conn, reason, author, "BLOCKED", op, verb="block")
         return _bulk_apply(ids, op, ok_msg, lambda tid: failures.get(tid) or f"cannot block {tid}")
 
 
@@ -1412,7 +1535,7 @@ def _cmd_schedule(args: argparse.Namespace) -> int:
             return False
 
     with kbc.connect_closing() as conn:
-        op = _commented(conn, reason, author, "SCHEDULED", op)
+        op = _commented(conn, reason, author, "SCHEDULED", op, verb="schedule")
         return _bulk_apply(ids, op, lambda tid: f"Scheduled {tid}{suffix}{due_note}",
                            lambda tid: failures.get(tid) or f"cannot schedule {tid}")
 
@@ -1427,7 +1550,8 @@ def _cmd_unblock(args: argparse.Namespace) -> int:
     author = _profile_author() if reason else None
     suffix = f": {reason}" if reason else ""
     with kbc.connect_closing() as conn:
-        op = _commented(conn, reason, author, "UNBLOCK", lambda tid: kb.unblock_task(conn, tid))
+        op = _commented(conn, reason, author, "UNBLOCK",
+                        lambda tid: kb.unblock_task(conn, tid), verb="unblock")
         return _bulk_apply(ids, op, lambda tid: f"Unblocked {tid}{suffix}",
                            lambda tid: f"cannot unblock {tid} (not blocked/scheduled?)")
 
@@ -1722,6 +1846,23 @@ def _cmd_audit(args: argparse.Namespace) -> int:
     return 0 if not bad else 1
 
 
+def _caller_identity_for_target(platform: str, chat_id: str, thread_id, user_id, user_id_alt) -> tuple:
+    """``(user_id, user_id_alt)`` for a subscription, the calling gateway session's sender filled
+    in when the target IS that session's chat and no id was given. An agent running this command
+    from a group chat omits ``--user-id``; under ``group_sessions_per_user`` the wake would then key
+    a second, participant-less session (#147522). Another chat's (or topic's) subscription is
+    never stamped with the caller's identity."""
+    if user_id or user_id_alt:  # an explicit recipient is never paired with the caller's other id
+        return user_id, user_id_alt
+    from gateway.session_context import get_session_env
+    if (str(get_session_env("HERMES_SESSION_PLATFORM", "")).lower() != str(platform or "").lower()
+            or str(get_session_env("HERMES_SESSION_CHAT_ID", "")) != str(chat_id or "")
+            or str(get_session_env("HERMES_SESSION_THREAD_ID", "")) != str(thread_id or "")):
+        return user_id, user_id_alt
+    return (get_session_env("HERMES_SESSION_USER_ID", "") or None,
+            get_session_env("HERMES_SESSION_USER_ID_ALT", "") or None)
+
+
 def _cmd_notify_subscribe(args: argparse.Namespace) -> int:
     delivery_metadata = {
         key: value
@@ -1731,19 +1872,22 @@ def _cmd_notify_subscribe(args: argparse.Namespace) -> int:
         )
         if value
     }
+    from hermes_cli.kanban_notify_thread import resolve_subscribe_thread
     with kbc.connect_closing() as conn:
         if kb.get_task(conn, args.task_id) is None:
             return _err(f"no such task: {args.task_id}")
+        thread_id = resolve_subscribe_thread(conn, args)
+        user_id, user_id_alt = _caller_identity_for_target(
+            args.platform, args.chat_id, thread_id, args.user_id, getattr(args, "user_id_alt", None))
         kbn.add_notify_sub(
             conn, task_id=args.task_id, platform=args.platform, chat_id=args.chat_id,
-            chat_type=args.chat_type, thread_id=args.thread_id, user_id=args.user_id,
-            user_id_alt=getattr(args, "user_id_alt", None),
+            chat_type=args.chat_type, thread_id=thread_id, user_id=user_id,
+            user_id_alt=user_id_alt,
             notifier_profile=args.notifier_profile or _profile_author(),
             delivery_mode=getattr(args, "delivery_mode", None),
             delivery_metadata=delivery_metadata or None,
         )
-    print(f"Subscribed {args.platform}:{args.chat_id}" + (f":{args.thread_id}" if args.thread_id else "")
-          + f" to {args.task_id}")
+    print(f"Subscribed {args.platform}:{args.chat_id}" + (f":{thread_id}" if thread_id else "") + f" to {args.task_id}")
     return 0
 
 
@@ -1769,9 +1913,10 @@ def _cmd_notify_list(args: argparse.Namespace) -> int:
 
 
 def _cmd_notify_unsubscribe(args: argparse.Namespace) -> int:
+    from hermes_cli.kanban_notify_thread import resolve_unsubscribe_thread
     with kbc.connect_closing() as conn:
         ok = kbn.remove_notify_sub(conn, task_id=args.task_id, platform=args.platform, chat_id=args.chat_id,
-                                  thread_id=args.thread_id)
+                                  thread_id=resolve_unsubscribe_thread(conn, args))
     return _ok_or_err(ok, "(no such subscription)", f"Unsubscribed from {args.task_id}")
 
 
@@ -1809,6 +1954,11 @@ def _cmd_runs(args: argparse.Namespace) -> int:
             print(f"     → {r.summary.splitlines()[0][:100]}")
         if r.error:
             print(f"     ✖ {r.error[:100]}")
+        loss_line = fmt_loss_line(r, prefix="     ")
+        if loss_line:
+            # The harness lost the process: say so plainly, so this row is never read as the
+            # card's work being judged (or as "review requested changes").
+            print(loss_line)
     return 0
 
 

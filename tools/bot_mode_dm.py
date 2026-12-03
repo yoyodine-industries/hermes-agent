@@ -28,6 +28,7 @@ import sys
 import tempfile
 import threading
 import time
+from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Optional
 
@@ -57,6 +58,8 @@ _LIVE_WAIT_MAX_SECONDS = 30 * 60
 _PEER_TARGET_RE = re.compile(r"^([a-z0-9][a-z0-9_-]{0,63})/([a-zA-Z0-9][a-zA-Z0-9_-]{0,63})$")
 # Same shape as ``tools.bot_relay._HANDLE_RE`` (kept local: see import note above).
 _LOCAL_TARGET_RE = re.compile(r"^[a-zA-Z0-9][a-zA-Z0-9_-]{0,63}$")
+# Fan-out bound: one combined runner holds one sub-runner per target.
+FAN_OUT_MAX = 8
 
 
 def _default_home() -> str:
@@ -100,11 +103,8 @@ def message_agent_tool_schema() -> dict:
                 "properties": {
                     "target": {
                         "type": "string",
-                        "description": (
-                            "Who to message: a teammate profile name from your roster "
-                            "('researcher', 'hermes' for the default agent), or "
-                            "'<peer>' / '<peer>/<agent>' for a registered peer gateway."
-                        ),
+                        "description": (f"Who to message ('hermes' is the default agent). Up to {FAN_OUT_MAX} "
+                                        "comma-separated names fan out: one combined reply."),
                     },
                     "message": {
                         "type": "string",
@@ -114,8 +114,24 @@ def message_agent_tool_schema() -> dict:
                             "'Message from …' prefix — it is added automatically."
                         ),
                     },
+                    "constraints": {
+                        "type": "string",
+                        "description": "Limits their answer must respect (scope, length, format).",
+                    },
+                    "expecting": {
+                        "type": "string",
+                        "description": "What you need back from them; shown to them as the reply they owe you.",
+                    },
+                    "expects_reply": {
+                        "type": "boolean",
+                        "description": "false: notify only — no reply comes back and nothing wakes you.",
+                    },
+                    "cancel": {
+                        "type": "string",
+                        "description": "A delivery_id from your own ack: withdraw that queued request or stop the turn it started.",
+                    },
                 },
-                "required": ["target", "message"],
+                "required": ["target"],
             },
         },
     }
@@ -190,6 +206,20 @@ def _resolve_local_name(target: str, roster: list[str], root: Path | None = None
     return next(iter(hits)) if len(hits) == 1 else None
 
 
+def _local_claims(target: str, roster: list[str], root: Path) -> set[str]:
+    """Every local folder id ``target`` could name: its exact folder id, or every bot whose
+    friendly name forms match. Unlike ``_resolve_local_name`` an ambiguous friendly name still
+    counts, so two bots titled like a peer cannot hand the bare name to the peer route."""
+    exact = _resolve_local_name(target, roster)  # no root: folder ids only, so aliases are read once
+    if exact is not None:
+        return {exact}
+    from tools.bot_mode_probe import alias_forms, local_alias_map
+
+    want = target.strip().lower()
+    aliases = local_alias_map(root)
+    return set().union(*(aliases.get(form, set()) for form in alias_forms(want) | {want}))
+
+
 def _err(message: str, *, roster: list[str] | None = None, peers: list[str] | None = None) -> str:
     from tools.bot_failure_reasons import classify_agent_error
 
@@ -201,16 +231,49 @@ def _err(message: str, *, roster: list[str] | None = None, peers: list[str] | No
     return json.dumps(payload)
 
 
-def message_agent_tool(target: str = "", message: str = "", task_id: Optional[str] = None, agent: Any = None) -> str:
-    """Deliver ``message`` to ``target``'s Bot Chat. Returns a JSON ack/error.
+@dataclass(frozen=True)
+class Sender:
+    """The calling bot and its live roster, resolved once per ``message_agent`` call."""
+
+    home: str
+    root: Path
+    me: str
+    roster_homes: dict
+    peers: list
+    teammates: list
+    task_id: Optional[str]
+    agent: Any
+    # The chain gate's author-envelope fields for this call (``tools/bot_mode_dm_chain.py``).
+    chain: dict = field(default_factory=dict)
+
+    def roster_err(self, msg: str) -> str:
+        return _err(msg, roster=self.teammates, peers=self.peers)
+
+
+def _envelope(message: Any, constraints: Any, expecting: Any) -> str:
+    """The request as the teammate reads it: the message, then its typed constraints and the reply
+    the sender needs back, each on its own labelled line."""
+    typed = [f"{label}: {str(value).strip()}" for label, value in (("Constraints", constraints),
+                                                                  ("Reply needed", expecting)) if str(value or "").strip()]
+    return "\n\n".join([str(message or "").strip(), *(["\n".join(typed)] if typed else [])])
+
+
+def _wants_reply(value: Any) -> bool:
+    """``expects_reply`` as models send it: a bool, or its string spelling."""
+    return str(value).strip().lower() not in ("false", "0", "no")
+
+
+def message_agent_tool(target: str = "", message: str = "", task_id: Optional[str] = None, agent: Any = None,
+                       expects_reply: Any = True, cancel: str = "", constraints: str = "", expecting: str = "") -> str:
+    """Deliver ``message`` to ``target``'s Bot Chat (several comma-separated targets fan out),
+    or withdraw the caller's own request ``cancel``. Returns a JSON ack/error.
     ``agent`` is the calling AIAgent — used for the Bot Chat gate and sender identity."""
     home = _agent_home(agent)
     try:
         from tools.bot_mode_probe import (
-            BOT_CHAT_TITLE, _display_name, _handle, _hermes_root, _peers, _profile_name as _self_profile_name,
-            _roster, is_bot_mode_managed,
+            BOT_CHAT_TITLE, NO_REPLY_MARKER, _display_name, _handle, _hermes_root, _peers,
+            _profile_name as _self_profile_name, _roster, is_bot_mode_managed,
         )
-        from tools.bot_relay import _hermes_cli
 
         if _session_title(agent) != BOT_CHAT_TITLE:
             return _err("message_agent is only available in a Bot Mode 'Bot Chat' session. "
@@ -225,35 +288,70 @@ def message_agent_tool(target: str = "", message: str = "", task_id: Optional[st
 
     root, me = _hermes_root(Path(home)), _self_profile_name(Path(home))
     roster_homes = dict(_roster(root))
-    roster = list(roster_homes)
     peers = _peers(root)
-    teammates = [_handle(n, roster) for n in roster if n != me]
+    sender = Sender(home=home, root=root, me=me, roster_homes=roster_homes, peers=peers,
+                    teammates=[_handle(n, list(roster_homes)) for n in roster_homes if n != me], task_id=task_id, agent=agent)
+    if str(cancel or "").strip():
+        from tools.bot_mode_dm_coordination import cancel_own_delivery
 
-    def _roster_err(msg: str) -> str:
-        return _err(msg, roster=teammates, peers=peers)
+        return cancel_own_delivery(str(cancel).strip(), str(target or ""), sender)
 
-    body = str(message or "").strip()
-    if not body:
+    if not str(message or "").strip():
         return _err("message is required — compose what you want to say to that agent.")
+    body = _envelope(message, constraints, expecting)
     if len(body) > MESSAGE_MAX_CHARS:
         return _err(f"message too long ({len(body)} chars > {MESSAGE_MAX_CHARS}). "
                     "Send the essentials; share large content as a file path instead.")
 
-    raw_target = str(target or "").strip().lstrip("@")
-    if not raw_target:
-        return _roster_err("target is required.")
+    from tools.bot_mode_dm_coordination import split_targets
+
+    targets = split_targets(target, sender)
+    if not targets:
+        return sender.roster_err("target is required.")
+    if len(targets) > FAN_OUT_MAX:
+        return _err(f"Too many targets ({len(targets)} > {FAN_OUT_MAX}); message the ones the task needs.")
+    reply = _wants_reply(expects_reply)
     # Sender signature: the friendly name when the bot has one (#89720); the @handle stays the routing alias.
-    content = f"Message from 🤖 {_display_name(me, roster_homes.get(me, Path(home)), roster)} (@{_handle(me, roster)}): " + body
-    delivery = dict(task_id=task_id, agent=agent)
-    # Attribution for the recipient's memory hooks; the text prefix above stays the human-facing signature.
-    author = {"id": f"bot:{me}", "name": _handle(me, roster), "is_bot": True}
+    signature = f"Message from 🤖 {_display_name(me, roster_homes.get(me, Path(home)), list(roster_homes))} (@{_handle(me, list(roster_homes))}): "
+    from tools.bot_mode_dm_chain import send_gated
+
+    # The runtime's chain rules run before any transport (hop cap, repeated ask, reply to a bot: #137027).
+    return send_gated(targets, reply, body, lambda wants: signature + ("" if wants else f"{NO_REPLY_MARKER} ") + body,
+                      sender)
+
+
+def _dispatch(raw_target: str, content: str, sender: Sender, *, wake: Any) -> str:
+    """Resolve one target and hand ``content`` to its transport. ``wake`` is how the reply comes
+    back: ``"notify"`` (a tracked runner whose completion wakes the sender), ``"none"`` (notify-only:
+    nothing waits), or a list collecting the runner commands one fan-out runner joins."""
+    from tools.bot_mode_probe import _handle, _profile_name as _self_profile_name
+    from tools.bot_relay import _hermes_cli
+
+    root, me, roster_homes, peers = sender.root, sender.me, sender.roster_homes, sender.peers
+    roster = list(roster_homes)
+    delivery = dict(task_id=sender.task_id, agent=sender.agent, wake=wake)
+    # Attribution for the recipient's memory hooks; the text prefix stays the human-facing signature.
+    author = {"id": f"bot:{me}", "name": _handle(me, roster), "is_bot": True, **sender.chain}
 
     # Peer target: '<peer>/<agent>' or a bare registered peer name.
     peer_match = _PEER_TARGET_RE.match(raw_target)
     if peer_match or raw_target.lower() in peers:
         peer_name, peer_profile = peer_match.groups() if peer_match else (raw_target.lower(), None)
         if peer_name not in peers:
-            return _roster_err(f"No registered peer named '{peer_name}'.")
+            return sender.roster_err(f"No registered peer named '{peer_name}'.")
+        # A bare name that also resolves to a local teammate is ambiguous (#145241): the peer
+        # route crosses an identity/privacy boundary, so neither side may take it silently.
+        # Refuse and name both routes — 'peer/<agent>' still reaches the peer, a friendly
+        # name / @-slug still reaches the local bot. A name that only matches the caller's
+        # own profile stays peer-bound: local delivery to yourself is refused anyway.
+        claims = _local_claims(raw_target, roster, root) - {me} if peer_match is None else set()
+        if claims:
+            # A friendly-name claim is reachable by its folder handle; an exact folder id only by a friendly name.
+            handles = sorted(h for h in (_handle(n, roster) for n in claims) if h.lower() not in peers)
+            local = " or ".join(f"@{h}" for h in handles) if handles else "a friendly name of the local bot that no peer uses"
+            return sender.roster_err(
+                f"'{raw_target}' is ambiguous: it names both a local profile and a registered peer. "
+                f"Use '{peer_name}/<agent>' for the peer, or {local} to reach it on this install.")
         dm_target = f"{peer_name}/{peer_profile}" if peer_profile else peer_name
         # A peer dm crosses installs: qualify the id with this host so the peer's own '<me>' stays distinct.
         from agent.turn_author import bot_author_id, local_origin
@@ -264,7 +362,7 @@ def message_agent_tool(target: str = "", message: str = "", task_id: Optional[st
         # The delivery runs in a background service context whose PATH lacks the gateway's
         # venv bin dir, so a bare "hermes" resolves to a system install and dies on import
         # under the wrong interpreter (#108628). _hermes_cli pins the entrypoint beside
-        # this interpreter; _delivery_lock/_local_delivery_home match argv[0] by basename,
+        # this interpreter; _local_delivery_home matches argv[0] by basename,
         # so the absolute path stays compatible.
         return _start_delivery([_hermes_cli(), "-p", _self_profile_name(root), "peer", "dm", dm_target], content,
                                f"@{peer_profile or peer_name} on peer '{peer_name}'", stdin_file=True,
@@ -275,34 +373,39 @@ def message_agent_tool(target: str = "", message: str = "", task_id: Optional[st
     # name slugs to 'hermes-mini' captured it. An '@' name no connection answers to still resolves locally.
     if "@" in raw_target.strip().lstrip("@"):
         # The sender's own relay folder, as below: the default's would relay a named bot's DM as the default.
-        relayed = _try_relay_delivery(Path(home), raw_target, content, me, **delivery)
+        relayed = _try_relay_delivery(Path(sender.home), raw_target, content, me, **delivery)
         if relayed is not None:
             return relayed
     # Local teammate — folder id, or a friendly name / Desktop @-slug ('Scribe', 'Dr. Foo').
     resolved = _resolve_local_name(raw_target, roster, root)
     is_local_shape = bool(_LOCAL_TARGET_RE.match(raw_target))
     if resolved is None and not is_local_shape and "@" not in raw_target:
-        return _roster_err(f"Invalid target: {raw_target!r}.")
+        return sender.roster_err(f"Invalid target: {raw_target!r}.")
     if resolved is None or resolved == me:
         # Unknown locally, or same-name target on ANOTHER connection (this gateway's 'default'
         # messaging the cloud 'default'): every Desktop-connected gateway is reachable via the
         # relay roster, so try that before reporting a resolution failure / self-message.
-        relayed = _try_relay_delivery(Path(home), raw_target, content, me, **delivery)
+        relayed = _try_relay_delivery(Path(sender.home), raw_target, content, me, **delivery)
         if relayed is not None:
             return relayed
         if resolved == me:
             return _err("You can't message yourself. Pick a teammate from the roster.")
-        return _roster_err(f"No teammate named '{raw_target}' on this install, on a connected "
-                           "machine, or on a registered peer. Pick a name from the roster "
-                           "(roles are listed in your system prompt).")
+        return sender.roster_err(f"No teammate named '{raw_target}' on this install, on a connected "
+                                 "machine, or on a registered peer. Pick a name from the roster "
+                                 "(roles are listed in your system prompt).")
+    if (getattr(sender.agent, "_turn_author", None) or {}).get("id") == f"bot:{resolved}":
+        # One reply path (#95074): this turn answers @resolved's delivery, whose runner carries the
+        # final response back. A second DM races it and lands in their chat as a separate turn.
+        return _err(f"@{_handle(resolved, roster)} messaged you this turn and your final response already goes back "
+                    "to them: put your reply in it instead of messaging them. Do not retry.")
     # Local teammates are admitted through the profile authority; the argv only names the
-    # profile for the runner's lock/home lookups and is never executed.
+    # profile for the runner's home lookup and is never executed.
     return _start_delivery([_hermes_cli(), "-p", resolved], content, f"@{_handle(resolved, roster)}",
                            stdin_file=False, profile_home=roster_homes[resolved], author=author, **delivery)
 
 
 def _try_relay_delivery(root: Path, raw_target: str, content: str, me: str, *,
-                        task_id: Optional[str], agent: Any) -> Optional[str]:
+                        task_id: Optional[str], agent: Any, wake: Any = "notify") -> Optional[str]:
     """Cross-connection delivery via the Desktop relay; None when the target doesn't
     resolve against the relay roster. The envelope is queued on disk for the Desktop
     to drain; a background waiter is spawned immediately so the relayed reply wakes
@@ -332,7 +435,12 @@ def _try_relay_delivery(root: Path, raw_target: str, content: str, me: str, *,
             # per the #93091 reason enum).
             return json.dumps({"error": str(exc), "reason": exc.reason})
         label = f"@{match['handle']} on {match['connection_label'] or match['connection_id']}"
-        raw = _spawn_delivery(waiter_command(root, envelope), label, delivery_id=envelope["id"], task_id=task_id, agent=agent)
+        if wake == "none":
+            # The relay delivers the queued envelope on its own; only a reply needs the waiter.
+            return json.dumps({"status": "queued", "delivery_id": envelope["id"], "to": label,
+                               "expects_reply": False, "detail": _NOTIFY_ONLY_DETAIL})
+        raw = _spawn_delivery(waiter_command(root, envelope), label, delivery_id=envelope["id"], task_id=task_id,
+                              agent=agent, wake=wake)
         waiter_error = json.loads(raw).get("error")
         if not waiter_error:
             return raw
@@ -380,6 +488,7 @@ def cleanup_bot_dm_cache(max_age_hours: float = _DM_STALE_SECONDS / 3600, *, now
         # their runner on purpose — a retry replays the same delivery id from them — so the
         # orphans of runners that never settled are swept here too.
         locations.append((dm_dir, "*.live.json"))
+        locations.append((dm_dir, "fanout-*.json"))
     from utils import unlink_files_older_than
 
     return sum(unlink_files_older_than(d, pattern, max_age_hours * 3600, now=now) for d, pattern in locations)
@@ -518,9 +627,187 @@ class LiveTargetHeldError(LiveTargetUnavailableError):
         return HELD_NOT_SENT
 
 
+class LiveTargetBusyError(LiveTargetUnavailableError):
+    """The lane's FIFO is full: refused at the queue cap, BEFORE ``admit`` reserved an idempotency
+    row, so nothing was admitted and the sender may retry. It carries ``retry_after`` and is never
+    reported as "do not resend" - that label belongs only to an admission that may have happened."""
+
+    reason = "queue_full"
+
+    def __init__(self, message: str, *, retry_after: float):
+        super().__init__(message)
+        self.retry_after = float(retry_after)
+        self.resend = f"in {self.retry_after:.0f}s (the lane's queue is full, nothing was admitted)"
+
+
+def _capacity_retry_after(exc: object) -> float | None:
+    """``retry_after`` of a refusal that reserved nothing, or None for any other failure."""
+    from hermes_state_runtime import ADMISSION_RETRY_AFTER_SECONDS
+
+    if str(exc) != "queue_full":
+        return None
+    value = getattr(exc, "retry_after", None)
+    if value is None:
+        data = getattr(exc, "data", None)
+        value = data.get("retry_after") if isinstance(data, dict) else None
+    return float(value) if isinstance(value, (int, float)) and value > 0 else ADMISSION_RETRY_AFTER_SECONDS
+
+
+def _describe(exc: object) -> str:
+    """A failure's name for a human message: never an empty cause (a bare refusal used to read
+    "Live admission outcome unknown: . Do not resend", which names neither the cause nor the rule)."""
+    text = str(exc).strip()
+    return text or f"{type(exc).__name__} with no message"
+
+
 def _unavailable_payload(dm_file: str, exc: LiveTargetUnavailableError) -> str:
-    return json.dumps({"reason": exc.reason, "delivery_id": _dm_delivery_id(dm_file),
-                       "error": f"{exc} — the message was NOT sent; it is safe to resend {exc.resend}."})
+    payload: dict[str, Any] = {"reason": exc.reason, "delivery_id": _dm_delivery_id(dm_file),
+                               "error": f"{_describe(exc)} - the message was NOT sent; it is safe to resend {exc.resend}."}
+    retry_after = getattr(exc, "retry_after", None)
+    if retry_after is not None:
+        # Nothing was reserved, so this refusal is retryable and says when.
+        payload.update(retryable=True, retry_after=retry_after)
+    return json.dumps(payload)
+
+
+#: Fallback for the queue's own retry interval when it cannot be read (the classification is the
+#: queue's; this is only the wording's clock).
+_RETRYABLE_RETRY_AFTER_SECONDS = 60.0
+
+#: Where a refused admission is REMEMBERED. The ack's ``evidence_file`` is a prunable temp path,
+#: so a refusal recorded only there has a shelf life of hours; this log outlives it.
+_DELIVERY_ATTEMPT_LOG_ENV = "HERMES_DELIVERY_LOG_DIR"
+
+
+def _delivery_attempt_log() -> Path:
+    """The sender-side attempt log (durable), not the temp evidence file."""
+    root = os.environ.get(_DELIVERY_ATTEMPT_LOG_ENV)
+    base = Path(root) if root else Path.home() / ".hermes" / "state"
+    return base / "bot_delivery_attempts.jsonl"
+
+
+#: Codes this module EMITS that the closed vocabulary spells differently. `runtime_unavailable`
+#: is what a held/unavailable live target reports here; the vocabulary's word for a target that is
+#: down is `runtime_offline`. Without this map a target that is down today emits a code NO set
+#: knows, and reading the field would still classify it final.
+_REASON_ALIASES = {"runtime_unavailable": "runtime_offline"}
+
+
+def _retryable_reason(exc: BaseException) -> str:
+    """The retryable reason carried by an admission failure, or "" when it is final.
+
+    The module that KNOWS the classification is bot_delivery_queue (RETRYABLE_REASONS); read it
+    from there rather than restating the set here, so a new retryable reason lands in one place.
+    """
+    try:
+        from tools import bot_delivery_queue as delivery_queue
+        retryable = delivery_queue.RETRYABLE_REASONS
+    except Exception:  # pragma: no cover - the queue module is always importable in the agent
+        return ""
+    # THE FIELD FIRST. Every refusal exception already CARRIES its code as an attribute -
+    # `EnvelopeRefusedError.reason` (bot_relay.py), `LiveTargetUnavailableError.reason` - so
+    # scanning a rendering is the defect this fix exists to remove, one layer in: a code that
+    # never appears verbatim in its own message (`runtime_offline` is raised with the text
+    # "<lane> is offline right now ...") is invisible to a substring scan, and it classified a
+    # DEFINITE NO-SEND as final - resending was safe and the sender was told not to.
+    carried = getattr(exc, "reason", None)
+    if isinstance(carried, str) and carried.strip():
+        code = _REASON_ALIASES.get(carried.strip(), carried.strip())
+        return code if code in retryable else ""
+    # The substring scan survives ONLY as the fallback for an exception that carries no code -
+    # not as the primary read, and never in preference to an attribute that is present.
+    text = str(exc)
+    for reason in sorted(retryable):
+        if reason and reason in text:
+            return reason
+    return ""
+
+
+#: How many TRAILING log rows the attempt counter reads. The ack path re-reads this log on every
+#: refusal, so a full-file read makes the worst day quadratic in the number of refusals (measured:
+#: 800 rows is nothing, and nothing is not a retention policy). THE BOUND IS THE RETENTION: only the
+#: last _ATTEMPT_SCAN_WINDOW rows are counted, so retries of one delivery are counted exactly as
+#: long as fewer than this many OTHER refusals arrive between them - which at the observed rate is
+#: hours, and the ack still names an attempt number either way. A log that grows past this without
+#: rotation is a retention question for the store owner, not a reason to scan it whole on the hot
+#: path.
+_ATTEMPT_SCAN_WINDOW = 4096
+
+
+def _tail_rows(path, window):
+    """The last ``window`` JSON rows of an append-only log, read from the END of the file."""
+    try:
+        with open(path, "rb") as stream:
+            stream.seek(0, os.SEEK_END)
+            size = stream.tell()
+            block = 65536
+            data = b""
+            pos = size
+            while pos > 0 and data.count(b"\n") <= window:
+                step = min(block, pos)
+                pos -= step
+                stream.seek(pos)
+                data = stream.read(step) + data
+    except OSError:
+        return []
+    rows = []
+    for line in data.decode("utf-8", "replace").splitlines()[-window:]:
+        if not line.strip():
+            continue
+        try:
+            rows.append(json.loads(line))
+        except ValueError:
+            continue
+    return rows
+
+
+def _record_admission_attempt(dm_file: str, exc: BaseException, *, reason: str,
+                              author: Optional[dict]) -> int:
+    """Append this refusal to the durable log and return its attempt number for this delivery."""
+    delivery_id = _dm_delivery_id(dm_file)
+    path = _delivery_attempt_log()
+    attempt = 1
+    try:
+        path.parent.mkdir(parents=True, exist_ok=True)
+        if path.exists():
+            for row in _tail_rows(path, _ATTEMPT_SCAN_WINDOW):
+                if row.get("delivery_id") == delivery_id:
+                    attempt += 1
+        row = dict(at=time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
+                   delivery_id=delivery_id, reason=reason or None,
+                   retryable=bool(reason), attempt=attempt,
+                   error=str(exc), author=author)
+        with path.open("a", encoding="utf-8") as stream:
+            stream.write(json.dumps(row, sort_keys=True) + "\n")
+    except OSError as log_exc:  # the ack must still be produced when the log is unwritable
+        _log("delivery_attempt_log_failed", error=str(log_exc), delivery_id=delivery_id)
+    return attempt
+
+
+def _refused_admission_payload(dm_file: str, exc: BaseException, *,
+                               author: Optional[dict] = None) -> str:
+    """The ack for an admission whose outcome is unknown.
+
+    An admission failure is genuinely ambiguous - the send may or may not have been admitted - so
+    the instruction matters more than the status word. "Do not resend" is only true when the reason
+    is FINAL; when it is in RETRYABLE_REASONS the honest instruction is to resend under the SAME
+    idempotency key, with the attempt counted, and the attempt is written to a durable log.
+    """
+    reason = _retryable_reason(exc)
+    attempt = _record_admission_attempt(dm_file, exc, reason=reason, author=author)
+    payload: dict[str, Any] = dict(status="ambiguous", delivery_id=_dm_delivery_id(dm_file),
+                                   evidence_file=dm_file)
+    if reason:
+        retry_at = time.strftime("%Y-%m-%dT%H:%M:%SZ",
+                                 time.gmtime(time.time() + _RETRYABLE_RETRY_AFTER_SECONDS))
+        payload.update(reason=reason, retryable=True, attempt=attempt, retry_at=retry_at)
+        payload["error"] = (f"Live delivery admission could not be confirmed: {exc}. "
+                            f"{reason} is retryable - resend with the SAME idempotency key, "
+                            f"attempt {attempt}, not before {retry_at}.")
+    else:
+        payload.update(retryable=False, attempt=attempt)
+        payload["error"] = (f"Live delivery admission could not be confirmed: {exc}. Do not resend.")
+    return json.dumps(payload)
 
 
 def _settled_no_send(dm_file: str, exc: LiveTargetUnavailableError) -> str:
@@ -589,6 +876,14 @@ def _admit_live_dm(profile_home: Path | None, dm_file: str, author: Optional[dic
         try:
             record = deliver_to_live_owner(home, intent["owner"], intent["message"], **identity)
         except GatewayRPCError as exc:
+            retry_after = _capacity_retry_after(exc)
+            if retry_after is not None:
+                # Refused at the lane's queue cap, before admit() reserved its idempotency row:
+                # nothing was admitted anywhere, so this refusal is retryable and says when.
+                detail = exc.data.get("detail") if isinstance(exc.data, dict) else None
+                raise LiveTargetBusyError(
+                    f"the lane's queue is full ({detail or 'no queued slot'})",
+                    retry_after=retry_after) from exc
             if str(exc) != HELD_NOT_SENT or exc.data.get("admitted") is not False:
                 raise
             # Nothing was admitted while that refusal held the owner's lock, but a same-id attempt
@@ -613,7 +908,7 @@ def _wait_live_dm(home: str, delivery_id: str, *, dm_file: str | os.PathLike | N
         await_delivery, cancel_queued_delivery, owner_holds_delivery, public_delivery_status)
 
     deadline = time.monotonic() + _LIVE_WAIT_MAX_SECONDS
-    missed = 0
+    missed, unreachable = 0, False
     while True:
         record = await_delivery(home, delivery_id, max(0.0, min(_LIVE_WAIT_SECONDS, deadline - time.monotonic())))
         if record is None or record["status"] not in ("queued", "claimed") or time.monotonic() >= deadline:
@@ -623,6 +918,7 @@ def _wait_live_dm(home: str, delivery_id: str, *, dm_file: str | os.PathLike | N
         except Exception:
             logger.debug("Could not check live DM owner", exc_info=True)
             held = None
+        unreachable = held is None
         if held:
             missed = 0
             continue
@@ -649,13 +945,20 @@ def _wait_live_dm(home: str, delivery_id: str, *, dm_file: str | os.PathLike | N
     payload.update(status=public_delivery_status(status), delivery_id=delivery_id)
     if status in ("queued", "claimed", "ambiguous"):
         payload["detail"] = "Delivery remains pending or its outcome is unknown. Do not resend; receipt is retained."
+        state = _live_target_state(dm_file) or ("unreachable" if unreachable else None)
+        if state:
+            # A bound that lapses on a teammate parked on its own user is that, never a silent timeout.
+            payload["target_state"] = state
     elif status == "settled" and dm_file is not None:
         # The intent carries the message plaintext so a retry can replay the SAME delivery id;
         # once the owner settled it nothing retries, so it goes along with the dm file (same
         # plaintext) — the live branch returns before _run_delivery's own unlink.
         _unlink_dm_file(_live_intent_file(dm_file))
         _unlink_dm_file(str(dm_file))
-    print(json.dumps(payload))
+    from tools.bot_mode_dm_outcome import outcome_line
+
+    who = f"@{Path(home).name}" if Path(home).parent.name == "profiles" else "Your teammate"
+    print(json.dumps({"outcome": outcome_line(who, payload), **payload}))
     return 0 if status in ("settled", "queued", "claimed") else 1
 
 
@@ -685,6 +988,19 @@ def _queue_position(target_profile: str) -> Optional[int]:
     return None
 
 
+def _live_target_state(dm_file: str | os.PathLike | None) -> Optional[str]:
+    """The target Bot Chat's live state for a wait ending pending, from a same-id replay of the
+    pinned intent (the owner answers it with the existing receipt). None when nothing answers:
+    the state is a hint, and its absence must never change the delivery outcome."""
+    if dm_file is None or not os.path.exists(_live_intent_file(dm_file)):
+        return None
+    try:
+        return (_admit_live_dm(None, os.fspath(dm_file)) or {}).get("target_state")
+    except Exception:
+        logger.debug("Could not read the live DM target's state", exc_info=True)
+        return None
+
+
 def _local_delivery_home(argv: list[str]) -> Path | None:
     cli = (argv[0] if argv else "").rsplit("\\", 1)[-1].rsplit("/", 1)[-1]
     if len(argv) < 3 or cli not in ("hermes", "hermes.exe") or argv[1] != "-p":
@@ -696,8 +1012,9 @@ def _local_delivery_home(argv: list[str]) -> Path | None:
 
 def _live_outcome_unknown(dm_file: str, cause: object) -> str:
     """The runner's stdout when a live admission may have happened but its outcome is unknown."""
+    text = cause if isinstance(cause, str) else _describe(cause)
     return json.dumps({"status": "ambiguous", "delivery_id": _dm_delivery_id(dm_file),
-                       "error": f"Live admission outcome unknown: {cause}. Do not resend.",
+                       "error": f"Live admission outcome unknown: {text}. Do not resend.",
                        "evidence_file": dm_file})
 
 
@@ -779,7 +1096,7 @@ def _delivery_command(argv: list[str], dm_file: str, *, stdin_file: bool,
 
 def _start_delivery(argv: list[str], content: str, label: str, *, stdin_file: bool,
                     task_id: Optional[str], agent: Any, profile_home: Path | None = None,
-                    author: Optional[dict] = None) -> str:
+                    author: Optional[dict] = None, wake: Any = "notify") -> str:
     """Create a DM file and transfer its cleanup ownership to the runner."""
     dm_file = _write_dm_file(content)
     if profile_home is not None:
@@ -788,12 +1105,21 @@ def _start_delivery(argv: list[str], content: str, label: str, *, stdin_file: bo
         except LiveTargetUnavailableError as exc:
             return _settled_no_send(dm_file, exc)
         except Exception as exc:
-            return json.dumps({"status": "ambiguous", "delivery_id": _dm_delivery_id(dm_file),
-                "error": f"Live delivery admission could not be confirmed: {exc}. Do not resend.",
-                "evidence_file": dm_file})
+            # A bare handler told senders not to resend a RETRYABLE refusal (queue_full), which is
+            # how 20 peer briefs were lost with attempts=1. Classify, count, and record durably.
+            return _refused_admission_payload(dm_file, exc, author=author)
         if record is not None:
+            if wake == "none":
+                # The admission is durable at the owner and nothing waits for its reply: the intent and
+                # payload exist only for a waiting runner's same-id replays.
+                _unlink_dm_file(_live_intent_file(dm_file))
+                _unlink_dm_file(dm_file)
+                return json.dumps(_with_target_state(dict(
+                    status=record["status"], delivery_id=record["delivery_id"], to=label, expects_reply=False,
+                    detail=_NOTIFY_ONLY_DETAIL), record, label))
             command = _delivery_command(argv, dm_file, stdin_file=False, profile_home=profile_home, author=author)
-            notification = json.loads(_spawn_delivery(command, label, task_id=task_id, agent=agent))
+            notification = json.loads(_spawn_delivery(command, label, delivery_id=record["delivery_id"],
+                                                      task_id=task_id, agent=agent, wake=wake))
             from tools import bot_delivery_queue as delivery_queue
             from tools.bot_live_delivery import public_delivery_status
 
@@ -813,29 +1139,56 @@ def _start_delivery(argv: list[str], content: str, label: str, *, stdin_file: bo
                     # Same runner, same stdout-borne reply (#101142): a non-push sender must get
                     # the poll instruction here too, not 'finish your turn'.
                     result["detail"] = f"Durably queued for the live Bot Chat owner. Do NOT resend. {notification['detail']}"
-            return json.dumps(result)
+            return json.dumps(_with_target_state(result, record, label))
     try:
         command = _delivery_command(argv, dm_file, stdin_file=stdin_file, profile_home=profile_home, author=author)
     except BaseException:
         _unlink_dm_file(dm_file)
         raise
-    return _spawn_delivery(command, label, dm_file=dm_file, task_id=task_id, agent=agent)
+    return _spawn_delivery(command, label, dm_file=dm_file, task_id=task_id, agent=agent, wake=wake)
+
+
+_NOTIFY_ONLY_DETAIL = "Sent as notify-only: no reply comes back and nothing will wake you. Do not resend."
+# What a sender should tell its user when the teammate's turn is parked on that teammate's own user.
+_BLOCKED_DETAIL = {
+    "waiting_approval": "is waiting for its user to approve a command in its own Bot Chat",
+    "waiting_clarify": "is waiting for its user to answer a question in its own Bot Chat",
+    "paused": "is not starting new turns right now (its gateway is restarting or updating)",
+}
+
+
+def _with_target_state(result: dict, record: dict, label: str) -> dict:
+    """Carry the owner's live ``target_state`` into an ack; a blocked teammate is said so plainly."""
+    state = record.get("target_state")
+    if state:
+        result["target_state"] = state
+    if state in _BLOCKED_DETAIL:
+        result["detail"] += (f" {label} {_BLOCKED_DETAIL[state]}, so its reply comes only after that: "
+                             "tell your user now.")
+    return result
 
 
 def _spawn_delivery(command: str, label: str, *, dm_file: Optional[str] = None, delivery_id: Optional[str] = None,
-                    task_id: Optional[str], agent: Any) -> str:
+                    task_id: Optional[str], agent: Any, wake: Any = "notify",
+                    completion_chars: int = REPLY_COMPLETION_CHARS) -> str:
     """Launch the cleanup-owning runner and transfer file ownership on ack. ``dm_file``
     is None for relay deliveries (the waiter watches a reply file; envelope artifacts
     are owned/swept by ``tools/bot_relay.py``), which pass the envelope id as ``delivery_id``
     instead. The ack is ``queued`` + ``delivery_id`` like the live-owner branch: hand-off
-    to a background process, never a delivery receipt."""
+    to a background process, never a delivery receipt. A list ``wake`` collects the runner for
+    one fan-out process to join (it owns ``dm_file`` from here); ``"none"`` runs it unwatched."""
+    if isinstance(wake, list):
+        delivery_id = delivery_id or (_dm_delivery_id(dm_file) if dm_file else "")
+        wake.append(dict(command=command, label=label, dm_file=dm_file, delivery_id=delivery_id))
+        return json.dumps({"status": "queued", "delivery_id": delivery_id, "to": label})
     transferred = False
     try:
         from tools.terminal_tool import terminal_tool
 
-        raw = terminal_tool(command, background=True, notify_on_complete=True, task_id=task_id,
-                            workdir=str(Path(__file__).resolve().parent.parent), _host_local=True,
-                            _completion_output_chars=REPLY_COMPLETION_CHARS)
+        from hermes_cli._startup_fast import project_root_str
+        raw = terminal_tool(command, background=True, notify_on_complete=wake != "none", task_id=task_id,
+                            workdir=project_root_str(), _host_local=True,
+                            _completion_output_chars=completion_chars)
         try:
             parsed = json.loads(raw)
         except (ValueError, TypeError):
@@ -853,6 +1206,9 @@ def _spawn_delivery(command: str, label: str, *, dm_file: Optional[str] = None, 
             return _err(f"Delivery to {label} failed to start: no process id returned")
         # From here the background runner owns the file (removed after the consumer finishes).
         transferred = True
+        if wake == "none":
+            return json.dumps({"status": "queued", "delivery_id": delivery_id or (_dm_delivery_id(dm_file) if dm_file
+                               else ""), "to": label, "expects_reply": False, "detail": _NOTIFY_ONLY_DETAIL})
         from tools import bot_delivery_queue as delivery_queue
 
         # §1.2/P9(a): the ack is a RECEIPT — accepted and queued, retained by the receiver,
@@ -972,6 +1328,10 @@ def _delivery_main(args: list[str]) -> int:
     Malformed argv exits 2 without touching the DM file."""
     if args[:1] == ["--wait-reply"]:
         return _wait_reply_main(*args[1:]) if len(args) == 4 else 2
+    if args[:1] == ["--fan-out"]:
+        from tools.bot_mode_dm_coordination import run_fan_out
+
+        return run_fan_out(args[1]) if len(args) == 2 else 2
     parsed = _runner_argv(args)
     if parsed is None:
         return 2
@@ -1037,8 +1397,13 @@ def _session_title(agent: Any) -> str:
 if __name__ == "__main__":  # pragma: no cover - exercised as a background process
     # Spawned as a script with the sender's sys.executable, which under PM is the bare store
     # interpreter (dependencies are activated in-process, never inherited), so boot like every
-    # entry point before the lazy Hermes imports. Run as a path, sys.path[0] is tools/.
-    sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
+    # entry point before the lazy Hermes imports. Run as a path, sys.path[0] is this file's
+    # folder, where a subfolder named like an installed package would be imported in its place:
+    # the checkout root takes that entry.
+    _script_dir = Path(__file__).resolve().parent
+    if Path(sys.path[0]).resolve() == _script_dir:
+        del sys.path[0]
+    sys.path.insert(0, str(_script_dir.parent))
     # Only the delivery lane boots: the reply waiter is stdlib only and its stdout is the
     # sender's wake-up, and any other argv exits 2 before a Hermes import.
     if sys.argv[1:2] == ["--run-delivery"]:

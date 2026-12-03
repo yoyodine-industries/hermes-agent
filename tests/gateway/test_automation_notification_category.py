@@ -7,7 +7,7 @@ from gateway.config import GatewayConfig, Platform, PlatformConfig
 from gateway.platforms.event import MessageEvent
 from gateway.run import GatewayRunner
 from gateway.session_authority import SessionAuthority, initialize_session_authority
-from gateway.session_contract import Principal
+from gateway.session_contract import SessionActor
 from hermes_state_runtime import RuntimeStoreError, get_session_admission, list_session_admissions
 
 
@@ -43,7 +43,7 @@ async def test_bot_category_is_committed_restored_and_part_of_retry_identity(tmp
     from gateway.session_local_title import title_new_session
     from gateway.session_automation import restore_local_automation
     _runner, authority = await _authority(tmp_path, monkeypatch)
-    actor = Principal('test-owner', 'default', frozenset({'session:create', 'session:submit', 'session:read'}), 'fixture')
+    actor = SessionActor('test-owner', 'default', frozenset({'session:create', 'session:submit', 'session:read'}), 'fixture')
     try:
         ref = create_local_session(authority, actor, dict(request_id='bot', source='gui', model='fixture', toolsets=[]))
         title_new_session(authority, ref, 'Bot Chat')
@@ -85,7 +85,7 @@ async def test_bot_category_is_committed_restored_and_part_of_retry_identity(tmp
 async def test_bot_invalid_category_refuses_before_admission(tmp_path, monkeypatch, category):
     from gateway.session_bot import deliver
     _runner, authority = await _authority(tmp_path, monkeypatch)
-    actor = Principal('test-owner', 'default', frozenset({'session:submit'}), 'fixture')
+    actor = SessionActor('test-owner', 'default', frozenset({'session:submit'}), 'fixture')
     try:
         with pytest.raises(RuntimeStoreError, match='invalid_params'):
             await deliver(SimpleNamespace(authority=authority, actor=actor),
@@ -179,6 +179,36 @@ async def _native_owner(tmp_path, monkeypatch, human_message_id, fields=_SOURCE,
 
 
 @pytest.mark.asyncio
+async def test_native_automation_roundtrip_keeps_a_relayed_peer_dm_author(tmp_path, monkeypatch):
+    """The native envelope is the SAME block for a notice and for a relayed peer DM, so the FIFO
+    needs ``turn_author`` inside it to tell a fact from a hint -- and ``restore_native`` puts it
+    back on the way in (t_1bc575c0). Without it, widening the predicate would hold a fact back."""
+    from gateway.session_envelope import restore_native
+    from hermes_state_runtime import AUTOMATION, INTERACTIVE, admission_class
+    runner, authority, adapter, source, metadata = await _native_owner(tmp_path, monkeypatch, 'human-1')
+    author = {'id': 'bot:platform-stl', 'name': 'platform-stl', 'is_bot': True}
+    try:
+        dm = MessageEvent(text='message from a peer', source=source, internal=True,
+                          metadata={**metadata, 'turn_author': dict(author)})
+        receipt = await authority.admit_automation(adapter, dm, 'bot:peer')
+        row = get_session_admission(authority.db, admission_id=receipt.admission_id)
+        assert row is not None
+        assert row['payload']['native_text_v1']['automation']['turn_author'] == author
+        assert admission_class(row['payload']) == INTERACTIVE
+        assert restore_native(row['payload'], runner).metadata['turn_author'] == author
+
+        notice = MessageEvent(text='notice', source=source, internal=True, metadata=dict(metadata))
+        notice_row = get_session_admission(
+            authority.db, admission_id=(await authority.admit_automation(adapter, notice, 'notice')).admission_id)
+        assert notice_row is not None
+        assert 'turn_author' not in notice_row['payload']['native_text_v1']['automation']
+        assert admission_class(notice_row['payload']) == AUTOMATION
+        assert 'turn_author' not in restore_native(notice_row['payload'], runner).metadata
+    finally:
+        authority.db.close()
+
+
+@pytest.mark.asyncio
 async def test_native_completion_wake_admits_when_source_differs_only_by_message_id(tmp_path, monkeypatch):
     """A synthetic wake clears ``message_id`` (#52694/#123097) while the committed human
     envelope keeps it; the admission must still match the route and drop the stale anchor."""
@@ -247,5 +277,30 @@ async def test_refused_watch_wake_logs_the_refusal_code(tmp_path, monkeypatch, c
         assert [r.getMessage() for r in caplog.records if r.levelno == logging.WARNING
                 and 'not admitted' in r.getMessage()] == [
             'Watch notification not admitted for discord chat=42: admission_conflict']
+    finally:
+        authority.db.close()
+
+
+@pytest.mark.asyncio
+async def test_a_queue_full_watch_refusal_is_logged_at_info_not_warning(tmp_path, monkeypatch, caplog):
+    """A full AUTOMATION FIFO is the designed backpressure, not an incident: the notice is held
+    (requeued, never given up) and the refusal is logged at INFO so the WARNING stream keeps only
+    the refusals that need a reader (t_0b41230f)."""
+    import logging
+    from hermes_state_runtime import RuntimeStoreError
+    runner, authority, _adapter, _source, metadata = await _native_owner(tmp_path, monkeypatch, 'human')
+    try:
+        async def full(*args, **kwargs):
+            raise RuntimeStoreError('queue_full', field='automation_fifo')
+        monkeypatch.setattr('gateway.session_automation.admit_process_notice', full)
+        evt = {'type': 'completion', 'session_id': 'proc_x', 'session_key': metadata['gateway_session_key'],
+               'platform': 'discord', 'chat_id': '42', 'chat_type': 'dm', 'exit_code': 0, 'output': 'done',
+               'started_at': 1.0, 'parent_session_id': metadata['gateway_session_id']}
+        with caplog.at_level(logging.INFO, logger='gateway.run'):
+            assert await runner._inject_watch_notification('[done]', evt) is False
+        assert [r.getMessage() for r in caplog.records
+                if r.levelno >= logging.WARNING and 'Watch notification' in r.getMessage()] == []
+        assert [r.getMessage() for r in caplog.records if 'held back' in r.getMessage()] == [
+            'Watch notification held back for discord chat=42: queue_full']
     finally:
         authority.db.close()

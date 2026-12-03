@@ -95,6 +95,9 @@ def _prune_sessions(body: SessionPrune):
             "older_than_days": effective_older_than, "started_before": body.started_before,
             "started_after": body.started_after,
             "archived": None if body.include_archived else False,
+            # Ruling t_0ee10a96 L1: prune's default reaches the runtime's OWN auto-archive
+            # (bookkeeping) and still spares a human archive (intent).
+            "include_auto_archived": not body.include_archived,
             **{f: (getattr(body, f) or None) for f in _PRUNE_STR_FILTERS},
             **{f: getattr(body, f) for f in _PRUNE_NUM_FILTERS}}
         skipped_open = db.count_open_prune_matches(**filters)
@@ -686,7 +689,7 @@ def _project_for_display(messages: list, *, home=None, inline_images: bool = Tru
     from agent.history_commentary import project_history_commentary
     from agent.message_metadata import withheld_prompt_text
     from agent.prompt_builder import STEER_DISPLAY_KIND
-    from agent.turn_failure_copy import untyped_failed_turn_display_kind
+    from agent.turn_failure_copy import CONTENT_REFUSED_DISPLAY_KIND, untyped_failed_turn_display_kind
 
     # inline_images=False (#116511): render content through the gateway's ``_coerce_message_text``
     # projection so a data-URI image part becomes ``[image]`` — the same branch session.resume's
@@ -735,7 +738,10 @@ def _project_for_display(messages: list, *, home=None, inline_images: bool = Tru
             # Desktop consumes this display-only projection. A legacy hidden
             # wrapper must not hide a successfully recovered live ask.
             projected["display_content"] = display_view.get("content")
-            projected.pop("display_kind", None)
+            # A refused ask embedded in a carrier keeps its content_refused tag so the reopened
+            # transcript still renders the greyed refused block (#149708 review).
+            if projected.get("display_kind") != CONTENT_REFUSED_DISPLAY_KIND:
+                projected.pop("display_kind", None)
         projected_messages.append(projected)
     return project_history_commentary(projected_messages, home=home)
 

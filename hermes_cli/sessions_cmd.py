@@ -125,7 +125,7 @@ def _write_output(output, text, summary) -> None:
 
 def _cmd_repair(args):
     from hermes_state import DEFAULT_DB_PATH as db_path, SessionDB
-    from hermes_state_repair import _db_opens_cleanly, repair_state_db_schema
+    from hermes_state_repair import HealthCheckUnavailable, _db_opens_cleanly, repair_state_db_schema
     if not db_path.exists():
         print(f"No session database at {db_path} (nothing to repair).")
         return
@@ -133,6 +133,9 @@ def _cmd_repair(args):
     # A missing canonical sessions table is not additive upgrade drift: creating
     # an empty one could hide lost history. Preserve corruption/recovery routing.
     reason = _db_opens_cleanly(db_path)
+    if isinstance(reason, HealthCheckUnavailable):
+        print(f"✗ Could not check {db_path}: {reason}")
+        return 1
     # Opens cleanly but lags SCHEMA_SQL: additive drift (snapshot reconcile), not corruption surgery.
     drift_only = reason is None
     if drift_only:
@@ -786,6 +789,11 @@ def _cmd_prune_or_archive(db, args, action):
 
     # Prune skips archived rows unless --include-archived; archive only targets not-yet-archived rows.
     filters["archived"] = None if prune and getattr(args, "include_archived", False) else False
+    # Ruling t_0ee10a96 L1: a prune's "not archived" means NOT HUMAN-ARCHIVED. The runtime's own
+    # auto-archive is bookkeeping, not intent, and excluding it made the selection a structural
+    # zero on any store whose auto_archive_days is shorter than its retention window. Archive is
+    # unchanged: re-archiving an archived row is a no-op.
+    filters["include_auto_archived"] = bool(prune and filters["archived"] is False)
     filters["include_pinned"] = getattr(args, "include_pinned", False)
     # Archive flips a compression lineage as a unit, matched through its tip (an old ancestor alone
     # never qualifies); the preview must show the same rows the archive will touch.
@@ -795,6 +803,19 @@ def _cmd_prune_or_archive(db, args, action):
     include_open = not prune and getattr(args, "include_open", False)
     if include_open:
         filters["include_open"] = True
+    if prune and getattr(args, "json", False):
+        # Machine-readable retention census (card t_0ee10a96). The class carrier reads its
+        # numbers from HERE rather than re-typing the predicate: this is the same selection
+        # the apply leg runs, so a planned count can never disagree with the acted one.
+        if not args.dry_run:
+            print("Error: --json reports a census; it requires --dry-run (nothing is deleted).",
+                  file=sys.stderr)
+            return 1
+        census = db.retention_window_census(**filters, whole_lineages=True)
+        census["action"] = action
+        census["filters"] = describe_filters(filters)
+        print(json.dumps(census, sort_keys=True, default=str))
+        return
     if not filters["include_pinned"]:
         _note_pinned_skipped(db, filters, action)
     # Prune deletes a compression lineage only as a unit; the preview must list the rows it deletes.
@@ -1009,7 +1030,7 @@ def _cmd_clean_markers(db, args):
         print(f"✓ Cleared {report['rows_affected']} row(s).")
 
 
-_BACKFILL_LABELS = {"backfill": "Rebuilding index", "backfill_cjk": "Building CJK index"}
+_BACKFILL_LABELS = {"backfill": "Rebuilding index"}
 _COUNTED_PHASES = frozenset({*_BACKFILL_LABELS, "teardown"})
 
 

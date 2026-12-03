@@ -142,6 +142,18 @@ def test_computer_use_backend_set_is_what_the_selector_reads(hermes_home, capsys
     assert configured_backend_name() == "widget-driver"
 
 
+@pytest.mark.parametrize("key,accepted", [
+    pytest.param("bot_peer_refusals.board", True, id="fork-overlay-refusal-card"),
+    pytest.param("bot_peer_refusal.board", False, id="fork-overlay-parent-typo"),
+])
+def test_fork_overlay_refusal_target_is_a_core_runtime_key(key, accepted):
+    """`bot_peer_refusals` is read whole by the fork-only `_refusal_target()` in peer.py, so the
+    parent path must vouch for its children (board/assignee/priority) - and only for them."""
+    from hermes_cli.config import _validate_config_key
+
+    assert _validate_config_key(key) == (accepted, None)
+
+
 def test_plugin_config_keys_count_only_while_the_plugin_is_enabled(hermes_home, capsys):
     _plugin(hermes_home / "plugins", "widget-plugin", ["display.widget"])
 

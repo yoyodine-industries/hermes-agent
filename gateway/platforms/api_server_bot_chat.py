@@ -14,7 +14,7 @@ from pathlib import Path
 from types import SimpleNamespace
 import uuid
 
-from gateway.session_contract import Principal
+from gateway.session_contract import SessionActor
 from hermes_state_runtime import RuntimeStoreError
 
 logger = logging.getLogger(__name__)
@@ -53,7 +53,7 @@ async def create_peer_bot_chat(adapter, body):
             code='bot_chat_parameters_unsupported')
     from gateway.session_bot import _create_bot_chat
     from gateway.session_runtime_workers import track_mutation
-    actor = Principal(_PEER_SUBJECT, authority.profile_id,
+    actor = SessionActor(_PEER_SUBJECT, authority.profile_id,
                       frozenset({'session:create', 'session:read', 'session:submit'}), 'api-peer-dm')
     try:
         authority._require_admission_open()
@@ -86,6 +86,19 @@ def _refusal(authority, tip, exc):
         logger.warning('Peer DM into Bot Chat %s refused: %s (not_found: field=%s detail=%s)',
                        tip['id'], reason, exc.field, exc.detail)
         return reason, f"Bot Chat admission refused: {reason} (this profile's 'Bot Chat' is not a local chat; {hint})"
+    if reason == 'queue_full':
+        # The admission cap is read BEFORE the queued insert, so this refusal admitted nothing:
+        # the outcome is known and the sender may retry once the FIFO drains. Name the check that
+        # fired and its measurement, and never let it read as the ambiguous outcome that carries
+        # \"do not resend\" about a message that never entered the queue (t-8ff0ed888d b).
+        measured = '; '.join(part for part in (exc.field, exc.detail) if part)
+        suffix = f' ({measured})' if measured else ''
+        wait = getattr(exc, 'retry_after', None)
+        when = f' after {wait:.0f}s' if isinstance(wait, (int, float)) and wait > 0 else ' once it drains'
+        logger.warning('Peer DM into Bot Chat %s refused: queue_full (field=%s detail=%s)',
+                       tip['id'], exc.field, exc.detail)
+        return reason, (f'Bot Chat admission refused: {reason}{suffix} — the lane FIFO is full, '
+                        f'nothing was admitted, so retry this turn{when} instead of dropping it')
     return reason, f'Bot Chat admission refused: {reason}'
 
 
@@ -141,12 +154,12 @@ async def admit_peer_turn(runner, session_id, message, author):
     if displaceable_bot_chat(authority, authority.db.get_session_by_title('Bot Chat') or tip) is not None:
         # The title is held by an API conversation no FIFO can own (#140769, MSG-21): the owner
         # moves it aside and mints the local Bot Chat for the peer, as ``create_peer_bot_chat`` does.
-        actor = Principal(_PEER_SUBJECT, authority.profile_id,
+        actor = SessionActor(_PEER_SUBJECT, authority.profile_id,
                           frozenset({'session:create', 'session:read', 'session:submit'}), 'api-peer-dm')
     else:
         # The API key already authenticated the peer; the turn enters the chat as its owner's own
         # input, the way owner recovery re-admits queued deliveries (``recover_bot_deliveries``).
-        actor = Principal(tip['user_id'], authority.profile_id,
+        actor = SessionActor(tip['user_id'], authority.profile_id,
                           frozenset({'session:submit', 'session:read'}), 'api-peer-dm')
     key = uuid.uuid4().hex
     params = dict(id=key, profile=served_profile_name(home), message=message)
@@ -157,6 +170,17 @@ async def admit_peer_turn(runner, session_id, message, author):
     except RuntimeStoreError as exc:
         reason, error = _refusal(authority, tip, exc)
         record = {'status': 'failed', 'delivery_id': key, 'reason': reason, 'error': error}
+        if reason == 'queue_full':
+            # THE REFUSAL SITE (t-37b8e0c562 a): a queue_full refusal must carry the budget that
+            # fired, or the settled row states a reason with no cap and every later reader is
+            # free to invent one. ``exc.field`` is that budget's own class; ``exc.limit`` the cap
+            # value where the store names it. Persisted as ``limit_class`` -- the admission FIFO
+            # classes are NOT the per-profile/per-sender delivery caps, so they are recorded and
+            # never rendered as one.
+            record['limit_class'] = str(getattr(exc, 'field', '') or '') or None
+            limit = getattr(exc, 'limit', None)
+            if limit is not None:
+                record['limit'] = int(limit)
     return home, record
 
 

@@ -145,6 +145,32 @@ def _shadowed_by_builtin(requested_norm: str) -> bool:
     return (canonical or "").strip().lower() == requested_norm
 
 
+def builtin_named_entries(requested_norm: str, providers: dict[str, Any]) -> dict[str, Any]:
+    """The ``providers:`` entries whose KEY spells ``requested_norm`` in any case: the only entries a
+    bare built-in name may mean (a display ``name:`` never claims a built-in)."""
+    return {k: v for k, v in providers.items() if isinstance(k, str) and _normalize_custom_provider_name(k) == requested_norm}
+
+
+def builtin_name_user_entry(name: str, providers: Any) -> Optional[str]:
+    """Config key of the enabled ``providers:`` entry a bare built-in ``name`` routes to, else None.
+    The one predicate the switch, the dashboard save and doctor read, so validation and the next
+    turn agree: the entry wins when it declares its own base_url (#151775)."""
+    from hermes_cli.config import is_provider_enabled
+    wanted = _normalize_custom_provider_name(str(name or ""))
+    if not wanted or wanted == "auto" or not isinstance(providers, dict) or not _shadowed_by_builtin(wanted):
+        return None
+    return next((k for k, v in builtin_named_entries(wanted, providers).items()
+                 if isinstance(v, dict) and is_provider_enabled(v) and _entry_url(v)), None)
+
+
+def persisted_provider_id(provider: str, providers: Any) -> str:
+    """The ``model.provider`` a switch saves: a bare built-in name that resolved to the user's
+    ``providers:`` entry persists as that entry's ``custom:<key>`` identity, the name the runtime
+    and every picker read back as the same endpoint. Anything else is kept as given."""
+    owner = builtin_name_user_entry(provider, providers)
+    return provider if owner is None else custom_provider_slug(owner, owner)
+
+
 def _match_new_style_provider(
     requested_norm: str, providers: dict[str, Any], *, resolve_credentials: bool = True,
 ) -> Optional[tuple[dict[str, Any], Any]]:
@@ -235,18 +261,25 @@ def _select_named_custom_provider(
     """``(resolved entry, its config path)`` for the first usable match: ``providers:`` first,
     then the legacy list view."""
     requested_norm = _normalize_custom_provider_name(requested_provider or "")
-    if not requested_norm or requested_norm == "auto" or _shadowed_by_builtin(requested_norm):
+    if not requested_norm or requested_norm == "auto":
         return None
+    shadowed = _shadowed_by_builtin(requested_norm)
     rp = _rp()
     if config is None:
         config = rp.load_config()
     providers = config.get("providers")
+    if shadowed and isinstance(providers, dict):
+        # A bare built-in name (any case) means the user's ``providers:`` entry under that KEY when
+        # the entry declares its own endpoint; a tuning-only block (no base_url) keeps the built-in.
+        providers = builtin_named_entries(requested_norm, providers)
     found = (
         _match_new_style_provider(requested_norm, providers, resolve_credentials=resolve_credentials)
         if isinstance(providers, dict) else None
     )
     if found:
         return found[0], ("providers", found[1])
+    if shadowed:
+        return None
     if isinstance(config.get("custom_providers"), dict):
         logger.warning("custom_providers in config.yaml is a dict, not a list. "
                        "Each entry must be prefixed with '-' in YAML. "
@@ -373,6 +406,90 @@ def _entry_serves_model(entry: dict[str, Any], target: str) -> bool:
     return False
 
 
+def config_entry_at_path(config: Optional[dict[str, Any]], path: Optional[tuple]) -> Any:
+    """The RAW config entry *path* addresses: dict steps by key, legacy list steps by index.
+
+    ``named_custom_provider_config_path`` returns ``("providers", <key>)`` for the keyed table but
+    ``("custom_providers", <int index>)`` for a legacy ``custom_providers:`` LIST entry — the shape
+    this estate's lane configs carry, and the root fallback's too. Walking that path with ``dict.get``
+    only turned the index into ``None``, which read as "the entry declares nothing" and silently
+    disabled the pair rule on every lane.
+    """
+    entry: Any = config
+    for part in path or ():
+        if isinstance(entry, dict):
+            entry = entry.get(part)
+        elif isinstance(entry, (list, tuple)) and isinstance(part, int) and 0 <= part < len(entry):
+            entry = entry[part]
+        else:
+            return None
+    return entry
+
+
+def declared_models(entry: dict[str, Any]) -> list[str]:
+    """The model ids a configured ``providers:`` / ``custom_providers:`` entry DECLARES it serves.
+
+    A keyed ``providers:`` entry declares ``default_model`` (optionally with a ``models`` table); a
+    legacy ``custom_providers:`` entry declares its endpoint's model as ``default_model`` or ``model``.
+    Both are read: a model-less launch's route is judged against what the entry itself says it sells,
+    never against a name it merely defaults to.
+    """
+    if not isinstance(entry, dict):
+        return []
+    ids: list[str] = []
+    for key in ("default_model", "model"):
+        value = entry.get(key)
+        if isinstance(value, str) and value.strip():
+            ids.append(value.strip())
+    models = entry.get("models")
+    if isinstance(models, dict):
+        ids.extend(str(name).strip() for name in models)
+    elif isinstance(models, list):
+        for item in models:
+            value = (item.get("id") or item.get("name")) if isinstance(item, dict) else item
+            if isinstance(value, str) and value.strip():
+                ids.append(value.strip())
+    return list(dict.fromkeys(name for name in ids if name))
+
+
+def route_model_conflict(config: Optional[dict[str, Any]], model: Optional[str]) -> Optional[tuple[str, list[str]]]:
+    """``(custom:<name>, the models it declares)`` when the route *config* selects is a configured
+    custom entry that does NOT serve *model*; else ``None``.
+
+    R3-I's pair rule (ruling t_094f82f5): route and model are one pair. A launch that names only a
+    provider/base_url leaves the model to the owning profile, so the entry the route actually lands on
+    must serve it — never run one backend under another's name.
+
+    An explicit ``base_url`` IS the route that runs (it beats the provider name at resolution), so the
+    entry owning that URL decides; without one, a ``custom:<name>`` provider picks its own entry. Only an
+    entry that DECLARES models can prove a conflict: an entry declaring none is a generic endpoint, and a
+    route that is not a configured custom entry (a built-in provider, an unconfigured URL) is not judged.
+    The entry is read from the RAW config at the path resolution named — legacy ``custom_providers:``
+    entries live at a list index, so the path is indexed, never only dict-walked.
+    """
+    target = str(model or "").strip().lower()
+    if not isinstance(config, dict) or not target:
+        return None
+    block = config.get("model")
+    if not isinstance(block, dict):
+        return None
+    url = str(block.get("base_url") or "").strip()
+    identity: Optional[str] = (_find_custom_identity(
+        lambda entry: _route_key(_entry_url(entry)) == _route_key(url), config) if url else None)
+    if not identity:
+        provider = str(block.get("provider") or "").strip()
+        identity = provider.lower() if provider.lower().startswith("custom:") else None
+    if not identity:
+        return None
+    path = named_custom_provider_config_path(identity, config)
+    if not path:
+        return None
+    declared = declared_models(config_entry_at_path(config, path))
+    if not declared or any(name.lower() == target for name in declared):
+        return None
+    return identity, declared
+
+
 def routed_custom_identity(base_url: Optional[str], model: Optional[str],
                            config: Optional[dict[str, Any]] = None, held: Optional[str] = None) -> Optional[str]:
     """The configured ``custom:<name>`` entry a bare ``custom`` pick (the billing class every named
@@ -400,6 +517,17 @@ def _endpoint_identity(base_url: str) -> Optional[str]:
     if endpoint and _route_key(base_url) == _route_key(endpoint["base_url"]):
         return "llamacpp"
     return None
+
+
+def empty_provider_identity(base_url: Optional[str], model: Optional[str]) -> Optional[str]:
+    """The entry a row with a model but no provider ran on (#132648). Its saved URL/api_mode may be
+    stamps from turns that already went to the wrong provider, so an entry that declares the model wins;
+    the URL's owner is the fallback for entries that list no models."""
+    target = str(model or "").strip().lower()
+    if target and (identity := find_custom_provider_identity_by_model(target)):
+        return identity
+    url = _route_key(base_url)
+    return _find_custom_identity(lambda entry: _route_key(_entry_url(entry)) == url) if url else None
 
 
 def canonical_custom_identity(*, base_url: Optional[str] = None, config_provider: Optional[str] = None,
@@ -495,7 +623,8 @@ def _owning_entry(rp, base_url: str, provider_name: Optional[str] = None) -> Opt
 
 
 def _owning_entry_credential(rp, base_url: str) -> tuple[bool, Any]:
-    """``(declared, key)`` for a bare ``provider: custom`` route whose URL a ``providers:`` entry owns.
+    """``(declared, key)`` for a route whose URL a ``providers:`` entry owns (a bare ``custom``
+    route, or a built-in route whose URL came from ``model.base_url``).
     ``declared`` is False when no entry owns the URL or it names no credential; the caller then keeps
     its implicit env fallbacks. Otherwise ``key`` is the entry's own (key_cmd first, as on the named
     path), or "" when it resolves to nothing: no other account's env key may stand in for it."""
@@ -503,6 +632,16 @@ def _owning_entry_credential(rp, base_url: str) -> tuple[bool, Any]:
     if entry is None or not entry_declares_credential(entry):
         return False, ""
     return True, _entry_credential(rp, entry, str(entry.get("name") or "custom"))
+
+
+def owned_config_url_credential(base_url: str, model_cfg: dict[str, Any], provider: str) -> tuple[bool, Any]:
+    """:func:`_owning_entry_credential` for a built-in route running on ``model.base_url``: an entry
+    that owns that URL and declares a credential supplies it, never the built-in's env/pool key."""
+    rp = _rp()
+    cfg_url = rp._config_base_url_for_provider(model_cfg, provider)
+    if not cfg_url or cfg_url != _clean(base_url).rstrip("/"):
+        return False, ""
+    return _owning_entry_credential(rp, base_url)
 
 
 def _entry_credential(rp, entry: dict[str, Any], name: str) -> Any:
@@ -522,7 +661,8 @@ def _try_resolve_from_custom_pool(
     base_url: str, provider_label: str, api_mode_override: Optional[str] = None, provider_name: Optional[str] = None,
 ) -> Optional[dict[str, Any]]:
     """Runtime dict from the first credential pool that owns this custom endpoint, else None. A pool
-    the owning entry shares with a same-named built-in yields only the entry's rows (entry_scoped_pool)."""
+    the owning entry shares with a same-named built-in yields only the entry's rows, and only those
+    bound to this endpoint's origin (entry_scoped_pool)."""
     rp = _rp()
     try:
         # A frozen route's entry owns the pool, never the live one (a live URL edit would drop it).
@@ -536,7 +676,7 @@ def _try_resolve_from_custom_pool(
     candidates = list(dict.fromkeys(k for k in (str(key or "").strip().lower() for key in raw_keys) if k))
     for pool_key in candidates:
         try:
-            if (pool := entry_scoped_pool(rp.load_pool(pool_key), pool_key, owner)) is None:
+            if (pool := entry_scoped_pool(rp.load_pool(pool_key), pool_key, owner, base_url)) is None:
                 continue
             entry = pool.select() if pool.has_credentials() else None
             pool_api_key = rp._pool_entry_api_key(entry) if entry is not None else ""

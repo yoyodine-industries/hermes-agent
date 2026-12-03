@@ -51,7 +51,6 @@ class _FakeGateway:
         self._exit_code = None
         self._restart_drain_timeout = 0.01
         self._running_agents = {}
-        self._running_agents_ts = {}
         self._agent_cache = OrderedDict()
         self._agent_cache_lock = threading.Lock()
         self.adapters = {}
@@ -59,8 +58,6 @@ class _FakeGateway:
         self._failed_platforms = []
         self._shutdown_event = asyncio.Event()
         self._pending_messages = {}
-        self._pending_approvals = {}
-        self._busy_ack_ts = {}
         self._executor_lock = threading.Lock()
         self._executor_closing = False
         self._executor = concurrent.futures.ThreadPoolExecutor(
@@ -76,6 +73,23 @@ class _FakeGateway:
 
     def _active_cron_job_count(self):
         return 0
+
+    # The drain censuses production workflow flights beside cron/api work (``run_shutdown_workflow``)
+    # and names any run the kill sweep reaped. The census/attribution methods themselves are
+    # production code and run here unchanged over an EMPTY registry: this double serves no flights,
+    # so only the two ledger readers are stubbed. A new drain-time read therefore needs no new
+    # hand-written stub here — only a reader that would touch the real ledger does.
+    _workflow_census_at_start = gw_mod.GatewayRunner._workflow_census_at_start
+    _workflow_census_now = gw_mod.GatewayRunner._workflow_census_now
+    _workflow_census_fragment = gw_mod.GatewayRunner._workflow_census_fragment
+    _stamp_reaped_workflow_runs = gw_mod.GatewayRunner._stamp_reaped_workflow_runs
+    _shutdown_interrupt_reason = gw_mod.GatewayRunner._shutdown_interrupt_reason
+
+    def _workflow_runs_in_flight(self):
+        return []
+
+    def _workflow_runs_now(self):
+        return []
 
     # Real hook + counter: 0 while ``adapters`` is empty, the API-server count once a fake adapter is in.
     _api_server_hook = gw_mod.GatewayShutdownMixin._api_server_hook
@@ -116,7 +130,6 @@ class _FakeGateway:
 
     def _release_running_agent_state(self, session_key, **_kwargs):
         self._running_agents.pop(session_key, None)
-        self._running_agents_ts.pop(session_key, None)
         return False
 
     def close_all_session_db_handles(self):

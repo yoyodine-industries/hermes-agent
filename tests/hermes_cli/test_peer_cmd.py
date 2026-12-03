@@ -204,6 +204,8 @@ class _FakePeer(BaseHTTPRequestHandler):
     run_idempotency_keys: list = []
     auth_seen: list = []
     chat_reply_content: str = "reply from the other machine"
+    run_status: str = "completed"
+    run_output: str = "async reply from the other machine"
 
     def _json(self, payload, status=200):
         body = json.dumps(payload).encode()
@@ -231,9 +233,9 @@ class _FakePeer(BaseHTTPRequestHandler):
             return self._json({
                 "object": "hermes.run",
                 "run_id": "run_1",
-                "status": "completed",
+                "status": type(self).run_status,
                 "session_id": "bc_existing",
-                "output": "async reply from the other machine",
+                "output": type(self).run_output,
             })
         if self.path.startswith("/api/sessions"):
             data = [{"id": s, "title": "Bot Chat"} for s in type(self).sessions]
@@ -291,6 +293,8 @@ def fake_peer_server():
     _FakePeer.run_idempotency_keys = []
     _FakePeer.auth_seen = []
     _FakePeer.chat_reply_content = "reply from the other machine"
+    _FakePeer.run_status = "completed"
+    _FakePeer.run_output = "async reply from the other machine"
     server = HTTPServer(("127.0.0.1", 0), _FakePeer)
     thread = threading.Thread(target=server.serve_forever, daemon=True)
     thread.start()
@@ -801,6 +805,92 @@ def test_a_no_peer_refusal_files_one_card_on_the_ops_board(monkeypatch, capsys):
     assert "Reported:" in err and "t_card1234" in err
 
 
+# ── a no-peer refusal must NAME THE FIX (measured 2026-12-01) ─────────────────
+#
+# `hermes peer dm default` passed the PROFILE id where the registry name is the HOST. The
+# refusal was correct and was reported, but it named no correction: the reader saw an unknown
+# name and nothing about '<peer>/<profile>'. The message now carries the fix, and the token is
+# NEVER resolved - a guessed host could deliver to the wrong place.
+
+
+@pytest.fixture
+def profile_farm(tmp_path, monkeypatch):
+    """A root ~/.hermes with one identity-marked profile, and HERMES_HOME pointing at it."""
+    root = tmp_path / ".hermes"
+    profile = root / "profiles" / "platform-stl"
+    profile.mkdir(parents=True)
+    (profile / "config.yaml").write_text("model: x\n")
+    monkeypatch.setattr(Path, "home", lambda: tmp_path)
+    monkeypatch.setenv("HERMES_HOME", str(profile))
+    return root, profile
+
+
+def test_no_peer_bare_profile_name_suggests_the_slash_form(profile_farm, monkeypatch):
+    """The token IS a local profile and exactly ONE peer is registered: name it, ready to paste."""
+    monkeypatch.setattr(peer_cmd, "_load_peers", lambda: {"yoyodine": {"url": "http://x"}})
+
+    with pytest.raises(LookupError) as excinfo:
+        peer_cmd._resolve_peer_target("default")
+
+    message = str(excinfo.value)
+    assert "Did you mean 'yoyodine/default'?" in message
+    assert "the profile follows a slash" in message
+    # never auto-resolved: the refusal stands
+    assert message.startswith("No peer named 'default'.")
+
+
+def test_no_peer_bare_profile_name_lists_every_registered_peer(profile_farm, monkeypatch):
+    """Several registered peers: give the form for EACH - picking one for the caller is not ours."""
+    monkeypatch.setattr(peer_cmd, "_load_peers", lambda: {
+        "yoyodine": {"url": "http://x"}, "spark": {"url": "http://y"}})
+
+    with pytest.raises(LookupError) as excinfo:
+        peer_cmd._resolve_peer_target("default")
+
+    assert "Did you mean one of: spark/default, yoyodine/default?" in str(excinfo.value)
+
+
+def test_no_peer_unknown_name_gets_no_suggestion_but_lists_the_registry(profile_farm, monkeypatch):
+    """Not a profile: today's text, plus what IS registered (a bare unknown name is a typo)."""
+    monkeypatch.setattr(peer_cmd, "_load_peers", lambda: {"yoyodine": {"url": "http://x"}})
+
+    with pytest.raises(LookupError) as excinfo:
+        peer_cmd._resolve_peer_target("yoyodin")
+
+    message = str(excinfo.value)
+    assert message.startswith("No peer named 'yoyodin'. Run: hermes peer list")
+    assert "Did you mean" not in message
+    assert "Registered peers: yoyodine." in message
+
+
+def test_no_peer_refusal_still_files_one_no_peer_card_carrying_the_hint(profile_farm, monkeypatch):
+    """The alert half is untouched: exit 1, class `no-peer`, and the card's detail names the fix."""
+    monkeypatch.setattr(peer_cmd, "_load_peers", lambda: {"yoyodine": {"url": "http://x"}})
+    reported = []
+    monkeypatch.setattr(peer_cmd, "_report_refusal",
+                        lambda peer_name, klass, detail: reported.append((peer_name, klass, detail)))
+
+    rc = peer_cmd.cmd_peer(SimpleNamespace(peer_action="dm", target="default", message="hi",
+                                           json=False))
+
+    assert rc == 1
+    assert reported == [("default", "no-peer", reported[0][2])]
+    assert "Did you mean 'yoyodine/default'?" in reported[0][2]
+
+
+def test_no_peer_bare_profile_with_no_registered_peer_still_names_the_form(profile_farm, monkeypatch):
+    """No peer registered at all: still say the token is a profile and what the target looks like."""
+    monkeypatch.setattr(peer_cmd, "_load_peers", dict)
+
+    with pytest.raises(LookupError) as excinfo:
+        peer_cmd._resolve_peer_target("default")
+
+    message = str(excinfo.value)
+    assert "'default' is a local PROFILE, not a peer" in message
+    assert "<peer>/<profile>" in message
+    assert "Did you mean" not in message
+
+
 def test_a_missing_key_refusal_files_a_card_keyed_by_class(monkeypatch, capsys):
     calls = []
     monkeypatch.setattr(peer_cmd, "_create_card", _recording_filer(calls))
@@ -877,7 +967,6 @@ def test_the_idempotency_hit_is_not_reported_as_a_failure(monkeypatch, capsys):
     assert "already filed: card t_seen0001" in err
     assert "NOT FILED" not in err
     assert len(calls) == 1, "the idempotency hit filed a second row"
-
 
 def test_the_refusal_write_runs_under_the_reviewed_child_context_allowance(monkeypatch):
     """The fence admits exactly ONE named purpose, and the report sets it around the write."""
@@ -1521,3 +1610,180 @@ def test_reply_rejects_a_non_integer_cursor(monkeypatch, capsys, replies_peer):
     assert code == 2
     assert "--after" in capsys.readouterr().err
     assert _RepliesPeer.gets == []
+# ── terminal sanitization of peer-controlled text ────────────────────────────
+
+EVIL_REPLY = "ok\x1b]8;;http://evil\x07click\x1b]8;;\x07\x1b[2J\x1b[H"  # OSC link + screen clear
+
+
+def test_dm_reply_is_sanitized_for_terminal(monkeypatch, capsys, fake_peer_server):
+    monkeypatch.setattr(peer_cmd, "_load_peers", lambda: {"spark": {"url": fake_peer_server}})
+    monkeypatch.setattr(peer_cmd, "_peer_secret", lambda name: "secret-key-123456")
+    _FakePeer.chat_reply_content = EVIL_REPLY
+
+    rc = peer_cmd.cmd_peer(SimpleNamespace(peer_action="dm", target="spark", message="hi", json=False))
+
+    assert rc == 0
+    out = capsys.readouterr()
+    assert "\x1b" not in out.out
+    assert "\x07" not in out.out
+    assert "ok" in out.out and "click" in out.out
+
+
+def test_run_ctl_output_and_error_sanitized(monkeypatch, capsys):
+    monkeypatch.setattr(
+        peer_cmd, "_request",
+        lambda *a, **k: {"status": "failed\x1b[31m", "output": "", "error": "boom\x1b[2J"})
+
+    rc = peer_cmd._peer_run_ctl(
+        SimpleNamespace(json=False, run_id="run_1"), "status", "spark", None, "http://x", "k")
+
+    assert rc == 0
+    captured = capsys.readouterr()
+    assert "\x1b" not in captured.out + captured.err
+    assert "failed" in captured.out
+    assert "boom" in captured.err
+
+
+def test_peer_failure_sanitizes_http_detail(capsys):
+    import io
+    import urllib.error
+
+    body = json.dumps({"error": {"message": "nope\x1b[2J\x07"}}).encode()
+    exc = urllib.error.HTTPError("http://x", 500, "err", {}, io.BytesIO(body))
+    rc = peer_cmd._peer_failure("spark", exc)
+    assert rc == 1
+    err = capsys.readouterr().err
+    assert "\x1b" not in err and "\x07" not in err
+    assert "nope" in err
+
+
+def test_request_non_json_error_sanitized(monkeypatch):
+    import contextlib
+
+    class _Resp:
+        def read(self):
+            return b"\x1b[2Jnot-json\x07"
+
+    @contextlib.contextmanager
+    def _fake_open(req, timeout=None):
+        yield _Resp()
+
+    import hermes_cli.urllib_security as us
+    monkeypatch.setattr(us, "open_credentialed_url", _fake_open)
+    with pytest.raises(RuntimeError) as ei:
+        peer_cmd._request("http://x/v1/x", "k")
+    assert "\x1b" not in str(ei.value) and "\x07" not in str(ei.value)
+    assert "not-json" in str(ei.value)
+
+
+def test_status_output_sanitized_e2e(monkeypatch, capsys, fake_peer_server):
+    """status prints the peer's stored run output — real HTTP path, escape-laden."""
+    monkeypatch.setattr(peer_cmd, "_load_peers", lambda: {"spark": {"url": fake_peer_server}})
+    monkeypatch.setattr(peer_cmd, "_peer_secret", lambda name: "secret-key-123456")
+    _FakePeer.run_status = "failed\x1b[31m"
+    _FakePeer.run_output = "partial out\x1b[2J\x1b[H"
+
+    rc = peer_cmd.cmd_peer(SimpleNamespace(
+        peer_action="status", target="spark", run_id="run_1", json=False))
+
+    assert rc == 0
+    captured = capsys.readouterr()
+    assert "\x1b" not in captured.out + captured.err
+    assert "partial out" in captured.out
+    assert "failed" in captured.out
+
+
+def test_status_json_output_stays_structured(monkeypatch, capsys, fake_peer_server):
+    """--json keeps raw fields (json.dumps escapes controls); only text output is sanitized."""
+    monkeypatch.setattr(peer_cmd, "_load_peers", lambda: {"spark": {"url": fake_peer_server}})
+    monkeypatch.setattr(peer_cmd, "_peer_secret", lambda name: "secret-key-123456")
+    _FakePeer.run_output = "out\x1b[2J"
+
+    rc = peer_cmd.cmd_peer(SimpleNamespace(
+        peer_action="status", target="spark", run_id="run_1", json=True))
+
+    assert rc == 0
+    out = capsys.readouterr().out
+    payload = json.loads(out)  # still valid JSON — controls escaped, not printed raw
+    assert payload["output"] == "out\x1b[2J"
+
+
+def test_peer_dm_timeout_message_sanitizes_session_id(monkeypatch, capsys):
+    """The TimeoutError-with-session path prints the peer-supplied session id."""
+    import socket
+
+    monkeypatch.setattr(peer_cmd, "_load_peers", lambda: {"spark": {"url": "http://x"}})
+    monkeypatch.setattr(peer_cmd, "_peer_secret", lambda name: "k")
+
+    def _fake_request(url, key, **kw):
+        if "/chat" in url:
+            raise TimeoutError("timed out")
+        return {}
+
+    monkeypatch.setattr(peer_cmd, "_request", _fake_request)
+    monkeypatch.setattr(peer_cmd, "_ensure_bot_chat", lambda b, k: "bc_\x1b[2Jevil")
+
+    rc = peer_cmd._peer_dm(
+        SimpleNamespace(json=False), "hi", "spark", None, "http://x", "k")
+
+    # Exit 3, not 1: this path took the turn, so the verdict is "accepted, reply not
+    # collected" (see test_dm_read_timeout_over_a_real_socket_hands_back_the_handle).
+    # The assertion under test here is the SANITIZATION of the peer-supplied id.
+    assert rc == 3
+    err = capsys.readouterr().err
+    assert "\x1b" not in err
+    assert "bc_evil" in err
+
+
+def test_status_malformed_status_line_is_sanitized_not_a_traceback(monkeypatch, capsys):
+    """A peer (or MITM) answering a non-HTTP status line must not crash with its raw bytes."""
+    import socket
+
+    sock = socket.socket()
+    sock.bind(("127.0.0.1", 0))
+    sock.listen(1)
+
+    def _serve():
+        conn, _ = sock.accept()
+        conn.recv(65536)
+        conn.sendall(b"XTTP/1.1 \x1b]2;PWNED\x07\x1b[2J 200 OK\r\n\r\n")
+        conn.close()
+
+    threading.Thread(target=_serve, daemon=True).start()
+    url = f"http://127.0.0.1:{sock.getsockname()[1]}"
+    monkeypatch.setattr(peer_cmd, "_load_peers", lambda: {"spark": {"url": url}})
+    monkeypatch.setattr(peer_cmd, "_peer_secret", lambda name: "secret-key-123456")
+
+    rc = peer_cmd.cmd_peer(SimpleNamespace(peer_action="status", target="spark", run_id="run_1", json=False))
+    sock.close()
+
+    assert rc == 1
+    err = capsys.readouterr().err
+    assert "\x1b" not in err and "\x07" not in err
+    assert "malformed HTTP response" in err and "XTTP/1.1" in err
+
+
+def test_status_peer_closing_without_response_stays_a_transport_failure(monkeypatch, capsys):
+    """RemoteDisconnected is an HTTPException AND an OSError: it is "could not reach", not malformed."""
+    import socket
+
+    sock = socket.socket()
+    sock.bind(("127.0.0.1", 0))
+    sock.listen(1)
+
+    def _serve():
+        conn, _ = sock.accept()
+        conn.recv(65536)
+        conn.close()
+
+    threading.Thread(target=_serve, daemon=True).start()
+    url = f"http://127.0.0.1:{sock.getsockname()[1]}"
+    monkeypatch.setattr(peer_cmd, "_load_peers", lambda: {"spark": {"url": url}})
+    monkeypatch.setattr(peer_cmd, "_peer_secret", lambda name: "secret-key-123456")
+
+    rc = peer_cmd.cmd_peer(SimpleNamespace(peer_action="status", target="spark", run_id="run_1", json=False))
+    sock.close()
+
+    assert rc == 1
+    err = capsys.readouterr().err
+    assert "Could not reach peer 'spark'" in err and "malformed" not in err

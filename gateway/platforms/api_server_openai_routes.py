@@ -17,6 +17,7 @@ from contextlib import suppress
 from typing import Any, Dict, List, Optional
 
 from agent.i18n import t
+from hermes_message_bounds import cap_text as _cap_text, cap_tool_payloads
 
 try:
     from aiohttp import web
@@ -174,48 +175,16 @@ def _message_item(text: Any) -> dict[str, Any]:
             "content": [{"type": "output_text", "text": text}]}
 
 
-def _cap_text(text: str, keep: int) -> str:
-    """Head of ``text`` plus a marker saying how much was cut (the Responses truncation rule)."""
-    return text[:keep] + "...[" + str(len(text) - keep) + " more chars]"
-
-
 def _cap_history_tool_outputs(history: list[dict[str, Any]], max_chars: int) -> list[dict[str, Any]]:
     """Copy of ``history`` with tool outputs and string tool-call arguments longer than
     ``max_chars`` cut down. Only tool rows and ``tool_calls`` blobs change; user/assistant text
     is left alone, and the agent's own transcript rows are never mutated (rows are copied).
     Opt-in via gateway.api_server.history_tool_output_max_chars: a single stored snapshot
     embeds the full cumulative history, so a few large tool outputs pushed one
-    response_store.db write to ~677 KB (#82513)."""
-    if max_chars <= 0:
-        return history
-    out: list[dict[str, Any]] = []
-    for msg in history:
-        if not isinstance(msg, dict):
-            out.append(msg)
-            continue
-        content = msg.get("content")
-        if msg.get("role") == "tool" and isinstance(content, str) and len(content) > max_chars:
-            msg = {**msg, "content": _cap_text(content, max_chars)}
-        tool_calls = msg.get("tool_calls")
-        if msg.get("role") == "assistant" and isinstance(tool_calls, list):
-            capped_calls = []
-            for call in tool_calls:
-                fn = call.get("function") if isinstance(call, dict) else None
-                raw = fn.get("arguments") if isinstance(fn, dict) else None
-                if isinstance(raw, str) and len(raw) > max_chars:
-                    try:
-                        args = json.loads(raw)
-                    except ValueError:
-                        args = None
-                    if isinstance(args, dict):
-                        for k, v in args.items():
-                            if isinstance(v, str) and len(v) > max_chars:
-                                args[k] = _cap_text(v, max_chars)
-                        call = {**call, "function": {**fn, "arguments": json.dumps(args)}}
-                capped_calls.append(call)
-            msg = {**msg, "tool_calls": capped_calls}
-        out.append(msg)
-    return out
+    response_store.db write to ~677 KB (#82513).  The rule itself lives in
+    ``hermes_message_bounds`` so the settlement result cache bounds a row the same way.
+    """
+    return cap_tool_payloads(history, max_chars)
 
 
 def _reasoning_item(text: str) -> dict[str, Any]:
@@ -886,9 +855,9 @@ class OpenAICompatRoutesMixin:
         from gateway.platforms.api_server import (
             ThreadSafeAsyncQueue, _api_request_profile, _chat_usage_payload, _coerce_request_bool,
             _content_has_visible_payload, _derive_chat_session_id, _error_response, _invalid_request,
-            _openai_error, _redact_api_error_text, _resolve_media_to_data_urls)
+            _openai_error, _redact_api_error_text, _request_route_label, _resolve_media_to_data_urls)
         # Bound total in-flight agent runs (configurable; #7483).
-        limited = self._concurrency_limited_response()
+        limited = self._concurrency_limited_response(route=_request_route_label(request))
         if limited is not None:
             return limited
         try:
@@ -1184,7 +1153,8 @@ class OpenAICompatRoutesMixin:
         """Stream ``chat.completion.chunk`` frames from the agent's delta queue. On client
         disconnect the agent is interrupted (stops LLM calls), then its task wrapper cancelled."""
         from gateway.platforms.api_server import (
-            _abandon_agent_task, _chat_usage_payload, _resolve_media_to_data_urls, _sse_frame)
+            _abandon_agent_task, _chat_usage_payload, _redact_api_error_text, _resolve_media_to_data_urls,
+            _sse_frame)
         response = await self._prepare_sse_response(request, session_id, gateway_session_key)
 
         def _chunk(delta: dict[str, Any], finish_reason=None, **extra) -> dict[str, Any]:
@@ -1228,6 +1198,8 @@ class OpenAICompatRoutesMixin:
             if agent_error is not None:
                 is_failed = True
                 err_msg = err_msg or str(agent_error)
+            if err_msg:
+                err_msg = _redact_api_error_text(err_msg)
             budget_exhausted = _budget_exhausted(result)
             finish_reason = _finish_reason(completed, is_partial, is_failed, err_msg, agent_error,
                                            budget_exhausted=budget_exhausted)
@@ -1394,9 +1366,9 @@ class OpenAICompatRoutesMixin:
         from gateway.platforms.api_server import (
             ThreadSafeAsyncQueue, _coerce_request_bool,
             _error_response, _invalid_request, _redact_api_error_text,
-            _resolve_media_to_data_urls, _responses_usage_payload)
+            _request_route_label, _resolve_media_to_data_urls, _responses_usage_payload)
         # Bound total in-flight agent runs (configurable; #7483).
-        limited = self._concurrency_limited_response()
+        limited = self._concurrency_limited_response(route=_request_route_label(request))
         if limited is not None:
             return limited
         gateway_session_key, key_err = self._parse_session_key_header(request)

@@ -50,7 +50,12 @@ _EXIT_REASON_PREFIX_EXPLANATIONS = tuple(
 )
 
 # ``session_persistence_failed`` refined by the classified cause (lock contention ≠ disk full).
-_PERSISTENCE_CAUSES = frozenset({"compression", "compression_closed", "turn_lease", "session_row_missing", "locked", "replaced", "deleted_wal", "corrupt", "fts_index", "disk"})
+# Every cause ``classify_persistence_error`` can return besides ``unknown`` belongs here: a cause
+# that is classified but has no key still falls through to the default copy, which names no cause
+# the operator can act on. ``receipt_timeout`` is the owner-side receipt loss
+# (``worker_receipt_timeout`` / ``pending_receipt``): the gateway's loop was restarting or stalled,
+# the write never happened, and nothing was lost.
+_PERSISTENCE_CAUSES = frozenset({"compression", "compression_closed", "turn_lease", "session_row_missing", "locked", "replaced", "deleted_wal", "corrupt", "fts_index", "disk", "owner_unavailable", "receipt_timeout"})
 
 
 def _persistence_explanation_key(cause: Optional[str]) -> str:
@@ -122,8 +127,9 @@ class TurnExplainersMixin:
         failure time. A later success on the same identity (any spelling) removes the entry.
         No-op when the per-turn state dict is not initialised (tool dispatched outside ``run_conversation``).
         """
-        if tool_name not in _FILE_MUTATING_TOOLS:
-            return
+        from tools.hosted_tool_policy import host_feature_enabled
+        if tool_name not in _FILE_MUTATING_TOOLS or not host_feature_enabled("file_mutation_bookkeeping"):
+            return  # hosted: the target is in the agent's sandbox; it is never resolved or stat'd here
         state = getattr(self, "_turn_failed_file_mutations", None)
         if state is None:
             return
