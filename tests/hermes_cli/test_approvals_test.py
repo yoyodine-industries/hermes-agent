@@ -18,6 +18,7 @@ import pytest
 import tools.approval as A
 from tools import approval_prompt
 from tools import approval_context
+from tools import approval_detection
 from hermes_cli import approvals_test as at
 
 
@@ -100,6 +101,84 @@ class TestVerdicts:
         assert "off" in out
         rc = at.approvals_test_command(_args(["sudo", "re" + "boot"]))
         assert rc == 3
+
+
+class TestPermanentAllowlistConsentKinds:
+    """``command_allowlist`` holds two entry kinds, and the tester must consent both.
+
+    Manual entries are command TEXT or a glob; the runtime also persists the PATTERN KEY of an
+    ``[a]lways`` choice and consents it by key (``approval.is_approved`` /
+    ``approval._is_permanently_approved``). Step 6 handles the text/glob kind only, so a standing
+    pattern-key approval used to print ``ask-approval`` while the runtime auto-approved it.
+    """
+
+    FORCE_PUSH = "git push --force-with-lease origin my-own-branch"
+    FORCE_PUSH_KEY = "git push --force-with-lease (lease-checked force push)"
+
+    @staticmethod
+    def _grant(*keys):
+        """Put pattern keys into the permanent set, as an ``[a]lways`` choice does."""
+        A._permanent_approved.update(keys)
+
+    def test_pattern_key_consents_like_the_runtime(self, isolated_approvals, capsys):
+        self._grant(self.FORCE_PUSH_KEY)
+        # The consent the runtime honours is the one the tester must report.
+        assert A._is_permanently_approved(self.FORCE_PUSH_KEY)
+        rc = at.approvals_test_command(_args(self.FORCE_PUSH.split()))
+        out = capsys.readouterr().out
+        assert rc == 0
+        assert "verdict : allow" in out
+        assert "ask-approval" not in out
+        assert self.FORCE_PUSH_KEY in out
+
+    def test_no_pattern_key_still_asks(self, isolated_approvals, capsys):
+        rc = at.approvals_test_command(_args(self.FORCE_PUSH.split()))
+        out = capsys.readouterr().out
+        assert rc == 2
+        assert "ask-approval" in out
+        assert self.FORCE_PUSH_KEY in out  # the key the prompt would persist
+
+    def test_a_different_pattern_key_does_not_leak(self, isolated_approvals, capsys):
+        self._grant("recursive delete")
+        assert A._is_permanently_approved("recursive delete")
+        rc = at.approvals_test_command(_args(self.FORCE_PUSH.split()))
+        out = capsys.readouterr().out
+        assert rc == 2
+        assert "ask-approval" in out
+        assert "verdict : allow" not in out
+
+    def test_text_glob_entry_still_consents(self, isolated_approvals, capsys):
+        self._grant("podman *")
+        rc = at.approvals_test_command(_args(["podman", "run", "--rm", "alpine", "true"]))
+        out = capsys.readouterr().out
+        assert rc == 0
+        assert "verdict : allow" in out
+        assert "matches command_allowlist" in out  # step 6's own detail, not the key branch
+
+    def test_text_glob_entry_does_not_consent_a_different_command(self, isolated_approvals,
+                                                                   capsys):
+        self._grant("podman *")
+        rc = at.approvals_test_command(_args(["rm", "-rf", "~/project/build"]))
+        out = capsys.readouterr().out
+        assert rc == 2
+        assert "ask-approval" in out
+
+    def test_a_scan_incomplete_command_is_never_consented_by_a_key(self, isolated_approvals,
+                                                                   capsys):
+        # Mirrors the runtime: a command the hardline scan could not read to the end is
+        # human-only, so a standing pattern key must not consent it. The padding below runs the
+        # scan out of budget while the dangerous pattern itself is still detected.
+        key = "recursive delete"
+        command = "\n".join(["rm -rf build/"] + ['v=$(grep -o "[^\\"]*" f)'] * 500)
+        assert approval_detection.hardline_scan_incomplete(command)
+        assert approval_detection.detect_dangerous_command(command)[1] == key
+        self._grant(key)
+        assert A._is_permanently_approved(key)
+        rc = at.approvals_test_command(_args(command))
+        out = capsys.readouterr().out
+        assert rc == 2
+        assert "ask-approval" in out
+        assert "verdict : allow" not in out
 
 
 class TestNormalizationParity:

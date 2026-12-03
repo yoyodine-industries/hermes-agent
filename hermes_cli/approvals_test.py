@@ -8,7 +8,8 @@ order the runtime guard (``check_all_command_guards``) applies them:
 bypassable, fires before yolo/off), 3. sudo-stdin guard (unconditional), 4. user ``approvals.deny``
 rules (fire before yolo/off), 5. yolo / ``approvals.mode: off`` bypass (which refuses a command
 the hardline scan could not read to the end: only a human may approve that), 6. permanent
-``command_allowlist`` (not for such a command), 7. dangerous-pattern detection (would prompt).
+``command_allowlist`` — both the manual text/glob entries and the pattern key an ``[a]lways`` choice
+persists (neither for such a command), 7. dangerous-pattern detection (would prompt).
 """
 
 from __future__ import annotations
@@ -111,12 +112,24 @@ def evaluate_command(command: str, env_type: str = "local") -> dict:
                    "only hardline/deny rules would block",
         )
 
+    # Dangerous-pattern detection feeds both allowlist consent kinds below and step 7, so it is
+    # computed once here rather than twice.
+    is_dangerous, pattern_key, description = approval_detection.detect_dangerous_command(command)
+
     # 6. Permanent command_allowlist (never for a command the hardline scan could not finish).
+    #    Two entry kinds consent: a manual text/glob entry, and the pattern key an "[a]lways"
+    #    choice persists — the runtime consents the latter by key in is_approved() /
+    #    _is_permanently_approved(), so the dry run must agree with it.
     if not unread and approval_floors._command_matches_permanent_allowlist(command):
         return result("allow", detail="matches command_allowlist in config.yaml (permanently approved)")
+    if not unread and is_dangerous and approval._is_permanently_approved(pattern_key):
+        return result(
+            "allow", rule=pattern_key,
+            detail=f"matches a standing pattern-key approval in command_allowlist "
+                   f"(pattern key: {pattern_key!r}); the runtime auto-approves it",
+        )
 
     # 7. Dangerous-pattern detection → would prompt.
-    is_dangerous, pattern_key, description = approval_detection.detect_dangerous_command(command)
     if is_dangerous and unread:
         return result(
             "ask-approval", rule=description,
