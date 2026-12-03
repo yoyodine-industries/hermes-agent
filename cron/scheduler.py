@@ -600,7 +600,8 @@ from cron.jobs import (
     clear_run_claim, get_due_jobs, heartbeat_fire_claim, heartbeat_run_claim, mark_job_run,
     save_job_output, self_removal_delivery_allowed, self_removal_delivery_scope, use_cron_store)
 from cron import store_health
-from cron.execution_identity import cron_execution_env, enter_cron_execution, exit_cron_execution
+from cron.execution_identity import (
+    CRON_IDENTITY_ENV_NAMES, cron_execution_env, enter_cron_execution, exit_cron_execution)
 from cron.executions import (
     FIRER_FINISHED_STATES, _TERMINAL_STATES, HANDOFF_ADOPTION_GRACE_SECONDS, create_execution, finish_execution,
     get_execution, mark_execution_handoff_pending, mark_execution_running,
@@ -3801,6 +3802,15 @@ def _launch_external_cron_worker(job: dict) -> bool:
     # The worker is a fresh process adopting this execution: it needs the occurrence identity
     # for the same reason a script does, and it cannot re-derive it (see
     # cron/execution_identity.py). Applied after the sanitizer, like the PYTHONPATH pin below.
+    #
+    # DELETE-then-update, not a plain update: this launch runs in ``run_one_job`` BEFORE
+    # ``_start_owned_run`` binds the fire's ContextVar, so none of the child-env bridge's
+    # delete-not-inherit semantics reach this env. A scheduler launched BY a cron fire carries
+    # that fire's names, and an inherited value this fire does not have (a manual fire's
+    # occurrence) must not reach the worker — presence is what a consumer reads. The names come
+    # from ``execution_identity`` so the list is never re-typed at the spawn site.
+    for _identity_name in CRON_IDENTITY_ENV_NAMES:
+        worker_env.pop(_identity_name, None)
     worker_env.update(cron_execution_env(job))
     # Unattended worker: the gateway sets HERMES_EXEC_ASK at startup (interactive launches set
     # the other two), and an inherited presence var makes every env-fallback consumer in the
