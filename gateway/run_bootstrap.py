@@ -2,12 +2,39 @@
 from __future__ import annotations
 
 import logging
+import math
+import os
 import threading
 import time
 from pathlib import Path
 from typing import Any, Optional
 
 from gateway.config import GatewayConfig
+
+# config.yaml ``gateway_state_db_integrity_deadline_s`` arrives in this process as this env var,
+# bridged by ``gateway/run.py``.
+_STATE_DB_INTEGRITY_DEADLINE_ENV = "HERMES_STATE_DB_INTEGRITY_DEADLINE_S"
+
+
+def _state_db_integrity_deadline_s() -> float:
+    """Seconds the deferred state.db scan may run, from the operator's config knob.
+
+    The knob may shorten or lengthen the bound, never remove it: an empty, unparsable,
+    non-positive or non-finite value falls back to the hardcoded default, so a
+    misconfiguration cannot leave a pathological store pinning the scan thread forever.
+    """
+    from gateway.lifecycle_ledger import STATE_DB_INTEGRITY_DEADLINE_S
+
+    raw = os.environ.get(_STATE_DB_INTEGRITY_DEADLINE_ENV, "").strip()
+    if not raw:
+        return STATE_DB_INTEGRITY_DEADLINE_S
+    try:
+        value = float(raw)
+    except ValueError:
+        return STATE_DB_INTEGRITY_DEADLINE_S
+    if not math.isfinite(value) or value <= 0:
+        return STATE_DB_INTEGRITY_DEADLINE_S
+    return value
 
 
 def _start_deferred_state_db_integrity_check(evidence: dict) -> None:
@@ -22,7 +49,7 @@ def _start_deferred_state_db_integrity_check(evidence: dict) -> None:
     # Under the caller's profile scope: the scan resolves this gateway's state.db through it.
     spawn_context_thread(
         run_deferred_integrity_check, args=(evidence,),
-        kwargs={"deadline_s": STATE_DB_INTEGRITY_DEADLINE_S}, name="state-db-integrity-check").start()
+        kwargs={"deadline_s": _state_db_integrity_deadline_s()}, name="state-db-integrity-check").start()
 
 # Log-record parity with the origin module.
 logger = logging.getLogger("gateway.run")
