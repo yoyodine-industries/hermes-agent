@@ -16,7 +16,6 @@ import {
   setCurrentModelTransient,
   setCurrentPersonality,
   setCurrentProviderTransient,
-  setCurrentReasoningEffort,
   setCurrentReasoningEffortWire,
   setCurrentServiceTier,
   setSessionStartedAt,
@@ -69,7 +68,10 @@ function syncRuntimeMetadataToView(state: ClientSessionState) {
   // sticky localStorage selection with that runtime value (#102793).
   setCurrentModelTransient(state.model ?? '')
   setCurrentProviderTransient(state.provider ?? '')
-  setCurrentReasoningEffort(state.reasoningEffort ?? '')
+  // reasoningEffort is intentionally not mirrored: it's a per-session override,
+  // and copying it into $currentReasoningEffort would persist it as the draft
+  // that seeds new chats (overriding the profile default). The session pill
+  // reads it straight from the session slice instead.
   setCurrentReasoningEffortWire(state.reasoningEffortWire ?? '')
   setCurrentServiceTier(state.serviceTier ?? '')
   setCurrentFastMode(state.fast ?? false)
