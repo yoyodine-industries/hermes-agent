@@ -115,12 +115,69 @@ STORAGE_LOCKED_COOLDOWN_JITTER_SECONDS = 30
 SURVIVAL_ATTEMPT_LIMIT = 6
 
 # Within this window a GitHub PR URL in a comment blocks re-spawn.
+#
+# DO NOT SHORTEN THIS. A shorter window re-spawns a worker against the PR it
+# itself authored -- the duplicate-work behaviour this guard exists to prevent.
+# The 2026-09-26 field incident was not the window: three cards each cleared at
+# their own 24h mark and the board-wide stall was their overlap. The fix is the
+# predicate below (a deliberate re-queue lifts the guard) plus a board-health
+# read that tells a starved board from an idle one. There is deliberately no
+# env/config override for it: the guard's policy stays evidenced per host, and a
+# starvation must not be configurable away.
 _RESPAWN_GUARD_PR_WINDOW = 86400  # 24 hours
 
 _RESPAWN_GUARD_PR_URL_RE = re.compile(
     r"https?://github\.com/[^/\s]+/[^/\s]+/pull/\d+",
     re.IGNORECASE,
 )
+
+# The deliberate re-queue vocabulary, shared by the success guard (3) and the
+# active-PR guard (4): a done->ready drag (`status`), a parent-completion
+# re-promotion (`promoted`) and an operator/agent unblock (`unblocked`). Guard 3
+# has always honoured these; guard 4 now does too. Without it a card merely
+# NAMING somebody else's PR (a precondition, a parent's merge, the merge it
+# exists to verify) sat held for a full 24h, and guard 4's only other lifts
+# (`assigned` / `changes_requested`) would have fabricated an ownership move or
+# a review verdict that never happened.
+_RESPAWN_GUARD_REQUEUE_KINDS = ("status", "promoted", "unblocked")
+
+# Crash recovery, NOT a decision. Guard 3 accepts it (a crash inside the success
+# window must not park the card forever); guard 4 deliberately does NOT -- the
+# worker that opened the PR is still not re-spawned against it.
+_RESPAWN_GUARD_RECOVERY_KINDS = ("reclaimed",)
+
+# Guard 4's handoff kinds: an event naming the profile that must now work on
+# THAT PR -- an operator reassign, a reviewer's changes_requested, a review
+# reopen. They are held to the payload predicate (``_is_handoff_event``).
+_RESPAWN_GUARD_HANDOFF_KINDS = (
+    "assigned", "changes_requested", "review_reopened", "reopened",
+)
+
+# A hold EPISODE writes ONE `respawn_guarded` event, not one per tick. Guard 3
+# and the self-review guard already work this way; guard 4 did not, and the
+# signal became unreadable precisely because of its volume: 8837 `active_pr`
+# events across 24 cards all-time, 412 of them for a single card in one 6.9h
+# stall. Re-emit only when the reason changes, the episode breaks, or this
+# interval elapses.
+_RESPAWN_GUARD_EVENT_REPEAT_SECONDS = 3600  # 1 hour
+
+# Events that END a hold episode: the card left the guarded state (spawned,
+# claimed, completed, released) or its lane decision changed. A card held across
+# N ticks therefore writes ONE event, and a card that leaves the queue and comes
+# back starts a fresh episode.
+_RESPAWN_GUARD_EPISODE_BREAK_KINDS = (
+    "spawned", "claimed", "completed", "blocked", "unblocked", "promoted",
+    "status", "assigned", "changes_requested", "review_reopened", "reclaimed",
+)
+
+
+def _kind_clause(kinds: tuple[str, ...]) -> str:
+    """``IN (?, ?)`` placeholder list for a fixed tuple of event kinds.
+
+    Kinds come from module constants only (never from a caller), so the SQL text
+    is fixed while every value still binds as a parameter.
+    """
+    return "(" + ", ".join("?" for _ in kinds) + ")"
 
 
 # ---------------------------------------------------------------------------
@@ -1541,11 +1598,17 @@ def describe_suppression(results: Iterable[Optional[DispatchResult]]) -> str:
     """One line naming why the tick(s) held ready work back, or ``""``.
 
     ``active_pr=1, recent_success=2, rate_limited=1, skipped_locked=1,
+    skipped_per_profile_capped=3, skipped_nonspawnable=12, skipped_unassigned=1,
     memory_pressure=critical`` — the respawn-guard reasons counted per task
-    plus the tick-level holds. Feeds the "dispatcher stuck" warnings of the
+    plus EVERY tick-level hold. Feeds the "dispatcher stuck" warnings of the
     CLI daemon and the embedded gateway dispatcher, which otherwise report a
     bare zero-spawn count while ``hermes kanban tail`` is the only place the
     guard reason is written (#111910).
+
+    Naming every hold matters more than brevity: a line reading ``active_pr=3``
+    while 400 ready rows sit in ``skipped_per_profile_capped`` — or 12 in
+    ``skipped_nonspawnable`` — is not a report. It is how a starved board and a
+    correctly idle one came to read the same (2026-09-26).
     """
     counts: dict[str, int] = {}
     pressure: Optional[str] = None
@@ -1566,6 +1629,16 @@ def describe_suppression(results: Iterable[Optional[DispatchResult]]) -> str:
             counts["admission_unsettled"] = counts.get("admission_unsettled", 0) + len(res.admission_unsettled)
         if res.skipped_locked:
             counts["skipped_locked"] = counts.get("skipped_locked", 0) + 1
+        for bucket, bucket_rows in (
+            ("skipped_per_profile_capped", res.skipped_per_profile_capped),
+            ("skipped_nonspawnable", res.skipped_nonspawnable),
+            ("skipped_unassigned", res.skipped_unassigned),
+        ):
+            # Every bucket that can hold a ready row must be named: a tick
+            # reporting ``active_pr=3`` beside 400 capped rows reads a starved
+            # board as an idle one (2026-09-26).
+            if bucket_rows:
+                counts[bucket] = counts.get(bucket, 0) + len(bucket_rows)
         if res.skipped_board_disabled:
             # Board-level refusal: the board is an estate/scratch board and the
             # tick touched nothing (card t_17c9c847). Without this the refusal is
@@ -4027,29 +4100,47 @@ def check_respawn_guard(
     #    AFTER that success (done→ready drag, re-promotion, unblock, reclaim) is
     #    a deliberate "run it again" — otherwise a manual done→ready would sit
     #    silently held until the window elapses.
+    guard3_lift_kinds = _RESPAWN_GUARD_REQUEUE_KINDS + _RESPAWN_GUARD_RECOVERY_KINDS
     success = max((t for t, _ in _rows_since(
         conn, "task_runs", task_id, now - _RESPAWN_GUARD_SUCCESS_WINDOW, "AND outcome = 'completed'")), default=None)
     if success is not None and not any(_rows_since(
-            conn, "task_events", task_id, success, "AND kind IN ('status', 'promoted', 'unblocked', 'reclaimed')")):
+            conn, "task_events", task_id, success,
+            f"AND kind IN {_kind_clause(guard3_lift_kinds)}", params=guard3_lift_kinds)):
         return "recent_success"
 
     # 4. GitHub PR URL in a recent comment — prior worker already opened a PR.
-    #    Exception: a handoff AFTER the newest PR comment (operator reassign,
-    #    reviewer changes_requested, review reopen) names the profile that must
-    #    now work on THAT PR — a closer or the implementer finishing it, not a
-    #    duplicate implementation (#111910). A crash/reclaim is not a handoff,
-    #    so the worker that opened the PR is still not re-spawned against it.
+    #    Exceptions, and they are two DIFFERENT things:
+    #      * a deliberate re-queue AFTER the newest PR comment (`status`,
+    #        `promoted`, `unblocked`) — the queue owner asked for this card to run
+    #        again, so it outranks the duplicate-PR risk. Without this a card that
+    #        merely NAMES somebody else's PR sits held for the full window, and
+    #        the only remaining lifts would fabricate an ownership move or a
+    #        review verdict that never happened.
+    #      * a handoff AFTER it (operator reassign, reviewer changes_requested,
+    #        review reopen) — the named profile must now work on THAT PR
+    #        (#111910); the payload predicate decides it.
+    #    `reclaimed` is deliberately NOT accepted here: crash recovery is not a
+    #    decision, so the worker that opened the PR is still not re-spawned
+    #    against it. Guard 3 DOES accept it — a crash during the success window
+    #    would otherwise park that card forever. That divergence is the decision;
+    #    both guards read their vocabulary from this module.
+    lift_kinds = _RESPAWN_GUARD_HANDOFF_KINDS + _RESPAWN_GUARD_REQUEUE_KINDS
     pr_times = [t for t, c in _rows_since(conn, "task_comments", task_id, now - _RESPAWN_GUARD_PR_WINDOW,
                                           cols=", body", unreadable=now)  # duplicate-PR risk: fail closed
                 if _RESPAWN_GUARD_PR_URL_RE.search(_kb._lossy_text(c["body"]) or "")]
     if pr_times:
         # Strictly after: a same-second tie stays guarded (fail closed). A ``reopened`` event is a
         # handoff too — the card went back to the implementer, so the PR is theirs, not a duplicate.
-        if any(_is_handoff_event(e["kind"], e["payload"]) for _, e in _rows_since(
+        for _, e in _rows_since(
                 conn, "task_events", task_id, max(pr_times),
-                "AND kind IN ('assigned', 'changes_requested', 'review_reopened', 'reopened')",
-                cols=", kind, payload", strict=True)):
-            return None
+                f"AND kind IN {_kind_clause(lift_kinds)}", params=lift_kinds,
+                cols=", kind, payload", strict=True):
+            # A re-queue needs no payload inspection: the event kind IS the
+            # decision ("run it again"), so there is nothing to fabricate.
+            if e["kind"] in _RESPAWN_GUARD_REQUEUE_KINDS:
+                return None
+            if _is_handoff_event(e["kind"], e["payload"]):
+                return None
         return "active_pr"
 
     return None
@@ -4059,14 +4150,16 @@ _GUARD_TIME_COLS = {"task_runs": "ended_at", "task_events": "created_at", "task_
 
 
 def _rows_since(conn: sqlite3.Connection, table: str, task_id: str, since: int, where: str = "", *,
-                cols: str = "", strict: bool = False, unreadable: Optional[int] = None) -> Iterator[tuple[int, Any]]:
+                params: tuple = (), cols: str = "", strict: bool = False,
+                unreadable: Optional[int] = None) -> Iterator[tuple[int, Any]]:
     """``(epoch, row)`` for ``task_id``'s ``table`` rows timed at/after ``since`` (after, if ``strict``).
     SQLite sorts TEXT above every INTEGER, so the indexed range also returns every text stamp (written
     outside the mutators, #97455); those are decided on their parsed epoch. An unreadable time is
-    dropped (never guards or lifts) unless the caller substitutes ``unreadable``."""
+    dropped (never guards or lifts) unless the caller substitutes ``unreadable``. ``where`` may carry
+    its own placeholders; ``params`` binds them, in order, ahead of ``since``."""
     col = _GUARD_TIME_COLS[table]
     sql = f"SELECT {col}{cols} FROM {table} WHERE task_id = ? {where} AND {col} {'>' if strict else '>='} ?"
-    for row in conn.execute(sql, (task_id, since)):
+    for row in conn.execute(sql, (task_id, *params, since)):
         t = _kb._to_epoch(row[0])
         t = unreadable if t is None else t
         if t is not None and (t > since if strict else t >= since):
@@ -4087,6 +4180,53 @@ def _is_handoff_event(kind: str, payload: Optional[str]) -> bool:
         return False
     to = data.get("assignee")
     return bool(to) and "from" in data and data["from"] != to
+
+
+def _append_respawn_guard_event(conn: sqlite3.Connection, task_id: str, reason: str) -> bool:
+    """Record a ``respawn_guarded`` event for the CURRENT hold episode only.
+
+    Returns True when a row was written. The caller already holds the write txn.
+
+    The dispatcher evaluates the guard on every tick, so an unconditional write
+    turns a held card into an event firehose: 8837 ``active_pr`` events over 24
+    cards on one board, 412 of them for a single card in one 6.9h stall, which is
+    how a full-board starvation read as noise instead of an alert. One event per
+    episode is the readable contract, and it is what ``hermes kanban tail``
+    already shows for the ``recent_success`` / self-review guards.
+
+    A new event is written when:
+
+      * the card has no such event yet (first hold), or
+      * the reason changed (a different hold is now in force), or
+      * the card left the guarded state since the last event — an
+        ``_RESPAWN_GUARD_EPISODE_BREAK_KINDS`` event is newer, so this is a fresh
+        episode — or
+      * the re-notify interval elapsed, so a genuinely long stall keeps a
+        heartbeat an operator polling ``tail`` can still see.
+    """
+    now = int(time.time())
+    last = conn.execute(
+        "SELECT id, created_at, payload FROM task_events "
+        "WHERE task_id = ? AND kind = 'respawn_guarded' "
+        "ORDER BY id DESC LIMIT 1",
+        (task_id,),
+    ).fetchone()
+    if last is not None:
+        data = _kb._json_or(last["payload"], {})
+        same_reason = isinstance(data, dict) and data.get("reason") == reason
+        last_at = _kb._to_epoch(last["created_at"])
+        if same_reason and last_at is not None and (now - last_at) < _RESPAWN_GUARD_EVENT_REPEAT_SECONDS:
+            broke = conn.execute(
+                "SELECT 1 FROM task_events "
+                "WHERE task_id = ? AND id > ? "
+                f"AND kind IN {_kind_clause(_RESPAWN_GUARD_EPISODE_BREAK_KINDS)} "
+                "LIMIT 1",
+                (task_id, int(last["id"]), *_RESPAWN_GUARD_EPISODE_BREAK_KINDS),
+            ).fetchone()
+            if not broke:
+                return False
+    _kb._append_event(conn, task_id, "respawn_guarded", {"reason": reason})
+    return True
 
 
 def _profile_exists_fn() -> Optional[Callable[[str], bool]]:
@@ -4342,6 +4482,176 @@ def configured_max_in_progress() -> Optional[int]:
     except (TypeError, ValueError):
         return None
     return ival if ival >= 1 else None
+
+
+# ---------------------------------------------------------------------------
+# Board health: starved must not look like idle
+# ---------------------------------------------------------------------------
+# On 2026-09-26 a board held 24 active-PR-ready cards with nothing running for
+# 6.9h after its last completion. Every surface read clean: the dispatcher logged
+# ``0 spawned. Last tick held back: active_pr=3``, so a full stall looked exactly
+# like a quiet board. This is the READ that names the difference, on demand,
+# from the ROWS -- not from the last tick's DispatchResult -- because the process
+# asking (a CLI, a dashboard) may never have run a tick.
+
+
+@dataclass
+class BoardHealth:
+    """The ``(ready_total, spawnable, suppressed_by_reason)`` board-health tuple.
+
+    ``ready_total``
+        Every ``ready`` row, including rows the dispatcher would never spawn.
+    ``spawnable``
+        The subset it could claim this tick: an assignee that resolves to a real
+        profile and no live claim lock.
+    ``suppressed_by_reason``
+        Of those, how many are held back and why (the respawn-guard vocabulary).
+    ``unavailable_by_reason``
+        Ready rows the queue never offers, named rather than dropped: no
+        assignee, an assignee that is not a profile (a control-plane lane pulls
+        those via ``claim_task``), a live claim lock, or the per-profile cap.
+    ``starved``
+        Spawnable rows exist and none of them can start. This -- not an empty
+        board -- is the condition that was invisible.
+    """
+
+    ready_total: int = 0
+    spawnable: int = 0
+    suppressed_by_reason: dict[str, int] = field(default_factory=dict)
+    unavailable_by_reason: dict[str, int] = field(default_factory=dict)
+    starved: bool = False
+    tenant: Optional[str] = None
+
+    @property
+    def suppressed(self) -> int:
+        return sum(self.suppressed_by_reason.values())
+
+    @property
+    def startable(self) -> int:
+        """``spawnable`` minus the rows the per-profile cap defers."""
+        return max(0, self.spawnable - self.unavailable_by_reason.get("per_profile_capped", 0))
+
+    @property
+    def state(self) -> str:
+        """``starved`` / ``dispatchable`` / ``idle`` -- the one-word verdict."""
+        if self.starved:
+            return "starved"
+        if self.startable > 0:
+            return "dispatchable"
+        return "idle"
+
+    def as_dict(self) -> dict[str, Any]:
+        payload: dict[str, Any] = {
+            "state": self.state,
+            "starved": self.starved,
+            "ready_total": self.ready_total,
+            "spawnable": self.spawnable,
+            "startable": self.startable,
+            "suppressed": self.suppressed,
+            "suppressed_by_reason": dict(sorted(self.suppressed_by_reason.items())),
+            "unavailable_by_reason": dict(sorted(self.unavailable_by_reason.items())),
+        }
+        # Only when scoped: an unscoped report stays byte-identical to the
+        # historic one, so nothing that already parses it changes shape.
+        if self.tenant is not None:
+            payload["tenant"] = self.tenant
+        return payload
+
+    def describe(self) -> str:
+        """One line that distinguishes a starved board from a quiet one."""
+        parts = []
+        if self.tenant is not None:
+            parts.append(f"tenant: {self.tenant}")
+        parts += [
+            f"state={self.state}",
+            f"ready_total={self.ready_total}",
+            f"spawnable={self.spawnable}",
+            f"startable={self.startable}",
+            f"suppressed={self.suppressed}",
+        ]
+        for label, bucket in (("suppressed_by_reason", self.suppressed_by_reason),
+                              ("unavailable_by_reason", self.unavailable_by_reason)):
+            if bucket:
+                parts.append(label + "=" + ",".join(f"{k}:{v}" for k, v in sorted(bucket.items())))
+        return " ".join(parts)
+
+
+def _bump(bucket: dict[str, int], key: str) -> None:
+    bucket[key] = bucket.get(key, 0) + 1
+
+
+def board_health(
+    conn: sqlite3.Connection, *, board: Optional[str] = None,
+    tenant: Optional[str] = None,
+) -> BoardHealth:
+    """Live board-health read of the ready lane -- see :class:`BoardHealth`.
+
+    Cheap enough for a CLI read: one scan of the ready column plus one guard
+    evaluation per spawnable row.
+
+    ``board`` is accepted for the caller's convenience and for an honest
+    ``board`` field in a report; the connection is already the board's.
+
+    ``tenant`` restricts the READY-lane read to one tenant (exact match, the
+    same semantics as ``kanban_db.list_tasks``'s ``tenant=`` -- a NULL-tenant row
+    matches no tenant name), so a ``?tenant=`` view cannot render a tenant-blind
+    verdict. ``None`` measures the whole board. The per-profile-cap running count
+    stays BOARD-WIDE on purpose: the cap is a physical per-profile limit, not a
+    tenant one.
+    """
+    health = BoardHealth(tenant=tenant)
+    tenant_clause = ""
+    tenant_params: tuple = ()
+    if tenant is not None:
+        tenant_clause = " AND tenant = ?"
+        tenant_params = (tenant,)
+    rows = conn.execute(
+        "SELECT id, assignee, claim_lock FROM tasks WHERE status = 'ready'" + tenant_clause,
+        tenant_params,
+    ).fetchall()
+    health.ready_total = len(rows)
+    if not rows:
+        return health
+
+    profile_exists = _profile_exists_fn()
+    cap = resolve_dispatch_caps().get("max_in_progress_per_profile")
+    running: dict[str, int] = {}
+    if isinstance(cap, int) and cap > 0:
+        for prow in conn.execute(
+            "SELECT assignee, COUNT(*) AS n FROM tasks "
+            "WHERE status = 'running' AND assignee IS NOT NULL GROUP BY assignee"
+        ):
+            running[prow["assignee"]] = int(prow["n"])
+
+    for row in rows:
+        assignee = row["assignee"]
+        if not assignee:
+            _bump(health.unavailable_by_reason, "unassigned")
+            continue
+        if profile_exists is not None and not profile_exists(assignee):
+            # Control-plane lanes pull these themselves via ``claim_task`` --
+            # correctly idle, not a stall.
+            _bump(health.unavailable_by_reason, "not_a_profile")
+            continue
+        if row["claim_lock"] is not None:
+            _bump(health.unavailable_by_reason, "claimed")
+            continue
+        health.spawnable += 1
+        if isinstance(cap, int) and cap > 0 and running.get(assignee, 0) >= cap:
+            _bump(health.unavailable_by_reason, "per_profile_capped")
+            continue
+        reason = check_respawn_guard(conn, row["id"], lane="ready")
+        if reason is not None:
+            _bump(health.suppressed_by_reason, reason)
+
+    # The cap branch above ``continue``s BEFORE ``check_respawn_guard`` runs, so
+    # a row can never be counted BOTH capped and guard-held: keep the cap check
+    # ahead of the guard or ``suppressed <= startable`` stops holding.
+    #
+    # Every row that COULD start is held back: the board is starved, whatever the
+    # row count. One suppressed row and a hundred read identically.
+    health.starved = health.startable > 0 and health.suppressed == health.startable
+    return health
 
 
 # ---------------------------------------------------------------------------
@@ -6679,16 +6989,14 @@ def _dispatch_lane_task(
     guard_reason = check_respawn_guard(conn, task_id, lane=lane)
     if guard_reason is not None:
         result.respawn_guarded.append((task_id, guard_reason))
-        # Event so ``hermes kanban tail`` shows why the task looks stuck.
-        # Honour kanban.default_assignee: when the dispatcher hits an unassigned ready task and an
-        # operator-configured fallback exists, persist the assignment and proceed. This removes the
-        # dashboard footgun where a task created without an assignee parks in 'ready' forever even though
-        # the operator's intent ("default") was perfectly clear (#27145). Mutating the row (not just the
-        # in-memory view) keeps diagnostics and the board state consistent: the task is now legitimately
-        # owned by ``kanban.default_assignee``, not "unassigned but secretly routed".
+        # Event so ``hermes kanban tail`` shows why the task looks stuck. ONE
+        # event per hold EPISODE, never per tick: the per-tick write made 8837
+        # ``active_pr`` rows across 24 cards (412 for one card in one 6.9h
+        # stall), which is an unreadable signal on the surface that must show a
+        # starved board.
         if not dry_run:
             with _kb.write_txn(conn):
-                _kb._append_event(conn, task_id, "respawn_guarded", {"reason": guard_reason})
+                _append_respawn_guard_event(conn, task_id, guard_reason)
         return False
 
     # TOP-LEVEL-ONLY gate (RUN door, ruling t_efa908e8 / card t_0d8f71ae): a card

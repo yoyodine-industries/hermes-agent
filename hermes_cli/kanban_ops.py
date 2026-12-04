@@ -17,7 +17,7 @@ from hermes_cli import kanban_db as kb
 from hermes_cli import kanban_db_connect as kbc
 from hermes_cli import kanban_db_dispatch as kbd
 from hermes_cli import kanban_db_workspace as kbw
-from hermes_cli.kanban_output import _err, _fmt_ts, _print_json
+from hermes_cli.kanban_output import _err, _fmt_ts, _json_out, _print_json
 
 
 def _kanban_config() -> dict:
@@ -56,6 +56,32 @@ def _cmd_tail(args: argparse.Namespace) -> int:
                 last_id = e.id
 
     return _poll_loop(args.interval, tick)
+
+
+def _cmd_health(args: argparse.Namespace) -> int:
+    """``hermes kanban health`` — is the ready lane starved, dispatchable or idle?
+
+    Reported from the ROWS, not from the last tick's ``DispatchResult``: the
+    process asking may never have run a tick, and the tick's own summary is what
+    read ``active_pr=3`` over a full stall (2026-09-26). Read-only: exit 0 for
+    every verdict -- ``starved`` is a finding the caller acts on, not an error.
+    """
+    board = kb.get_current_board()
+    with kbc.connect_closing(board=board) as conn:
+        health = kbd.board_health(conn, board=board, tenant=getattr(args, "tenant", None))
+    if _json_out(args, {"board": board, **health.as_dict()}):
+        return 0
+    print(f"{board}: {health.describe()}")
+    if health.starved:
+        held = ", ".join(f"{k} ({v})" for k, v in sorted(health.suppressed_by_reason.items()))
+        print(
+            f"STARVED: every spawnable ready row is held back — {held}. "
+            "The dispatcher will spawn nothing until the hold lifts; see "
+            "`hermes kanban tail <id>` for the per-card reason."
+        )
+    elif health.state == "idle" and health.ready_total:
+        print("idle: no ready row can be claimed (unassigned, not a profile, or claimed).")
+    return 0
 
 
 def _held_lines(res: object, host_budget: dict) -> list[str]:
