@@ -496,6 +496,11 @@ class _KanbanDispatcher:
         # more boards have work than the host budget has free slots, the board
         # left out this tick is a different board next tick.
         self.rotation_cursor = 0
+        # ``auto_decompose_tick`` hands every board the SAME host-wide allowance,
+        # so its board order needs the same treatment under its OWN cursor: both
+        # ticks run once per gateway tick, and sharing ``rotation_cursor`` would
+        # advance the spawn tie-break twice per tick.
+        self.decompose_rotation_cursor = 0
 
     def _board_slugs(self) -> list:
         """Boards the dispatcher may serve — estate/scratch boards are EXCLUDED.
@@ -531,6 +536,29 @@ class _KanbanDispatcher:
             except Exception:
                 continue  # unreadable admission = not admitted
         return out
+
+    def decompose_board_order(self) -> list:
+        """This tick's auto-decompose board order: each board a turn at the head.
+
+        ``auto_decompose_tick`` spends ONE host-wide ``auto_decompose_per_tick``
+        allowance across every board it visits. With a fixed order the first board
+        holding triage work spends that whole allowance on every tick, so a board
+        later in the list is decomposed only once the earlier board's triage queue
+        drains — until then it looks idle rather than starved, with no refusal and
+        no log line to show it. Rotating the starting offset gives every board a
+        turn at the head of the shared budget.
+
+        Nothing else moves: the cap stays host-wide (rotation decides who spends
+        it, never how much), every board is still visited (a board with no triage
+        work is a step in the loop, not a skip), and a single-board host returns
+        its list untouched.
+        """
+        slugs = self._board_slugs()
+        if len(slugs) < 2:
+            return slugs
+        offset = self.decompose_rotation_cursor % len(slugs)
+        self.decompose_rotation_cursor = offset + 1
+        return slugs[offset:] + slugs[:offset]
 
     def board_db_fingerprint(self, slug: str) -> tuple[str, int | None, int | None]:
         from hermes_cli import kanban_db as _kb
@@ -944,7 +972,7 @@ class _KanbanDispatcher:
         successes = 0
         from hermes_cli import kanban_db as _kb
         with _default_profile_secret_scope(), _kb.pin_first_board_resolution():
-            for slug in self._board_slugs():
+            for slug in self.decompose_board_order():
                 if attempted >= auto_decompose_per_tick:
                     break
                 # The decomposer connects with no board kwarg. Pin the board for this context only: an
