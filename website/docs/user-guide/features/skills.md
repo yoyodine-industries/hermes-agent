@@ -201,12 +201,12 @@ skills:
   index: flat
 ```
 
-or set `HERMES_SKILLS_INDEX=flat` in the environment — it is read before `skills.index`. The reader
-is `agent.prompt_builder.skills_index_dark()`: it treats `flat` — or `legacy`/`on`/`1`/`true` — as
-enable, in `HERMES_SKILLS_INDEX` or in `skills.index` (which also accepts a literal `true`); an
-unset or unrecognised `HERMES_SKILLS_INDEX` falls through to `skills.index`. `dark`/`deprecated`/
-`off`/`0`/`false` in the env var force the index dark, and an unset or unreadable `skills.index` is
-dark too.
+or set `HERMES_SKILLS_INDEX=flat` in the environment. The reader is
+`agent.prompt_builder.skills_index_dark()`, which reads the env var first: `flat`, `legacy`, `on`,
+`1` or `true` there enable the index, while `dark`, `deprecated`, `off`, `0` or `false` force it
+dark, and anything else — including unset — falls through to `skills.index`. That config value
+enables the index when it is `flat`, `legacy`, `on`, `true` or a YAML `true` (the string `1` does
+not enable it there); anything else — unset, `dark`, or an unreadable config — leaves it dark.
 
 ### Skills added during a conversation
 
