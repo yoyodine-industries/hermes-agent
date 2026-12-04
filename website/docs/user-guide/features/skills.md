@@ -181,6 +181,33 @@ Level 2: skill_view(name, path)  → Specific reference file       (varies)
 
 The agent only loads the full skill content when it actually needs it.
 
+### The system prompt skills index
+
+The flat `- name: description` index that used to sit in every session's system prompt was
+**retired on 2026-09-30** (operator ruling, card `t_cc3c6951`). It duplicated the curated skill
+surface a profile carries and charged every call for a list most sessions never searched. When
+the index is dark and there are skills to list, the `## Skills` block carries a short deprecation
+banner instead of the rows.
+
+**Nothing is disabled.** `skills_list()` still enumerates every skill on demand and
+`skill_view(name)` still loads one by name — all three levels above work exactly as before, and
+the skills themselves are unchanged. Single-query (`-q`) sessions are a carve-out: they keep
+upstream's one-shot skill guidance even while the interactive index stays dark.
+
+Re-enabling is explicit and per profile. Either set `skills.index: flat` in `config.yaml`:
+
+```yaml
+skills:
+  index: flat
+```
+
+or set `HERMES_SKILLS_INDEX=flat` in the environment. The reader is
+`agent.prompt_builder.skills_index_dark()`, which reads the env var first: `flat`, `legacy`, `on`,
+`1` or `true` there enable the index, while `dark`, `deprecated`, `off`, `0` or `false` force it
+dark, and anything else — including unset — falls through to `skills.index`. That config value
+enables the index when it is `flat`, `legacy`, `on`, `true` or a YAML `true` (the string `1` does
+not enable it there); anything else — unset, `dark`, or an unreadable config — leaves it dark.
+
 ### Skills added during a conversation
 
 The list of skills the agent picks from is part of the conversation's system prompt, which stays
@@ -423,8 +450,8 @@ Paths support `~` expansion and `${VAR}` environment variable substitution.
 
 - **Create locally, update in place**: New agent-created skills are written to `~/.hermes/skills/` (or `skills.create_dir` when configured — see below). Existing skills are modified where they are found, including skills under `external_dirs`, when the agent uses `skill_manage` actions such as `patch` (targeted or full rewrite), `write_file`, `remove_file`, or `delete`.
 - **External dirs are not a write-protection boundary**: If an external skill directory is writable by the Hermes process, agent-managed skill updates can change files in that directory. Use filesystem permissions or a separate profile/toolset setup if shared external skills must stay read-only.
-- **Precedence**: If the same skill name exists in more than one directory, the higher-precedence directory wins everywhere — skill index, `skills_list`, `hermes skills list`, `skill_view`, slash commands, `-s` preload and cron: `project → local (~/.hermes/skills/) → skills.create_dir → external_dirs`. The hidden copy is logged as shadowed. See [Duplicate skill names](#duplicate-skill-names).
-- **Full integration**: External skills appear in the system prompt index, `skills_list`, `skill_view`, and as `/skill-name` slash commands — no different from local skills.
+- **Precedence**: If the same skill name exists in more than one directory, the higher-precedence directory wins everywhere — skill index, `skills_list`, `hermes skills list`, `skill_view`, slash commands, `-s` preload and cron: `local (~/.hermes/skills/) → skills.create_dir → external_dirs → project`. The hidden copy is logged as shadowed. See [Duplicate skill names](#duplicate-skill-names).
+- **Full integration**: External skills appear in `skills_list`, `skill_view`, and as `/skill-name` slash commands — no different from local skills.
 - **Non-existent paths are silently skipped**: If a configured directory doesn't exist, Hermes ignores it without errors. Useful for optional shared directories that may not be present on every machine.
 
 ### Example
@@ -443,7 +470,7 @@ Paths support `~` expansion and `${VAR}` environment variable substitution.
     └── SKILL.md
 ```
 
-All four skills appear in your skill index. If you create a new skill called `my-custom-workflow` locally, it shadows the external version.
+All four skills appear in `skills_list()`. If you create a new skill called `my-custom-workflow` locally, it shadows the external version.
 
 ## Redirecting Skill Creation (`skills.create_dir`)
 
@@ -458,7 +485,7 @@ What this changes:
 
 - **`skill_manage` create writes there.** New skills (including category subdirectories) are created under `create_dir` instead of the local skills dir. The directory is created on first write if it doesn't exist.
 - **The agent's instructions follow the config.** Every agent-facing instruction that names the skill-creation path — the `skill_manage` tool description and related prompt text — dynamically renders the configured directory, so the agent is told to create skills there. No system-prompt overrides or filesystem tricks needed.
-- **The directory is fully integrated.** Skills under `create_dir` are scanned alongside the local dir: they appear in the skill index, `skills_list`, `skill_view`, slash commands, and can be patched or deleted like any local skill.
+- **The directory is fully integrated.** Skills under `create_dir` are scanned alongside the local dir: they appear in `skills_list`, `skill_view`, slash commands, and can be patched or deleted like any local skill.
 - **Everything else stays local.** Existing skills are still modified in place wherever they live; bundled skill sync, the hub, and the curator keep operating on the profile-local dir.
 
 Paths support `~` expansion and `${VAR}` substitution; relative paths resolve against your Hermes home. Setting `create_dir` to the local skills dir is the same as leaving it unset.
@@ -495,7 +522,7 @@ Trusted roots are stored in `skills.trusted_project_dirs` in `~/.hermes/config.y
 
 ### Precedence
 
-Project skills are the **highest-precedence tier**: `project → local (~/.hermes/skills/) → skills.create_dir → external_dirs`. A project skill named `deploy` overrides a same-named profile or bundled skill for sessions inside that repo — that's the point: vendored repo skills win on their home turf, without touching your global profile. Project skills are tagged `[project]` in the agent's skill index so provenance stays visible.
+Project skills are the **lowest-precedence tier**: `local (~/.hermes/skills/) → skills.create_dir → external_dirs → project`. A same-named profile, `create_dir` or external skill always wins, and that ordering is deliberate: a repo checkout changes under the fleet with `git pull`, so a vendored repo skill must never silently shadow curated doctrine. A project-only skill (no same-named copy in a higher tier) still loads for sessions inside that repo, and project skills are labelled `[project]` in the flat skills index (when re-enabled) and `project` in `hermes skills list`, so provenance stays visible.
 
 Like external dirs, project skill directories are treated as repo-owned: autonomous skill maintenance (the curator) never modifies them, and new agent-created skills always go to `~/.hermes/skills/`.
 
@@ -503,14 +530,14 @@ Like external dirs, project skill directories are treated as repo-owned: autonom
 
 Every surface resolves a skill name the same way:
 
-- **Across directories**, the higher-precedence directory wins (`project → local → skills.create_dir → external_dirs`), including for the same relative path (`productivity/xdup` local and external loads the local copy). The shadowed copy is hidden and a warning is logged.
+- **Across directories**, the higher-precedence directory wins (`local → skills.create_dir → external_dirs → project`), including for the same relative path (`productivity/xdup` local and external loads the local copy). The shadowed copy is hidden and a warning is logged.
 - **Inside one directory**, two *different* skills that share a name are never guessed between. Both are listed under their exact relative path (for example `a/one` and `b/two`), and loading the bare name fails with `Ambiguous skill name dup-demo: use one of a/one, b/two`. That message is also what `hermes -s dup-demo` and cron jobs report. Identical copies of one skill (a symlink view or byte-identical copy) resolve to the shallowest path.
 
 Plugin skills use their own `plugin:skill` names and never collide with these.
 
 ### Scan-time quarantine
 
-Trust is a repo-level decision, but a repo's skill content changes with every `git pull`. To close that gap, every project skill is scanned with the same security scanner used for Skills Hub installs before it enters the index. A skill whose scan verdict is **dangerous** (prompt-injection directives, credential-exfiltration commands, hidden-text tricks) is quarantined: it does not appear in the skill index, `skills_list`, slash commands, and refuses to load by name with an explanatory error. Scans are content-hash cached under `~/.hermes/cache/project_skill_scans/` (never inside your repo) and re-run automatically when the skill's content changes.
+Trust is a repo-level decision, but a repo's skill content changes with every `git pull`. To close that gap, every project skill is scanned with the same security scanner used for Skills Hub installs before it enters the index. A skill whose scan verdict is **dangerous** (prompt-injection directives, credential-exfiltration commands, hidden-text tricks) is quarantined: it does not appear in `skills_list`, slash commands, or the flat skills index when that is re-enabled, and refuses to load by name with an explanatory error. Scans are content-hash cached under `~/.hermes/cache/project_skill_scans/` (never inside your repo) and re-run automatically when the skill's content changes.
 
 ### Non-interactive surfaces (cron, API, ACP)
 

@@ -1401,8 +1401,15 @@ DEFAULT_CONFIG = {
         # land here AND agent-facing instructions name this path; expanded (~, ${VAR}), relative to
         # HERMES_HOME, scanned alongside the local dir.
         "create_dir": "",
+        # Flat `- name: description` skills index in the system prompt. "dark" (default) retires it:
+        # the curated skill surface is the routing surface, while skills_list()/skill_view() keep
+        # working. Hatches to restore the legacy index: `skills.index: flat` (also legacy/on/true,
+        # or a YAML true), or HERMES_SKILLS_INDEX=flat (also legacy/on/1/true) in the environment,
+        # which is read first — an unset or unrecognised value falls through to config. Reader:
+        # agent.prompt_builder.skills_index_dark().
+        "index": "dark",
         # In a git checkout, <root>/.hermes/skills/ and <root>/.agents/skills/ load as the
-        # highest-precedence tier — ONLY if the root is in trusted_project_dirs. false = no scan, no
+        # lowest-precedence tier — ONLY if the root is in trusted_project_dirs. false = no scan, no
         # untrusted-skills notice.
         "project_discovery": True,
         # Trusted project roots; managed by `hermes skills trust` / `untrust`.
