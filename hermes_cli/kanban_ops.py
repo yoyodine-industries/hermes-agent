@@ -412,6 +412,34 @@ def _cmd_daemon(args: argparse.Namespace) -> int:
     # surface immediately.
     kb.init_db()
 
+    # The standalone loop IS this store's dispatcher while it runs, so it takes the
+    # SAME singleton lock the gateway's embedded dispatcher takes, on the same path
+    # (gateway/kanban_watchers.py). That turns the two-dispatchers-racing hazard the
+    # banner used to merely WARN about into a refusal: two dispatchers double reclaim
+    # frequency and claim events, and concurrent manual checkpoints under
+    # wal_autocheckpoint=0 can corrupt index pages.
+    from gateway.kanban_watchers_common import (
+        _acquire_singleton_lock,
+        _release_singleton_lock,
+    )
+
+    _lock_path = kb.kanban_home() / "kanban" / ".dispatcher.lock"
+    _lock_handle, _lock_state = _acquire_singleton_lock(_lock_path)
+    if _lock_state == "contended":
+        return _err(
+            f"kanban daemon: another dispatcher already holds this store's dispatcher "
+            f"lock ({_lock_path}) — the gateway's embedded dispatcher holds it "
+            f"(kanban.dispatch_in_gateway). Refusing to start a second one; stop the "
+            f"gateway first, or run `hermes kanban dispatch` for a single tick.",
+            2,
+        )
+    if _lock_state != "held":
+        print(
+            f"warning: could not take the dispatcher lock {_lock_path} "
+            f"({_lock_state}); continuing without it.",
+            file=sys.stderr,
+        )
+
     pidfile = getattr(args, "pidfile", None)
     if pidfile:
         try:
@@ -423,8 +451,9 @@ def _cmd_daemon(args: argparse.Namespace) -> int:
     verbose = bool(getattr(args, "verbose", False))
     print(
         f"Kanban dispatcher running STANDALONE via --force (interval={args.interval}s, "
-        f"pid={os.getpid()}). Ctrl-C to stop. NOTE: if a gateway is also running with "
-        f"dispatch_in_gateway=true (default), you have two dispatchers racing for claims.",
+        f"pid={os.getpid()}), HOLDING this store's dispatcher lock "
+        f"({_lock_path}) — a gateway with dispatch_in_gateway=true cannot also run "
+        f"one. Ctrl-C to stop.",
         file=sys.stderr,
     )
 
@@ -522,6 +551,9 @@ def _cmd_daemon(args: argparse.Namespace) -> int:
             on_tick=_on_tick,
         )
     finally:
+        # Process lifetime ends here; the lock must go with it, or the next daemon
+        # (or a gateway restart) refuses to start against a lock nobody holds.
+        _release_singleton_lock(_lock_handle)
         if pidfile:
             try:
                 Path(pidfile).unlink()
