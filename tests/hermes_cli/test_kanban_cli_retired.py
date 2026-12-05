@@ -13,6 +13,7 @@ import sys
 
 import pytest
 
+from hermes_cli.kanban_retired import first_command_token
 from hermes_cli.main import (KANBAN_CLI_RETIRED_MESSAGE, _build_cli_parser, _parse_cli_args,
                              cmd_kanban)
 
@@ -24,6 +25,24 @@ ARGVS = [
     ["kanban", "init"],
     ["kanban", "boards", "show"],
     ["kanban", "--help"],
+    # Global-flag-first spellings. The first cut keyed the refusal on argv[0], so these went to
+    # argparse and came back as a usage error - refusal by accident is not a refusal. (Review
+    # finding, 2026-12-05: "still refuses by a second path" has to be a fact, not a claim.)
+    ["-m", "deepseek-flash", "kanban", "create", "a card"],
+    ["--provider", "openrouter", "kanban", "list"],
+    ["-z", "hello", "kanban", "create", "a card"],
+    ["--model=yaan-main", "kanban", "init"],
+    ["-t", "yaanban", "--provider=anthropic", "kanban", "boards", "rm", "platform"],
+]
+
+# Spellings that must NOT be refused: `-c/--continue` takes an OPTIONAL value, so the token after
+# it is a session NAME. Over-refusing here would break `hermes -c kanban` for a session called
+# that, which is the mirror-image bug of the one above.
+NOT_KANBAN = [
+    ["-c", "kanban"],
+    ["--continue=kanban"],
+    ["-m", "kanban"],
+    ["chat", "kanban"],
 ]
 
 
@@ -37,6 +56,23 @@ def test_every_kanban_invocation_is_refused_with_exit_2(argv, capsys):
     err = capsys.readouterr().err
     assert KANBAN_CLI_RETIRED_MESSAGE in err
     assert "yaanban" in err
+
+
+@pytest.mark.parametrize("argv", NOT_KANBAN)
+def test_tokens_that_only_look_like_kanban_are_not_refused(argv):
+    """No over-refusal: `-c kanban` is a session name, `-m kanban` a model, `chat kanban` a prompt."""
+    parser, _subparsers = _build_cli_parser()
+    assert first_command_token(parser, argv) != "kanban", (
+        f"{argv} names kanban as a VALUE, not as the subcommand - refusing it would be a bug")
+
+
+def test_the_locator_agrees_with_argparse_on_the_command_token():
+    """The locator must not invent an answer: whatever it names is what argparse routes to."""
+    parser, subparsers = _build_cli_parser()
+    for argv in ARGVS[:6]:
+        assert first_command_token(parser, argv) == "kanban"
+    for argv in NOT_KANBAN:
+        assert first_command_token(parser, argv) in (None, "chat"), argv
 
 
 def test_the_refusal_does_not_import_the_retired_package(capsys):

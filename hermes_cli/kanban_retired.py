@@ -43,6 +43,53 @@ def kanban_command(args=None) -> int:
 cmd_kanban = kanban_command
 
 
+def first_command_token(parser, argv):
+    """The token argparse will read as the subcommand: the first bare token after global flags.
+
+    ``hermes kanban …`` and ``hermes -m <model> kanban …`` must be refused the same way. Keying the
+    refusal on ``argv[0]`` (the first cut) let every flag-first spelling past the guard into
+    argparse, where the answer is a usage error - or, worse, a different command entirely. The
+    value-taking flags are read off the parser itself, so this cannot drift from the CLI's own
+    definition of them, and ``-c/--continue`` (``nargs='?'``) is treated as an optional value so
+    ``hermes -c kanban`` stays "resume the session named kanban", not a refused subcommand.
+    """
+    values, optional = set(), set()
+    for action in getattr(parser, "_actions", ()):  # never raise on a foreign parser
+        opts = getattr(action, "option_strings", ())
+        if not opts:
+            continue
+        nargs = getattr(action, "nargs", None)
+        if nargs == "?":
+            optional.update(o.split("=", 1)[0] for o in opts)
+        elif nargs != 0:
+            values.update(o.split("=", 1)[0] for o in opts)
+    i = 0
+    while i < len(argv):
+        tok = argv[i]
+        if tok == "--":
+            return argv[i + 1] if i + 1 < len(argv) else None
+        if tok.startswith("-") and tok != "-":
+            name = tok.split("=", 1)[0]
+            if "=" not in tok:
+                if name in values:
+                    i += 2
+                    continue
+                if name in optional and i + 1 < len(argv) and not argv[i + 1].startswith("-"):
+                    i += 2
+                    continue
+            i += 1
+            continue
+        return tok
+    return None
+
+
+def refuse_if_retired(parser, argv) -> None:
+    """Exit 2 with the fixed message when the subcommand is ``kanban`` - before argparse runs."""
+    if first_command_token(parser, argv) == "kanban":
+        print(KANBAN_CLI_RETIRED_MESSAGE, file=sys.stderr)
+        raise SystemExit(EXIT_RETIRED)
+
+
 def build_parser(subparsers):
     """Register the ``kanban`` subcommand as a refusal, for the CLI and the console alike."""
     parser = subparsers.add_parser(

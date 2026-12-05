@@ -1674,7 +1674,8 @@ cmd_webhook = _forward_command("cmd_webhook", "hermes_cli.webhook", "webhook_com
 # console. It imports nothing from hermes_cli.kanban, so dispatching the command cannot load the
 # retired write surface (55 modules) - see hermes_cli/kanban_retired.py.
 from hermes_cli.kanban_retired import (KANBAN_CLI_RETIRED_MESSAGE,  # noqa: E402
-                                       kanban_command as cmd_kanban)
+                                       kanban_command as cmd_kanban,
+                                       refuse_if_retired)
 
 
 cmd_project = _forward_command("cmd_project", "hermes_cli.projects_cmd", "projects_command", forward_return=True, doc='Manage projects (named, multi-folder workspaces).')
@@ -3254,9 +3255,9 @@ def _parse_cli_args(parser, subparsers, argv):
     # token: a catch-all subparser would still be reachable through option syntax (`--board`,
     # `--json`), and any parse of the real parser imports the retired package to build its verbs.
     # The shell sees exit 2 and the fixed string; no store is opened, no card is created.
-    if argv and argv[0] == "kanban":
-        print(KANBAN_CLI_RETIRED_MESSAGE, file=sys.stderr)
-        raise SystemExit(2)
+    # The token is located the way argparse locates it, so the global-flag-first spelling
+    # (`hermes -m <model> kanban create …`) is refused too - keying on argv[0] silently missed it.
+    refuse_if_retired(parser, argv)
 
     _processed_argv = _coalesce_session_name_args(argv)
     _known_cmds = (

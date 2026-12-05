@@ -316,10 +316,10 @@ _CLI_FAMILIES: dict[str, tuple[_CliSurface, str]] = {
         # hermes_cli.kanban's parser - that import is what kept the retired write surface
         # reachable from a second door.
         _CliSurface("builder", "hermes_cli.kanban_retired", "build_parser", "cmd_kanban"),
-        "*init, boards list, *boards create, *boards rm, *boards switch, boards current, "
-        "*boards rename, *boards set-workdir, *create, list, show, *assign, *reclaim, *reassign, "
-        "diagnose, *link, *unlink, *claim, *comment, *complete, *edit, *block, *schedule, "
-        "*unblock, *promote, *archive, stats, runs, heartbeat, assignments, context"),
+        # No verb catalogue: the family is a refusal, and a completion list is a surface that
+        # TEACHES the retired path - the console would otherwise keep offering `*boards create`
+        # to an operator whose board of record is yaanban.
+        ""),
     "bundles": (_reg("bundles", "bundles_command"), "list, show, *create, *delete, *reload"),
     "checkpoints": (_reg("checkpoints"), "status, list, *prune, *clear, *clear-legacy"),
     "curator": (
