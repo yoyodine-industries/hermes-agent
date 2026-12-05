@@ -1670,7 +1670,13 @@ cmd_auth = _forward_command("cmd_auth", "hermes_cli.auth_commands", "auth_comman
 cmd_status = _forward_command("cmd_status", "hermes_cli.status", "show_status", doc='Show status of all components.')
 cmd_cron = _forward_command("cmd_cron", "hermes_cli.cron", "cron_command", forward_return=True, doc='Cron job management.')
 cmd_webhook = _forward_command("cmd_webhook", "hermes_cli.webhook", "webhook_command", forward_return=True, doc='Webhook subscription management.')
-cmd_kanban = _forward_command("cmd_kanban", "hermes_cli.kanban", "kanban_command", forward_return=True, doc='Multi-profile collaboration board.')
+# `hermes kanban` is RETIRED (operator order 2026-12-05): one refusal module, shared with the
+# console. It imports nothing from hermes_cli.kanban, so dispatching the command cannot load the
+# retired write surface (55 modules) - see hermes_cli/kanban_retired.py.
+from hermes_cli.kanban_retired import (KANBAN_CLI_RETIRED_MESSAGE,  # noqa: E402
+                                       kanban_command as cmd_kanban)
+
+
 cmd_project = _forward_command("cmd_project", "hermes_cli.projects_cmd", "projects_command", forward_return=True, doc='Manage projects (named, multi-folder workspaces).')
 cmd_hooks = _forward_command("cmd_hooks", "hermes_cli.hooks", "hooks_command", doc='Shell-hook inspection and management.')
 cmd_doctor = _forward_command("cmd_doctor", "hermes_cli.doctor", "run_doctor", forward_return=True, doc='Check configuration and dependencies.')
@@ -3174,8 +3180,11 @@ def _build_cli_parser():
     from hermes_cli.portal_cli import add_parser as _add_portal_parser
     _add_portal_parser(subparsers)
 
-    from hermes_cli.kanban import build_parser as _build_kanban_parser
-    _build_kanban_parser(subparsers).set_defaults(func=cmd_kanban)
+    # `hermes kanban` is RETIRED (2026-12-05) and refused in `_parse_cli_args` before argparse
+    # runs; this registration exists only so `hermes --help` lists the retirement instead of the
+    # command vanishing without explanation. Building the real parser is what imported the whole
+    # retired package, so it is gone from here.
+    subparsers.add_parser("kanban", help="RETIRED - the board of record is yaanban").set_defaults(func=cmd_kanban)
 
     from hermes_cli.projects_cmd import build_parser as _build_project_parser
     _build_project_parser(subparsers).set_defaults(func=cmd_project)
@@ -3240,6 +3249,14 @@ def _parse_cli_args(parser, subparsers, argv):
     fall back to the default behaviour.
     """
     import io as _io
+
+    # `hermes kanban` is RETIRED (operator order 2026-12-05). Refused BEFORE argparse sees the
+    # token: a catch-all subparser would still be reachable through option syntax (`--board`,
+    # `--json`), and any parse of the real parser imports the retired package to build its verbs.
+    # The shell sees exit 2 and the fixed string; no store is opened, no card is created.
+    if argv and argv[0] == "kanban":
+        print(KANBAN_CLI_RETIRED_MESSAGE, file=sys.stderr)
+        raise SystemExit(2)
 
     _processed_argv = _coalesce_session_name_args(argv)
     _known_cmds = (

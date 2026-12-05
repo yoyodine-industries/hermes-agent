@@ -312,7 +312,10 @@ _CLI_FAMILIES: dict[str, tuple[_CliSurface, str]] = {
         "list, show, *create, *add-folder, *remove-folder, *rename, *set-primary, *use, "
         "*archive, *restore, *bind-board"),
     "kanban": (
-        _CliSurface("builder", "hermes_cli.kanban", "build_parser", "cmd_kanban"),
+        # RETIRED 2026-12-05: the console mounts the SAME refusal as the CLI. It must not build
+        # hermes_cli.kanban's parser - that import is what kept the retired write surface
+        # reachable from a second door.
+        _CliSurface("builder", "hermes_cli.kanban_retired", "build_parser", "cmd_kanban"),
         "*init, boards list, *boards create, *boards rm, *boards switch, boards current, "
         "*boards rename, *boards set-workdir, *create, list, show, *assign, *reclaim, *reassign, "
         "diagnose, *link, *unlink, *claim, *comment, *complete, *edit, *block, *schedule, "
