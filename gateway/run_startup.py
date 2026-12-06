@@ -1612,7 +1612,9 @@ class GatewayStartupMixin:
     # name minus the leading underscore.
     _PRE_RECONNECT_WATCHERS = (
         "_session_housekeeping_watcher", "_model_catalog_refresh_watcher", "_session_stall_watcher",
-        "_kanban_notifier_watcher", "_kanban_dispatcher_watcher",
+        # RETIRED 2026-12-05: "_kanban_notifier_watcher" and "_kanban_dispatcher_watcher" are gone
+        # with the mixin. They are removed from this tuple on purpose - boot does `getattr(self, m)`,
+        # so leaving the names here is what would keep a stub dispatchable.
     )
     _POST_RECONNECT_WATCHERS = (
         "_handoff_watcher", "_async_delegation_watcher", "_loop_wakeup_watcher",
