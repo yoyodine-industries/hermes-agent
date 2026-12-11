@@ -492,3 +492,80 @@ def test_a_v4a_patch_that_deletes_a_surface_is_refused(home, approvals, monkeypa
     )
     result = file_tools.patch_tool(mode="patch", patch=v4a, task_id="t1")
     assert "consent surface" in result.lower(), result
+
+
+# ---------------------------------------------------------------------------------------------
+# A WORKTREE NAMES ITS MAIN REPOSITORY (card t-3230822bc2 / APR-0976)
+# ---------------------------------------------------------------------------------------------
+#: MEASURED 2026-12-11 on the grok stand-up: the SAME file slugged
+#: ``yaan-hermes-config-t-2082297221`` from the lane's worktree and ``yaan-hermes-config`` from
+#: the repo checkout, because a worktree's ``.git`` is a FILE and the code took the worktree
+#: directory's own name. Coverage is exact-or-subscope, so an operator licence filed against the
+#: repo covered NOTHING written from the worktree - and every lane names its worktree after the
+#: task, so that was every licence rather than an edge case.
+
+
+def _clone_repo(tmp_path, name="yaan-hermes-config"):
+    """A normal checkout: ``.git`` is a DIRECTORY."""
+    main = tmp_path / name
+    (main / ".git").mkdir(parents=True)
+    (main / "profiles" / "grok").mkdir(parents=True)
+    return main
+
+
+def _worktree_of(main, name="yaan-hermes-config-t-2082297221", worktree_name="wt-grok"):
+    """The lane's workspace: ``.git`` is a FILE pointing into the main repo's git dir."""
+    worktree = main.parent / name
+    (worktree / "profiles" / "grok").mkdir(parents=True)
+    gitdir = main / ".git" / "worktrees" / worktree_name
+    gitdir.mkdir(parents=True)
+    (worktree / ".git").write_text("gitdir: %s\n" % gitdir, encoding="utf-8")
+    return worktree
+
+
+def test_a_clone_and_its_worktree_carry_the_SAME_repo_slug(tmp_path):
+    """The fixture pair the card names: clone-shaped and worktree-shaped ``.git``, one slug."""
+    main = _clone_repo(tmp_path)
+    worktree = _worktree_of(main)
+
+    from_checkout = doors._repo_slug(str(main / "profiles" / "grok" / "SOUL.md"))
+    from_worktree = doors._repo_slug(str(worktree / "profiles" / "grok" / "SOUL.md"))
+
+    assert from_checkout == "yaan-hermes-config", from_checkout
+    assert from_worktree == from_checkout, (
+        "the worktree named %r while the repo named %r: a licence filed against the repo "
+        "cannot cover the worktree write" % (from_worktree, from_checkout))
+
+
+def test_a_worktree_licence_covers_the_worktree_write_only_AFTER_the_fix(tmp_path):
+    """The COVERAGE case: false on the old slug, true on the new one.
+
+    The assertion is built from the slugs themselves, so it states the defect and the fix in
+    the same breath: an operator row scoped ``project-instruction-file:yaan-hermes-config``
+    must cover the token the WORKTREE path produces.
+    """
+    main = _clone_repo(tmp_path)
+    worktree = _worktree_of(main)
+    token = "project-instruction-file:" + doors._repo_slug(
+        str(worktree / "profiles" / "grok" / "SOUL.md"))
+    row = {"idempotency_key": "project-instruction-file:yaan-hermes-config"}
+
+    from hermes_cli.consent_surface_guard import _covers
+    assert _covers(row, token, "protected_instruction") is True, (
+        "an approved repo-scoped licence does not cover the worktree write: token %r vs row "
+        "%r" % (token, row["idempotency_key"]))
+    # ...and the OLD behaviour is what it was: that slug covered nothing.
+    assert _covers(row, "project-instruction-file:yaan-hermes-config-t-2082297221",
+                   "protected_instruction") is False
+
+
+def test_a_submodule_is_not_unwrapped_to_its_parent(tmp_path):
+    """A submodule's ``.git`` file points at ``.git/modules/<name>`` - its slug is its own."""
+    main = _clone_repo(tmp_path, name="parent")
+    sub = main / "vendor" / "child"
+    (sub).mkdir(parents=True)
+    modules = main / ".git" / "modules" / "vendor" / "child"
+    modules.mkdir(parents=True)
+    (sub / ".git").write_text("gitdir: %s\n" % modules, encoding="utf-8")
+
+    assert doors._repo_slug(str(sub / "AGENTS.md")) == "child"
