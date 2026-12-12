@@ -941,7 +941,8 @@ class TestWriterSideStaleGateway:
         home.mkdir(exist_ok=True)
         monkeypatch.setenv("HERMES_HOME", str(home))
         (home / "gateway.pid").write_text(json.dumps(
-            {"pid": 99536, "kind": "hermes-gateway", "start_time": int(gateway_start * 1000)}))
+            {"pid": 99536, "kind": "hermes-gateway",
+             "start_time": int(gateway_start * 100)}))  # centiseconds, as the host writes it
         return home
 
     def test_names_a_gateway_that_predates_the_write(self, tmp_path, monkeypatch, caplog):
@@ -954,10 +955,18 @@ class TestWriterSideStaleGateway:
         assert shell_hooks.live_gateways_predating(1_700_000_100.0) == []
 
     def test_millisecond_start_times_are_read_as_epoch_ms(self, tmp_path, monkeypatch):
-        """gateway.pid records epoch MILLISECONDS while lifecycle.json records seconds; a reader
-        that assumes the wrong unit either names every gateway or none."""
-        self._home_with_gateway(tmp_path, monkeypatch, gateway_start=1_700_000_000.0)
-        assert shell_hooks.live_gateways_predating(1_700_000_100.0), "ms start read as seconds -> missed"
+        """gateway.pid records CENTIseconds (int(create_time*100)); some lifecycle writers record
+        milliseconds. A single-unit reader gets one of them wrong in a direction that reads as a
+        fleet-wide incident, so both are exercised."""
+        assert shell_hooks._epoch_seconds(1_700_000_000.0) == 1_700_000_000.0
+        assert shell_hooks._epoch_seconds(1_700_000_000.0 * 100) == 1_700_000_000.0
+        assert shell_hooks._epoch_seconds(1_700_000_000.0 * 1000) == 1_700_000_000.0
+        home = tmp_path / "home"
+        home.mkdir()
+        monkeypatch.setenv("HERMES_HOME", str(home))
+        (home / "gateway.pid").write_text(json.dumps({"pid": 7, "start_time": 1_700_000_000_00}))
+        assert shell_hooks.live_gateways_predating(1_700_000_100.0) == [
+            f"pid 7 started {shell_hooks._iso_from_ts(1_700_000_000.0)}"]
         assert shell_hooks.live_gateways_predating(1_699_999_900.0) == []
 
     def test_a_missing_pidfile_says_nothing_rather_than_no_gateway(self, tmp_path, monkeypatch):

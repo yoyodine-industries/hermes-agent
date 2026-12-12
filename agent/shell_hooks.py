@@ -309,7 +309,20 @@ def _gateway_pid_paths() -> list[Path]:
     from ``Path.home()``, so a probe in a temporary home cannot read the real one. A missing or
     malformed pidfile means "cannot say", never "no gateway"."""
     home = Path(get_hermes_home())
-    return [p for p in dict.fromkeys((home / "gateway.pid", home.parent / "gateway.pid"))]
+    return [p for p in dict.fromkeys((home / "gateway.pid", home.parent / "gateway.pid",
+                                      home.parent.parent / "gateway.pid"))]
+
+
+def _epoch_seconds(raw: float) -> float:
+    """Normalise an epoch-ish number to seconds by MAGNITUDE, because this host writes three units:
+    ~1.8e9 seconds (psutil, ISO), ~1.8e11 CENTIseconds (gateway.pid ``start_time`` =
+    ``int(create_time * 100)``), ~1.8e12 milliseconds. Reading centiseconds as milliseconds lands in
+    1975 and makes every gateway look ancient, i.e. reports every lane stale."""
+    if raw > 1e12:
+        return raw / 1000.0
+    if raw > 1e10:
+        return raw / 100.0
+    return raw
 
 
 def live_gateways_predating(mtime: float) -> list[str]:
@@ -331,9 +344,7 @@ def live_gateways_predating(mtime: float) -> list[str]:
             continue
         if not start or pid is None:
             continue
-        start = float(start)
-        if start > 1e11:  # gateway.pid records epoch milliseconds; lifecycle records seconds
-            start /= 1000.0
+        start = _epoch_seconds(float(start))
         if start < mtime:
             out.append(f"pid {pid} started {_iso_from_ts(start)}")
     return out
