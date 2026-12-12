@@ -930,3 +930,49 @@ class TestStaleAllowlistWarning:
         with caplog.at_level(logging.WARNING, logger="agent.shell_hooks"):
             shell_hooks.register_from_config(cfg)
         assert "after this process started" in caplog.text
+
+
+class TestWriterSideStaleGateway:
+    """The leg the loader cannot cover: a session that never restarts never loads again, so the
+    write itself must name the running gateway it cannot reach (measured: 11 h of exposure)."""
+
+    def _home_with_gateway(self, tmp_path, monkeypatch, *, gateway_start: float):
+        home = tmp_path / "home"
+        home.mkdir(exist_ok=True)
+        monkeypatch.setenv("HERMES_HOME", str(home))
+        (home / "gateway.pid").write_text(json.dumps(
+            {"pid": 99536, "kind": "hermes-gateway", "start_time": int(gateway_start * 1000)}))
+        return home
+
+    def test_names_a_gateway_that_predates_the_write(self, tmp_path, monkeypatch, caplog):
+        self._home_with_gateway(tmp_path, monkeypatch, gateway_start=1_700_000_000.0)
+        assert shell_hooks.live_gateways_predating(1_700_000_100.0) == [
+            f"pid 99536 started {shell_hooks._iso_from_ts(1_700_000_000.0)}"]
+
+    def test_a_gateway_started_after_the_write_is_not_named(self, tmp_path, monkeypatch):
+        self._home_with_gateway(tmp_path, monkeypatch, gateway_start=1_700_000_500.0)
+        assert shell_hooks.live_gateways_predating(1_700_000_100.0) == []
+
+    def test_millisecond_start_times_are_read_as_epoch_ms(self, tmp_path, monkeypatch):
+        """gateway.pid records epoch MILLISECONDS while lifecycle.json records seconds; a reader
+        that assumes the wrong unit either names every gateway or none."""
+        self._home_with_gateway(tmp_path, monkeypatch, gateway_start=1_700_000_000.0)
+        assert shell_hooks.live_gateways_predating(1_700_000_100.0), "ms start read as seconds -> missed"
+        assert shell_hooks.live_gateways_predating(1_699_999_900.0) == []
+
+    def test_a_missing_pidfile_says_nothing_rather_than_no_gateway(self, tmp_path, monkeypatch):
+        home = tmp_path / "home"
+        home.mkdir()
+        monkeypatch.setenv("HERMES_HOME", str(home))
+        assert shell_hooks.live_gateways_predating(1_700_000_100.0) == []
+
+    def test_the_write_warns_when_it_cannot_reach_a_running_gateway(self, tmp_path, monkeypatch, caplog):
+        """End to end through the real write path: save_allowlist WARNING names the pid."""
+        home = tmp_path / "home"
+        home.mkdir()
+        monkeypatch.setenv("HERMES_HOME", str(home))
+        (home / "gateway.pid").write_text(json.dumps({"pid": 4242, "start_time": 1_000_000}))
+        with caplog.at_level(logging.WARNING, logger="agent.shell_hooks"):
+            shell_hooks.save_allowlist({"approvals": []})
+        assert "NOT in force in the gateway already running" in caplog.text
+        assert "4242" in caplog.text

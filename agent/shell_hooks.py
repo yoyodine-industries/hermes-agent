@@ -303,6 +303,42 @@ def warn_if_allowlist_postdates_load() -> bool:
     return True
 
 
+def _gateway_pid_paths() -> list[Path]:
+    """Where a running gateway records itself: the allowlist's own home, then its parent (a profile
+    home's ``gateway.pid`` lives in ``~/.hermes``). Both are derived from the configured home, never
+    from ``Path.home()``, so a probe in a temporary home cannot read the real one. A missing or
+    malformed pidfile means "cannot say", never "no gateway"."""
+    home = Path(get_hermes_home())
+    return [p for p in dict.fromkeys((home / "gateway.pid", home.parent / "gateway.pid"))]
+
+
+def live_gateways_predating(mtime: float) -> list[str]:
+    """``["pid 99536 started 2026-12-12T00:08:08Z", …]`` for every gateway whose process began
+    BEFORE ``mtime`` — i.e. gateways whose in-flight sessions cannot see a file written at mtime.
+
+    This is the leg the loader-side warning cannot cover: a session that never restarts never
+    loads again, so only the writer (which knows the instant) or a periodic sweep can find it.
+    Measured 2026-12-12T00:05:09Z: a write landed because no load occurred between the allowlist
+    write and the bounce 11 h later.
+    """
+    out: list[str] = []
+    for p in _gateway_pid_paths():
+        try:
+            info = json.loads(p.read_text())
+            start = info.get("start_time") or info.get("create_time")
+            pid = info.get("pid")
+        except (OSError, ValueError, AttributeError):
+            continue
+        if not start or pid is None:
+            continue
+        start = float(start)
+        if start > 1e11:  # gateway.pid records epoch milliseconds; lifecycle records seconds
+            start /= 1000.0
+        if start < mtime:
+            out.append(f"pid {pid} started {_iso_from_ts(start)}")
+    return out
+
+
 def record_consent_from_config(cfg: Optional[dict[str, Any]], *, accept_hooks: bool = False) -> list[ShellHookSpec]:
     """First-use consent without registering anything, for a client whose turns run in a gateway that
     has no TTY: the prompt (or an opt-in) for each configured hook not yet allowlisted. The gateway
@@ -808,11 +844,16 @@ def save_allowlist(data: dict[str, Any]) -> None:
     p = allowlist_path()
     try:
         atomic_json_write(p, data, sort_keys=True, mode=0o600)
-        # The approval binds at the next hook load: a session already running keeps the set it
-        # loaded, so say that here, where the condition is created, rather than leave it to be
-        # discovered by a probe that lands hours later.
-        logger.info("shell hook allowlist written: %s — in force at the next session start; sessions "
-                    "already running keep their loaded hook set.", p)
+        # The approval binds at the next hook load. A session that never restarts never loads, so
+        # name the live gateways this write cannot reach — here, where the condition is created.
+        mtime = _allowlist_mtime_ts() or time.time()
+        stale = live_gateways_predating(mtime)
+        if stale:
+            logger.warning(
+                "shell hooks: allowlist written: %s — NOT in force in the gateway already running (%s); "
+                "sessions in it keep the hook set they loaded until it restarts.", p, ", ".join(stale))
+        else:
+            logger.info("shell hook allowlist written: %s — in force at the next session start.", p)
     except OSError as exc:
         logger.warning("Failed to persist shell hook allowlist to %s: %s. The approval holds for this process "
                        "only (a gateway keeps a launch's --accept-hooks until it restarts); a gateway session "
