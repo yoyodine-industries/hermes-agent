@@ -32,6 +32,13 @@ CORE_RUNTIME_KEYS: dict[str, str] = {
     "computer_use.backend": "plugins/computer_use/__init__.py configured_backend_name() (unset = cua)",
     "dashboard.kanban": "plugins/kanban/dashboard/plugin_api.py (bundled dashboard tab preferences)",
     "bot_peer_refusals": "hermes_cli/subcommands/peer.py _refusal_target() (fork-only overlay; board/assignee/priority of refusal cards)",
+    # The ``agent`` section seeds ``reasoning_echo``/``reasoning_overrides`` but not ``reasoning_effort``,
+    # so the schema walk refused the effort EVERY session resolves (and offered ``reasoning_echo`` as the
+    # did-you-mean). Registering it here keeps the typo notices for its neighbours and stops the admin
+    # writer reporting a correctly wired model lane as ``key_known: false``.
+    "agent.reasoning_effort": "hermes_constants.resolve_reasoning_config() (per-model override > global; cli_init_mixin, gateway_agent apply it)",
+    "agent.prefill_messages_file": "hermes_cli/cli_config_load.py _resolve_prefill_messages_file(), gateway/run_config_loaders.py",
+    "agent.system_prompt": "hermes_cli/cli_commands_mixin.py /personality reset (user-owned manual prompt)",
 }
 
 
