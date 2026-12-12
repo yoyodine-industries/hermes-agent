@@ -42,7 +42,7 @@ from cron.jobs_normalize import (
 )
 from cron import jobs_time
 from cron.scheduler_ownership import _claim_owner_is_dead
-from cron import extra_fire, jobs_error_text, store_health
+from cron import dispatch_ledger, extra_fire, jobs_error_text, store_health
 from typing import Optional, Dict, List, Any, Callable, Set, Tuple, Union, Collection
 
 logger = logging.getLogger(__name__)
@@ -3684,9 +3684,8 @@ def _evaluate_due_job(job: dict[str, Any], scan: _DueScan, run_claim_ttl: float,
         job["run_claim"] = claim
         scan.persist(job["id"], run_claim=claim)
 
-    # Missed-run visibility: persist scheduled-vs-actual timing so separate CLI processes can show a
-    # late catch-up. Recurring only — expired one-shots were retired above; manual triggers aren't
-    # late.
+    # Missed-run visibility: persist scheduled-vs-actual timing so separate CLI processes can show
+    # a late catch-up. Recurring only — expired one-shots were retired above; manual runs aren't late.
     if not manual_run and recurring:
         lateness = max(0.0, _elapsed_seconds(now, d.next_run_dt))
         # See #99879.
@@ -3704,6 +3703,7 @@ def _evaluate_due_job(job: dict[str, Any], scan: _DueScan, run_claim_ttl: float,
         scan.persist(
             job["id"], last_dispatch=dispatch_stamp,
             pending_slot=pending_slot_stamp(next_run, now))
+    dispatch_ledger.record_dispatched(job, next_run, d.next_run_dt, now, grace, manual=manual_run)
     return True
 
 
