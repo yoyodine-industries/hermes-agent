@@ -9,6 +9,8 @@ covered in ``test_shell_hooks_consent.py``.
 from __future__ import annotations
 
 import json
+import logging
+import os
 import sys
 from pathlib import Path
 
@@ -867,3 +869,64 @@ class TestProbeDeclaration:
         result = shell_hooks.run_once(_reporter_spec(_marker_reporter(tmp_path)), {"session_id": "t"}, probe=True)
         assert result["error"] is None, result["error"]
         assert json.loads(result["stdout"]) == {"marker": "1", "present": True}
+
+
+class TestStaleAllowlistWarning:
+    """An allowlist written after the process started is inert for that process: the hook set was
+    already loaded. That must be said out loud, once, naming the profile — silence is how a seat ran
+    6h with no guard (measured 2026-12-12T00:05:09Z) and read the absence as protection."""
+
+    def _home(self, tmp_path, monkeypatch, *, mtime_offset: float, start: float):
+        home = tmp_path / "home"
+        home.mkdir(exist_ok=True)
+        monkeypatch.setenv("HERMES_HOME", str(home))
+        p = shell_hooks.allowlist_path()
+        if p.exists():
+            p.unlink()
+        p.write_text(json.dumps({"approvals": []}))
+        os.utime(p, (start + mtime_offset, start + mtime_offset))
+        monkeypatch.setattr(shell_hooks, "_process_start_ts", lambda: start)
+        return p
+
+    def test_warns_when_allowlist_is_newer_than_the_process(self, tmp_path, monkeypatch, caplog):
+        p = self._home(tmp_path, monkeypatch, mtime_offset=48.0, start=1_700_000_000.0)
+        with caplog.at_level(logging.WARNING, logger="agent.shell_hooks"):
+            assert shell_hooks.warn_if_allowlist_postdates_load() is True
+        text = caplog.text
+        assert "was written" in text and "after this process started" in text
+        assert str(p) in text                      # names the file that is stale
+        assert "NOT in force" in text              # says the consequence, not just the fact
+        assert "Restart the session" in text       # says the remedy
+        assert "platform" in text or "grok" in text or "profile" in text  # names the profile
+
+    def test_warns_once_per_allowlist_mtime(self, tmp_path, monkeypatch, caplog):
+        self._home(tmp_path, monkeypatch, mtime_offset=48.0, start=1_700_000_000.0)
+        with caplog.at_level(logging.WARNING, logger="agent.shell_hooks"):
+            shell_hooks.warn_if_allowlist_postdates_load()
+            first = caplog.text.count("after this process started")
+            shell_hooks.warn_if_allowlist_postdates_load()
+            assert caplog.text.count("after this process started") == first == 1
+
+    def test_silent_when_allowlist_predates_the_process(self, tmp_path, monkeypatch, caplog):
+        self._home(tmp_path, monkeypatch, mtime_offset=-60.0, start=1_700_000_000.0)
+        with caplog.at_level(logging.WARNING, logger="agent.shell_hooks"):
+            assert shell_hooks.warn_if_allowlist_postdates_load() is False
+        assert "after this process started" not in caplog.text
+
+    def test_silent_without_an_allowlist(self, tmp_path, monkeypatch, caplog):
+        home = tmp_path / "home"
+        home.mkdir()
+        monkeypatch.setenv("HERMES_HOME", str(home))
+        with caplog.at_level(logging.WARNING, logger="agent.shell_hooks"):
+            assert shell_hooks.warn_if_allowlist_postdates_load() is False
+        assert "after this process started" not in caplog.text
+
+    def test_a_registration_load_reports_it(self, tmp_path, monkeypatch, caplog):
+        """The warning rides the load path, not a caller's diligence: registering hooks from a
+        config whose allowlist postdates this process logs the staleness."""
+        self._home(tmp_path, monkeypatch, mtime_offset=48.0, start=1_700_000_000.0)
+        script = _write_script(tmp_path, "guard.py", "import sys; sys.stdin.read(); print('{\"action\": \"allow\"}')")
+        cfg = {"hooks": {"pre_tool_call": [{"matcher": "terminal", "command": f"{sys.executable} {script}"}]}}
+        with caplog.at_level(logging.WARNING, logger="agent.shell_hooks"):
+            shell_hooks.register_from_config(cfg)
+        assert "after this process started" in caplog.text

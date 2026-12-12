@@ -57,6 +57,11 @@ _registered_lock = threading.Lock()
 _allowlist_write_lock = threading.Lock()
 # sync_from_config: read + apply as one step, so an older snapshot never lands after a newer one.
 _sync_lock = threading.Lock()
+# Staleness warning (warn_if_allowlist_postdates_load): module import time is the late-bound
+# fallback for "when did this process start"; one warning per (allowlist path, mtime).
+_IMPORT_TS = time.time()
+_STALE_LOAD_WARNED: set[tuple[str, float]] = set()
+
 # Consent that lives only in this process (guarded by _sync_lock): (home, event, command) a launch's
 # --accept-hooks approved but the allowlist does not hold yet, this process's own --accept-hooks, and
 # the skipped hooks already logged.
@@ -169,6 +174,9 @@ def register_from_config(cfg: Optional[dict[str, Any]], *, accept_hooks: bool = 
     with _registered_lock:  # an already-wired hook is never re-asked for (main checked this first)
         specs = [spec for spec in specs if _key(home_key, spec) not in _registered]
     accept, allowed = _resolve_effective_accept(cfg, accept_hooks), allowlisted_pairs()
+    # An allowlist written after this process started is not in force here: say so instead of
+    # logging a bare "not allowlisted" that reads as the user's missing consent.
+    warn_if_allowlist_postdates_load()
     # TTY prompt outside the lock; _wire takes the lock and re-checks.
     consented = []
     for spec in specs:
@@ -200,6 +208,9 @@ def sync_from_config(load_cfg: Callable[[], dict[str, Any]]) -> None:
             return
         allowlist, readable = _read_allowlist()
         allowed = _approved_pairs(allowlist["approvals"])
+        # The long-lived case: a hook set loaded before this allowlist existed stays loaded, so a
+        # mid-session approval would otherwise be invisible rather than inert-and-announced.
+        warn_if_allowlist_postdates_load()
         home_key = _home_key()
         # A launch approval the allowlist now holds is the allowlist's to keep (or revoke).
         _launch_consent.difference_update({(home_key, *pair) for pair in allowed})
@@ -237,6 +248,59 @@ def sync_from_config(load_cfg: Callable[[], dict[str, Any]]) -> None:
                                          if getattr(cb, "shell_hook_key", None) not in stale]
     for _home, event, _matcher, command in stale:
         logger.info("shell hook unregistered (removed from config or allowlist): %s -> %s", event, command)
+
+
+def _process_start_ts() -> float:
+    """When this process started, for the staleness comparison. psutil knows exactly; the module
+    import time is a safe late-bound fallback (never earlier than the true start, so the check can
+    only under-report a stale load, never invent one)."""
+    try:
+        import psutil
+
+        return psutil.Process().create_time()
+    except Exception:  # pragma: no cover — psutil is a declared dep; the fallback is for odd platforms
+        return _IMPORT_TS
+
+
+def _iso_from_ts(ts: float) -> str:
+    return datetime.fromtimestamp(ts, tz=UTC).isoformat().replace("+00:00", "Z")
+
+
+def _allowlist_mtime_ts() -> Optional[float]:
+    try:
+        return allowlist_path().stat().st_mtime
+    except OSError:
+        return None
+
+
+def warn_if_allowlist_postdates_load() -> bool:
+    """Warn (once per allowlist mtime, naming the profile) when the allowlist on disk was written
+    AFTER this process started.
+
+    An allowlist is consulted when hooks are loaded, so an approval written mid-session is silently
+    inert: the session keeps whatever set it loaded, the guard is absent, and the only trace is an
+    absence of refusals. Measured 2026-12-12T00:05:09Z: a ``write_file`` into a shared tree landed
+    from a seat whose guard refuses that exact path, because its allowlist was written 48 ms after
+    the last load attempt and nothing re-read it. Silence is what let that hide for six hours, so
+    the staleness is reported rather than inferred. Returns True when the condition holds.
+    """
+    mtime = _allowlist_mtime_ts()
+    if mtime is None:
+        return False
+    start = _process_start_ts()
+    if mtime <= start:
+        return False
+    key = (str(allowlist_path()), round(mtime, 6))
+    if key in _STALE_LOAD_WARNED:
+        return True
+    _STALE_LOAD_WARNED.add(key)
+    logger.warning(
+        "shell hooks: the allowlist %s was written %s, after this process started (%s) — this "
+        "process' hooks were loaded before that approval existed, so the change is NOT in force "
+        "here. Restart the session (or the gateway) for profile %s to load it.",
+        allowlist_path(), _iso_from_ts(mtime), _iso_from_ts(start), _home_key(),
+    )
+    return True
 
 
 def record_consent_from_config(cfg: Optional[dict[str, Any]], *, accept_hooks: bool = False) -> list[ShellHookSpec]:
@@ -361,6 +425,7 @@ def reset_for_tests() -> None:
         _registered.clear()
     _launch_consent.clear()
     _skip_logged.clear()
+    _STALE_LOAD_WARNED.clear()
     _process_accept = False
 
 
@@ -743,6 +808,11 @@ def save_allowlist(data: dict[str, Any]) -> None:
     p = allowlist_path()
     try:
         atomic_json_write(p, data, sort_keys=True, mode=0o600)
+        # The approval binds at the next hook load: a session already running keeps the set it
+        # loaded, so say that here, where the condition is created, rather than leave it to be
+        # discovered by a probe that lands hours later.
+        logger.info("shell hook allowlist written: %s — in force at the next session start; sessions "
+                    "already running keep their loaded hook set.", p)
     except OSError as exc:
         logger.warning("Failed to persist shell hook allowlist to %s: %s. The approval holds for this process "
                        "only (a gateway keeps a launch's --accept-hooks until it restarts); a gateway session "
