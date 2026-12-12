@@ -222,13 +222,17 @@ def test_enabled_project_plugin_declares_its_config_keys(hermes_home, tmp_path, 
 # lane wrote ``key_known: false`` - a false warning that teaches seats to ignore the warning.
 
 _REPO_ROOT = Path(__file__).resolve().parents[2]
-# Modules that pull sub-keys out of the ``agent`` mapping of a loaded config. ``gateway_agent.py`` is not
-# one: it applies the ``reasoning_config`` it is HANDED, so no key literal of its own lives there.
+# Every module that pulls sub-keys out of the ``agent`` mapping of a loaded config, plus the two the
+# effort path runs THROUGH: ``cli_init_mixin`` resolves it and ``gateway_agent`` applies the resolved
+# config per gateway session, so neither carries a key literal of its own - listed here so the scan
+# covers them as the card named them, and so a literal introduced there is caught like any other.
 _AGENT_READER_MODULES = (
     "hermes_constants.py",
     "hermes_cli/cli_config_load.py",
     "hermes_cli/cli_commands_mixin.py",
     "hermes_cli/setup.py",
+    "hermes_cli/cli_init_mixin.py",
+    "hermes_cli/gateway_agent.py",
     "gateway/run_config_loaders.py",
 )
 _AGENT_CFG_NAME = re.compile(r"agent_(?:cfg|conf|config|settings)$")
