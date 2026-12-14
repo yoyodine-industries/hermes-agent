@@ -2212,15 +2212,19 @@ def is_allowed(
     return bool(profile) and str(profile) in allow_profiles
 
 
-def paused_reply() -> Optional[str]:
+def paused_reply(state: Optional[EstopState] = None) -> Optional[str]:
     """Short user-facing notice for new gateway turns, or None if not paused.
 
     Names the SCOPE of the hold that is in force — its handle, its lanes and its deadline —
     never a fleet-wide "Hermes is paused" (ruling 2026-10-10 §5): whoever reads this must be
     able to see WHAT stopped and how to lift it. A total entry can only be PRE-RULING state by
     now (the arm verb refuses them), and is named as the legacy alarm it is.
+
+    ``state`` is the already-read effective state when the caller gate holds one, so the gate
+    decides and describes from ONE read.
     """
-    state = read_state()
+    if state is None:
+        state = read_state()
     if not state.engaged:
         return None
     hold = _dominant_hold(state)

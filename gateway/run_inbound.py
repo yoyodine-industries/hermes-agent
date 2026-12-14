@@ -280,21 +280,58 @@ class GatewayInboundMixin(
                 return True
         return False
 
+    @staticmethod
+    def _hm_estop_active_profile(source: SessionSource) -> str:
+        """The lane this turn runs as: pinned route identity, then the source's runtime profile,
+        then the profile owning this process's HERMES_HOME ('default' for the root home)."""
+        try:
+            from gateway.session_identity import identity_of
+            _identity = identity_of(source)
+            if _identity is not None and _identity.runtime_profile:
+                return str(_identity.runtime_profile)
+        except Exception:
+            pass
+        _profile = str(getattr(source, "profile", None) or "").strip()
+        if _profile:
+            return _profile
+        try:
+            from hermes_constants import get_hermes_home
+            from gateway.host_attach import profile_name_for_home
+            return profile_name_for_home(get_hermes_home()) or "default"
+        except Exception:
+            return "default"
+
     def _hm_estop_gate(
         self, event: MessageEvent, source: SessionSource, is_internal: bool
     ) -> Optional[str]:
         """Global emergency-stop (`hermes pause`) notice when this turn must be blocked, else None.
         Placed after auth so unauthorized senders can't probe pause state. A synthetic heartbeat that
         slipped past the poller's pause check gets "" (blocked, nothing sent): nobody typed it, and
-        settle_heartbeat_attempt leaves its tick due for after resume."""
+        settle_heartbeat_attempt leaves its tick due for after resume.
+
+        A SCOPED lockdown holds only the lanes it does not name: a turn whose authenticated user id
+        OR runtime lane is allowlisted (or whose lane is admitted for work under the lockdown) runs,
+        never blocked by its own scoped hold (the 2026-12-14 group-chat lockout). Only a total hold,
+        or a turn outside the allowlist, gets the notice."""
         if is_internal:
             return None
         try:
-            from agent.estop import paused_reply as _estop_paused_reply
+            from agent import estop as _estop
         except ImportError:
             return None
-        _paused_notice = _estop_paused_reply()
-        if _paused_notice is None or self._hm_estop_turn_allowed(event, source):
+        _state = _estop.read_state()
+        if not _state.engaged:
+            return None
+        if self._hm_estop_turn_allowed(event, source):
+            return None
+        _profile = self._hm_estop_active_profile(source)
+        _user_id = getattr(event, "user_id", None) or getattr(source, "user_id", None)
+        if _estop.is_allowed(user_id=_user_id, profile=_profile, state=_state):
+            return None
+        if not _state.total and _estop.work_admitted(_profile, state=_state):
+            return None
+        _paused_notice = _estop.paused_reply(state=_state)
+        if _paused_notice is None:
             return None
         if getattr(event, "_heartbeat_session_id", None):
             logger.debug("Heartbeat turn dropped by global emergency stop")
