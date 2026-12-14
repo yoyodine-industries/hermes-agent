@@ -653,3 +653,22 @@ def __getattr__(name: "str") -> "Any":
 
 def __dir__() -> "list[str]":
     return sorted({*globals(), *_REPLACEMENTS})
+
+# --- fork shim: the pre-split state-DB path helper -------------------------------------------
+# The single-spine store resolves its home through persistence/; the fork's gateway and CLI call
+# sites still ask this module for the path at CALL time (a re-pointed DEFAULT_DB_PATH or a runtime
+# HERMES_HOME redirect must win over the import-time snapshot).
+def _state_home() -> "_Path":
+    from hermes_constants import get_hermes_home
+
+    return _Path(get_hermes_home())
+
+
+DEFAULT_DB_PATH: "_Path" = _state_home() / "state.db"
+_IMPORT_DEFAULT_DB_PATH: "_Path" = DEFAULT_DB_PATH
+
+
+def _default_db_path() -> "_Path":
+    """Default state DB path at CALL time: a re-pointed ``DEFAULT_DB_PATH`` wins, else
+    ``get_hermes_home()`` is resolved fresh (a runtime HERMES_HOME redirect works regardless of import)."""
+    return DEFAULT_DB_PATH if DEFAULT_DB_PATH != _IMPORT_DEFAULT_DB_PATH else _state_home() / "state.db"
