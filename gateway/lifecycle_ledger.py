@@ -538,3 +538,97 @@ def read_prior_exit_label(profile_home: Path) -> str:
         return {"exited": "clean", "running": "unclean", "starting": "unclean"}.get(phase, "unknown")
     except Exception:
         return "unknown"
+
+
+# --- OOM-kill sampling -------------------------------------------------------------------------
+# Upstream's ledger carries a wider /proc sampling block (memory, PSI). Our fork's file does not,
+# and only `sample_oom_kills` is consumed here (`gateway/session_authority.py`), so this is the
+# documented contract implemented locally instead of grafting that whole block in.
+
+def _proc_fields(path: str, wanted: dict[str, str]) -> dict[str, int]:
+    """``{dst: int}`` for each ``src: dst`` key found in a ``Key: value`` or ``key value`` file
+    (``/proc/vmstat``, cgroup ``memory.events``)."""
+    found: dict[str, int] = {}
+    try:
+        with open(path, encoding="utf-8-sig") as fh:
+            for line in fh:
+                key, *values = line.replace(":", " ", 1).split() or [""]
+                if key in wanted:
+                    found[wanted[key]] = int(values[0])
+                    if len(found) == len(wanted):
+                        break
+    except (OSError, ValueError, IndexError):
+        return {}
+    return found
+
+
+def _cgroup_v2_events_path() -> Optional[Path]:
+    """This process's cgroup v2 ``memory.events`` file, or None (cgroup v1, non-Linux, unreadable)."""
+    try:
+        with open("/proc/self/cgroup", encoding="utf-8") as fh:
+            line = next((ln for ln in fh if ln.startswith("0::")), "")
+    except OSError:
+        return None
+    rel = line.strip()[3:] if line else ""
+    if not rel:
+        return None
+    events = Path("/sys/fs/cgroup", rel.lstrip("/"), "memory.events")
+    return events if events.exists() else None
+
+
+def sample_oom_kills() -> dict[str, Any]:
+    """Kernel OOM-kill counters so the next boot can tell whether the kernel OOM-killed a process
+    while this life was dying: ``boot_id``, ``host_oom_kills`` (host-wide ``oom_kill`` in
+    ``/proc/vmstat``) and ``cgroup_oom_kills`` (this process's cgroup v2 ``memory.events``) with
+    ``cgroup_id``, the cgroup directory inode, so a recreated cgroup's reset-to-zero counter is not
+    read as "no kills". Linux-only, each key present only when readable, never raises."""
+    sample: dict[str, Any] = {}
+    try:
+        from hermes_cli.process_identity import _live_boot_id
+
+        if boot_id := _live_boot_id():
+            sample["boot_id"] = boot_id
+    except Exception:
+        logger.debug("boot_id unavailable for the OOM-kill sample", exc_info=True)
+    sample.update(_proc_fields("/proc/vmstat", {"oom_kill": "host_oom_kills"}))
+    if (events := _cgroup_v2_events_path()) is not None and (
+            counter := _proc_fields(str(events), {"oom_kill": "cgroup_oom_kills"})):
+        try:
+            sample.update(counter, cgroup_id=events.parent.stat().st_ino)
+        except (OSError, ValueError):
+            pass  # cgroup removed between the read and the stat: no comparable counter
+    return sample
+
+
+_PSI_ROOT = Path("/proc/pressure")
+
+
+def _psi_fields(path: Path) -> dict[str, float]:
+    """``{some_avg10, some_avg60, full_avg10, full_avg60}`` from one PSI file, whose lines read
+    ``some avg10=0.00 avg60=0.00 avg300=0.00 total=0``."""
+    fields: dict[str, float] = {}
+    with open(path, encoding="utf-8-sig") as fh:
+        for line in fh:
+            kind, *pairs = line.split() or [""]
+            if kind not in ("some", "full"):
+                continue
+            for pair in pairs:
+                metric, _, value = pair.partition("=")
+                if metric in ("avg10", "avg60"):
+                    fields[f"{kind}_{metric}"] = float(value)
+    return fields
+
+
+def sample_pressure_stall(root: Optional[Path] = None) -> dict[str, dict[str, float]]:
+    """Linux PSI stall percentages: ``{"memory": {...}, "io": {...}}`` from ``/proc/pressure``
+    (``root`` overrides it for tests). A resource whose file is missing or unparsable is left out,
+    so off Linux the result is ``{}``. Never raises."""
+    base = _PSI_ROOT if root is None else root
+    sample: dict[str, dict[str, float]] = {}
+    for resource in ("memory", "io"):
+        try:
+            if fields := _psi_fields(base / resource):
+                sample[resource] = fields
+        except (OSError, ValueError):
+            continue
+    return sample

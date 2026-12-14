@@ -971,3 +971,18 @@ async def admit_route_wake(runner, adapter, source, text, producer, metadata=Non
                                                         **(metadata or {})})
     await authority.admit_automation(adapter, event, identity)
     return True
+
+
+async def withdraw_queued(authority, row):
+    """Cancel a queued *row* the gateway admitted on its own behalf (an automation tick, a Grok Voice
+    hand-off the voice cancelled); False when it was claimed or settled first."""
+    from gateway.session_contract import SessionActor
+    # The row's own principal, with the operator access a LOCAL route requires of anyone but its viewer.
+    actor = SessionActor(row.principal_id, authority.profile_id,
+                      frozenset({'session:submit', 'session:control', 'session:operator'}), 'producer-withdraw')
+    try:
+        receipt = await authority.cancel_queued(
+            actor, SessionRef(authority.profile_id, row.target_session_id), row.admission_id)
+    except AuthorityRefusal:
+        return False
+    return receipt.outcome == 'cancelled'

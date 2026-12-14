@@ -574,3 +574,24 @@ def __getattr__(name):  # PEP 562 — COMMANDS / COMMANDS_BY_CATEGORY are built 
     if localized is None:
         raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
     return localized()
+
+
+def normalize_command_name(name: str) -> str:
+    """Lookup key for a typed command name: no slash, lowercase, ``_`` spelled ``-``.
+    Telegram cannot send ``-``, so ``/set_home`` and ``/set-home`` are one command."""
+    return name.strip().lstrip("/").lower().replace("_", "-")
+
+
+def registered_command_key(names, name: str):
+    """The key *names* (quick or plugin command names) registered for typed *name*: the exact
+    spelling, then the case-insensitive one, then the ``_``/``-`` match, where a hyphen-spelled key
+    wins a collision. Exact-first keeps ``report-now`` and ``report_now`` two commands; the TS twin
+    is ``apps/shared/src/slash.ts::registeredSlashKey``."""
+    bare = name.strip().lstrip("/")
+    keys = [key for key in names if isinstance(key, str)]
+    if bare in keys:
+        return bare
+    hyphen = normalize_command_name(bare)
+    folded = [key for key in keys if normalize_command_name(key) == hyphen]
+    return next((key for key in folded if key.lower() == bare.lower()),
+                next((key for key in folded if key.lower() == hyphen), folded[0] if folded else None))

@@ -797,3 +797,17 @@ def main(argv: list[str] | None = None) -> None:
 
 if __name__ == "__main__":
     main()
+
+_inherited_path: str | None = None
+
+
+def remember_inherited_path() -> None:
+    """Keep PATH as it is now, unless an earlier startup step already kept it."""
+    global _inherited_path
+    if _inherited_path is None:
+        _inherited_path = os.environ.get("PATH", "")
+
+
+def inherited_path() -> str:
+    """PATH as this process inherited it, before startup put Hermes's own directories first."""
+    return os.environ.get("PATH", "") if _inherited_path is None else _inherited_path

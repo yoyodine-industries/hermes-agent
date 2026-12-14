@@ -1127,3 +1127,12 @@ def build_auto_load_prompt(
     finally:
         if home_token is not None:
             reset_hermes_home_override(home_token)
+
+
+def describe_skill_invocation(*args, **kwargs):
+    """Re-export: upstream moved this into ``session_rules.turns``, but callers here (and the
+    persistence admission ledger) still import it from this module, so the name stays resolvable
+    while the one implementation lives in ``session_rules.turns``."""
+    from session_rules.turns import describe_skill_invocation as _impl
+
+    return _impl(*args, **kwargs)
