@@ -649,7 +649,9 @@ async def test_gateway_retry_paused_refusal_leaves_transcript_unchanged(tmp_path
     )
     before = store._db.get_messages("retry-paused-session", include_inactive=True)
     paused_notice = "⏸️ Hermes is paused. New work is on hold; run `hermes resume`."
-    monkeypatch.setattr("agent.estop.paused_reply", lambda: paused_notice)
+    monkeypatch.setenv("HERMES_HOME", str(tmp_path))
+    (tmp_path / "ESTOP").write_text('{"reason": "paused"}', encoding="utf-8")
+    monkeypatch.setattr("agent.estop.paused_reply", lambda *a, **k: paused_notice)
 
     result = await gw._handle_retry_command(
         MessageEvent(text="/retry", message_type=MessageType.TEXT, source=MagicMock())
@@ -673,7 +675,9 @@ async def test_gateway_retry_paused_refusal_leaves_carrier_rewind_untouched(
     )
     before = store._db.get_messages("retry-paused-carrier-session", include_inactive=True)
     paused_notice = "⏸️ Hermes is paused. New work is on hold; run `hermes resume`."
-    monkeypatch.setattr("agent.estop.paused_reply", lambda: paused_notice)
+    monkeypatch.setenv("HERMES_HOME", str(tmp_path))
+    (tmp_path / "ESTOP").write_text('{"reason": "paused"}', encoding="utf-8")
+    monkeypatch.setattr("agent.estop.paused_reply", lambda *a, **k: paused_notice)
 
     result = await gw._handle_retry_command(
         MessageEvent(text="/retry", message_type=MessageType.TEXT, source=MagicMock())

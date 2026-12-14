@@ -125,9 +125,12 @@ async def test_update_prompt_answers_only_its_opener(surface, sender, tmp_path, 
 
     if surface == "typed":
         typed = MessageEvent(text="yes", source=_source(sender))
-        with patch("agent.estop.paused_reply", return_value="PAUSED"):  # `hermes pause` is on
+        # `hermes pause` is on: an engaged legacy hold makes the gate refuse a new turn.
+        (tmp_path / "ESTOP").write_text('{"reason": "paused"}', encoding="utf-8")
+        with patch("agent.estop.paused_reply", return_value="PAUSED"):
             # Only the opener's reply is the prompt's answer; anyone else's is a new turn, still paused.
             assert (runner._hm_estop_gate(typed, typed.source, False) is None) is (sender == "alice")
+        (tmp_path / "ESTOP").unlink()
         reply = runner._hm_update_prompt_reply(typed, key)
         assert (reply is not None) is (sender == "alice")
     else:
