@@ -38,6 +38,30 @@ So: delete `gateway/session_store_bridge.py` and repoint
 
 ## Next, in order
 
+### MEASURED 2026-12-14 (fresh run at 3e28387b8f) — what the two B5 fixtures actually need
+
+`hermes_state.SessionDB` on the spine exposes `create_session`, `append_message`, `prune_sessions`,
+`get_session` — but **not** `retention_window_census` and **not** `set_session_pinned`, and it refuses
+`db._conn` / `db._lock` (`hermes_state.py:292`). So the fixture cannot be repaired by swapping one accessor:
+the tests speak a façade that no longer carries the verbs they call.
+
+The faithful migration is a store-backed fixture in each test file — `ProfileScope` + `SQLiteBackend` +
+`store.holder()` — exposing exactly the verbs the test bodies use:
+
+* `create_session`  → `store.sessions.create(NewSession(session_id=..., source=...))`
+* `append_message`  → the messages repository's append (READ ITS SIGNATURE FIRST — `store.messages`)
+* pin               → `store.sessions` pin verb (confirm the name; `set_session_pinned` is gone)
+* timestamps/archived/auto_archived → one `holder._execute_write(lambda conn: conn.execute(UPDATE ...))`,
+  exactly as the old `db._conn` block did (the tests are already writing SQL there, so this is the same act)
+* `retention_window_census` → `store.maintenance.retention_window_census(...)`
+* `prune_sessions` → `store.maintenance.prune_sessions(..., criteria=PruneCriteria(archived=False,
+  include_auto_archived=True))`
+* `get_session`     → `store.sessions.get(...)`
+
+Every assertion stays as written. Do this ONE call site per commit: census first, then prune, then the
+shared `_mk` helper.
+
+
 1. B5 oracles: `tests/persistence_sqlite/core/test_retention_window_census.py` and
    `test_prune_reaches_auto_archived.py` — fixtures build `hermes_state.SessionDB` then touch `db._conn`
    (refused by the façade). Migrate the fixture to backend + `store.holder()` + `ProfileScope`, the same
