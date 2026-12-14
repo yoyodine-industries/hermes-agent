@@ -35,17 +35,3 @@ def release(db) -> bool:
 def release_or_close(db) -> None:
     """Close ``db``."""
     release(db)
-
-
-def release_idle_header_probes(max_idle_seconds: float, *, root=None) -> int:
-    """Close this process's cached lock-safe header probes nothing has read for
-    *max_idle_seconds*; returns how many were closed.
-
-    Kept here because the dashboard's reaper imports it by this name
-    (``hermes_cli/web_server_probe_reaper``); the implementation lives on the shared registry
-    (``persistence.sqlite._registry.release_idle_header_probes``) so the probe cache and the
-    holders that gate ``auto_vacuum`` are released by the same lock discipline.
-    """
-    from persistence.sqlite._registry import release_idle_header_probes as _release_idle
-
-    return _release_idle(max_idle_seconds, root=root)
