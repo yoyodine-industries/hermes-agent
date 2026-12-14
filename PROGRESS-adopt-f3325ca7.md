@@ -73,3 +73,27 @@ shared `_mk` helper.
    multiplex_profile_allowlist, #358/#359/#361, LanceDB, peer dm/run) with file:line.
 5. `python -m pm.build_env --source . --out .venv --group dev --group test`, then `scripts/run_tests.sh`.
 6. Push, PR vs `overrides/live` (never main), receipts on t-d588f37340, notify platform-stl + default.
+
+### CI-PARITY COLLECTION, MEASURED (2026-12-14, .venv/bin/python3, py3.14.9)
+
+| state | collect errors | collect time |
+|---|---|---|
+| at 1f2c7d44f8 | 2266 | 356s |
+| after pm/environments union + utils.text + hermes_state_* onto upstream | 1589 | 156s |
+
+Fixed and committed: pm/environments.py union (14c66b1a50), tools.ansi_strip -> utils.text in 5
+call sites (fb1b1d4a58), hermes_state{,_common,_loop_guard,_registry} from upstream + keys repointed
+(CRON_PRINCIPAL_ID -> persistence.authority.vocabulary, profile_from_session_key_namespace ->
+persistence.core.keys).
+
+REMAINING ROOT CAUSES (each is one repair, then re-collect):
+* 810  No module named 'hermes_state_runtime'   <- fork-only; importers in 10 src files
+* 404  cannot import name 'approval_parser_budget' from 'tools'
+* 123  No module named 'hermes_state_dbfile'
+* 114  No module named 'hermes_state_errors'
+*  55  No module named 'acp'                    <- ENV, not code: dependency absent from .venv
+*  17  No module named 'tools.binary_extensions'
+*  14  cannot import name '_child_cwd_ladder' from 'tools.code_execution_env'
+*  12  tools.delegate_tool_config has moved: import agent.subagents.config
+*   7  No module named 'hermes_state_pidns'
+*   7  plugin import: approval_parser_budget (same as the 404)
