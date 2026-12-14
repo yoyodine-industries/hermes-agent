@@ -1918,7 +1918,7 @@ def hermetic_hermes_bin_dir(_hermetic_hermes_bin_shim, monkeypatch):
     re-resolves), so this pins only the spawn path, not the resolver's own tests.
     """
     try:
-        from tools.environments import local as _local
+        from terminal_backends import local as _local
     except Exception:  # optional deps missing: nothing spawns a local environment
         return
     monkeypatch.setattr(_local, "_HERMES_BIN_DIR", str(_hermetic_hermes_bin_shim))
