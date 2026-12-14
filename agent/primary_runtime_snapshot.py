@@ -13,6 +13,11 @@ from typing import Any
 from agent.custom_entry_pool import SNAPSHOT_OWNER_KEY, runtime_entry_owner
 
 
+def _snapshot_max_tokens(agent) -> int | None:
+    raw = getattr(agent, "max_tokens", None)
+    return raw if isinstance(raw, int) and not isinstance(raw, bool) else None
+
+
 def _snapshot_primary_runtime(agent):
     # Per-turn restoration snapshot: after a fallback, the next turn restores these so the
     # preferred model gets a fresh attempt.
@@ -25,6 +30,7 @@ def _snapshot_primary_runtime(agent):
         "base_url": agent.base_url,
         "api_mode": agent.api_mode,
         "api_key": getattr(agent, "api_key", ""),
+        "max_tokens": _snapshot_max_tokens(agent),
         "request_overrides": dict(getattr(agent, "request_overrides", {}) or {}),
         "client_kwargs": dict(agent._client_kwargs),
         "use_prompt_caching": agent._use_prompt_caching,
@@ -57,6 +63,7 @@ def _build_primary_runtime_snapshot(agent, api_mode) -> dict[str, Any]:
         "base_url": agent.base_url,
         "api_mode": agent.api_mode,
         "api_key": getattr(agent, "api_key", ""),
+        "max_tokens": _snapshot_max_tokens(agent),
         "client_kwargs": dict(agent._client_kwargs),
         "use_prompt_caching": agent._use_prompt_caching,
         "use_native_cache_layout": agent._use_native_cache_layout,
