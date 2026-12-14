@@ -156,3 +156,9 @@ def roundtrip_yaml() -> YAML:
     yaml.default_flow_style = False
     yaml.indent(mapping=2, sequence=4, offset=2)
     return yaml
+
+
+def text_load(text: str | bytes) -> Any:
+    """Parse YAML *text*; the companion to ``safe_load`` for callers that already hold the bytes
+    (plugin manifests do). Same engine, same errors."""
+    return safe_load(text)
