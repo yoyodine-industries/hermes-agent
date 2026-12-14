@@ -48,6 +48,10 @@ from ._runtime import (
 # A person's queued input outranks an automation's, and seq keeps FIFO order inside a class. The
 # Python twin (:func:`admission_class`) is exactly the SQL expression below, so a caller that ranks
 # the queue in Python agrees with the ORDER BY the claim runs.
+#: How long a ``queue_full`` refusal asks the sender to wait. The cap is a FIFO length, not a
+#: reservation: nothing was written, so the refusal is retryable and carries this.
+ADMISSION_RETRY_AFTER_SECONDS = 30.0
+
 AUTOMATION_DESCRIPTOR_PATHS = ('local_automation_v1', 'native_text_v1.automation')
 INTERACTIVE = 'person'
 AUTOMATION = 'automation'

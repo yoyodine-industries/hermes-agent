@@ -642,7 +642,7 @@ class LiveTargetBusyError(LiveTargetUnavailableError):
 
 def _capacity_retry_after(exc: object) -> float | None:
     """``retry_after`` of a refusal that reserved nothing, or None for any other failure."""
-    from hermes_state_runtime import ADMISSION_RETRY_AFTER_SECONDS
+    from persistence.sqlite.authority._admission_store import ADMISSION_RETRY_AFTER_SECONDS
 
     if str(exc) != "queue_full":
         return None
