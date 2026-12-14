@@ -68,15 +68,21 @@ def _admitted(source: Path, *, new: bool) -> bool:
     before it whose ``hermes-agent`` requirement misses this Hermes sits out (False), as the
     build leaves it out, rather than refusing every other plugin's change."""
     from pm.plugin_declarations import read_python_declaration, manifest_version_error
-    from pm.workspace import core_requirement_error
+    from pm.workspace import hermes_fit_error
 
     if new:
         validate_manifest(source)
         return True
     declaration = read_python_declaration(source)
+    # t-704944e671: an ALREADY-enabled plugin whose Hermes fit misses (requires_hermes or
+    # core hermes-agent requirement) sits out without blocking other plugins' publication --
+    # the same rule pm/workspace.py and pm/plugin_eviction.py apply. Checked BEFORE
+    # manifest_version_error, which would otherwise raise on requires_hermes.
+    if hermes_fit_error(declaration):
+        return False
     if reason := manifest_version_error(declaration.manifest, source.name):
         raise ValueError(reason)
-    return not core_requirement_error(declaration)
+    return True
 
 
 class PluginSelection:
