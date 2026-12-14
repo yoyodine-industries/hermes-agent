@@ -329,7 +329,7 @@ def _stop_background_work() -> None:
         if view is not None:
             interrupted = view.interrupt_delegations()  # the gateway interrupts this session's own
         else:
-            from tools.async_delegation import interrupt_all
+            from agent.subagents.background import interrupt_all
             interrupted = interrupt_all(reason='/stop')
         _cp(f"  {_t('stop.interrupted_delegations', count=interrupted)}")
 

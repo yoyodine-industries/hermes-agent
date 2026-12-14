@@ -140,7 +140,7 @@ from gateway.parked_route_refusal import ParkedRouteRefused
 from gateway.platforms._shared import coerce_port as _coerce_port, get_scoped_secret as _get_scoped_secret
 from gateway.platforms._shared import secrets_match
 from gateway.platforms.tcp_site import start_tcp_site
-from hermes_state_errors import SessionActiveWriteGuardError
+from persistence.sqlite._state.errors import SessionActiveWriteGuardError
 
 
 logger = logging.getLogger(__name__)
@@ -563,7 +563,7 @@ _TURN_PROCESS_EPOCH_COUNTER = itertools.count(1)
 def _publish_turn_process_ownership(agent: Any, task_id: str) -> None:
     """Snapshot the process baseline and claim the task_id's epoch — the single place every
     API-server agent lifecycle records turn ownership (marker names cannot drift)."""
-    from tools.process_registry import process_registry
+    from terminal_backends.process_registry import process_registry
     with _TURN_PROCESS_EPOCH_LOCK:
         epoch = next(_TURN_PROCESS_EPOCH_COUNTER)
         _TURN_PROCESS_EPOCHS[task_id] = epoch
@@ -1185,7 +1185,7 @@ def _observed_turn_lock_holder(home: Any, profile: str) -> Optional[dict]:
     """
     try:
         from tools.bot_mode_probe import _hermes_root
-        from tools.bot_relay import BOT_CHAT_SESSION_KEY, read_turn_lock_holder
+        from bots.relay import BOT_CHAT_SESSION_KEY, read_turn_lock_holder
 
         return read_turn_lock_holder(_hermes_root(Path(home)), profile, BOT_CHAT_SESSION_KEY)
     except Exception:  # pragma: no cover - defensive
@@ -1496,10 +1496,10 @@ class APIServerAdapter(OpenAICompatRoutesMixin, BasePlatformAdapter):
         process_depth = 0
         active_delegations = 0
         with suppress(Exception):
-            from tools.process_registry import process_registry
+            from terminal_backends.process_registry import process_registry
             process_depth = process_registry.completion_queue.qsize()
         with suppress(Exception):
-            from tools.async_delegation import active_count
+            from agent.subagents.background import active_count
             active_delegations = active_count()
         return active_api_runs, process_depth, active_delegations
 
@@ -3617,7 +3617,7 @@ class APIServerAdapter(OpenAICompatRoutesMixin, BasePlatformAdapter):
         """Curve 1: non-blocking turn-lock probes inside ``receipt_after_seconds``."""
         from tools import bot_delivery_queue as delivery_queue
         from tools.bot_mode_probe import _hermes_root
-        from tools.bot_relay import BOT_CHAT_SESSION_KEY, TurnBusyError, acquire_turn_lock
+        from bots.relay import BOT_CHAT_SESSION_KEY, TurnBusyError, acquire_turn_lock
 
         budget = delivery_queue.receipt_after_seconds()
         if bot_send["wait_seconds"] > 0:
@@ -3730,7 +3730,7 @@ class APIServerAdapter(OpenAICompatRoutesMixin, BasePlatformAdapter):
         if db is None:
             return None
         home = Path(db.db_path).parent
-        from tools.bot_live_delivery import deliver_to_live_owner, find_canonical_live_owner
+        from bots.live_delivery import deliver_to_live_owner, find_canonical_live_owner
 
         def _admit() -> Optional[dict[str, Any]]:
             try:
@@ -3781,7 +3781,7 @@ class APIServerAdapter(OpenAICompatRoutesMixin, BasePlatformAdapter):
         ``keepalive`` (async) is called every SSE keepalive interval so a streaming caller's proxy
         keeps the socket."""
         from gateway.platforms.api_server_bot_chat import await_live_delivery
-        from tools.bot_mode_dm import _LIVE_WAIT_SECONDS
+        from bots.dm_delivery import _LIVE_WAIT_SECONDS
         deadline = time.monotonic() + _LIVE_WAIT_SECONDS
         while record["status"] in ("queued", "claimed"):
             remaining = deadline - time.monotonic()
@@ -3835,7 +3835,7 @@ class APIServerAdapter(OpenAICompatRoutesMixin, BasePlatformAdapter):
     async def _handle_session_chat(self, request: web.Request) -> web.Response:
         """POST /api/sessions/{session_id}/chat — one synchronous agent turn (plus the delivery lanes'
         one bounded re-run of a transient failure; ``hermes peer dm`` is the client)."""
-        from tools.bot_failure_reasons import RETRY_NONE, result_retry_action
+        from bots.failure_reasons import RETRY_NONE, result_retry_action
         # A peer delivery is an ACCEPTANCE, not agent work (t_376b3fbd). The two delivery
         # headers are therefore read BEFORE the cap: a saturated gateway still writes the
         # durable, idempotent queue record and answers with its receipt, because refusing a
@@ -4579,8 +4579,8 @@ class APIServerAdapter(OpenAICompatRoutesMixin, BasePlatformAdapter):
                     if approval_notify_callback is not None and approval_session_key:
                         # Same machinery as /v1/runs (_run_agent_sync): the contextvar scopes
                         # this turn's approvals to the key the resolve endpoint looks up.
-                        from tools.approval import register_gateway_notify
-                        from tools.approval_context import set_current_session_key
+                        from approval.gate import register_gateway_notify
+                        from approval.context import set_current_session_key
                         approval_token = set_current_session_key(approval_session_key)
                         register_gateway_notify(approval_session_key, approval_notify_callback)
                     try:
@@ -4588,7 +4588,7 @@ class APIServerAdapter(OpenAICompatRoutesMixin, BasePlatformAdapter):
                             result = agent.run_conversation(**conversation_kwargs)
                     finally:
                         if approval_token is not None:
-                            from tools.approval_context import reset_current_session_key
+                            from approval.context import reset_current_session_key
                             _api_runs._unregister_approval_notify(approval_session_key)
                             with suppress(Exception):
                                 reset_current_session_key(approval_token)

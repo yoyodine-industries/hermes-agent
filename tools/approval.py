@@ -22,12 +22,7 @@ from typing import Any, Iterable, Optional
 from utils import env_var_enabled, is_truthy_value
 from agent.i18n import t
 from tools import approval_context
-from tools.approval_context import (
-    _get_session_platform, _is_cron_approval_context,
-    _is_gateway_approval_context, _is_interactive_cli, _is_single_query_approval_context,
-    _is_unattended_platform_approval_context, _resolve_cli_approval_callback, _should_fall_through_to_cli_approval,
-    get_current_session_key,
-)
+from approval.context import _get_session_platform, _is_cron_approval_context, _is_gateway_approval_context, _is_interactive_cli, _is_single_query_approval_context, _is_unattended_platform_approval_context, _resolve_cli_approval_callback, _should_fall_through_to_cli_approval, get_current_session_key
 from tools.approval_detection import (
     _SCAN_INCOMPLETE_DESCRIPTION, _approval_key_aliases, _check_sudo_stdin_guard, detect_content_rule_keys,
     detect_dangerous_command, detect_hardline_command, hardline_scan_incomplete, SMART_MANUAL_ONLY_DESCRIPTIONS,
@@ -38,7 +33,7 @@ from tools.approval_floors import (
 )
 from tools.approval_gateway_wait import _await_gateway_decision
 from tools.approval_provenance import allowlisted_result, preapproved_result
-from tools.approval_prompt import _present_with_selected_transport, _transport_choice, prompt_dangerous_approval
+from approval.prompt import _present_with_selected_transport, _transport_choice, prompt_dangerous_approval
 from tools.approval_smart import _smart_verdict
 
 logger = logging.getLogger(__name__)
@@ -634,7 +629,7 @@ _USER_SUMMARY_NOUNS = frozenset({"command", "code", "action"})
 
 
 def _user_summary(outcome: str, noun: str = "command") -> str:
-    from tools.approval_context import _get_approval_timeout, format_approval_window
+    from approval.context import _get_approval_timeout, format_approval_window
     window = format_approval_window(_get_approval_timeout())
     key = f"approval.summary.{outcome}" if outcome in _USER_SUMMARY_OUTCOMES else "approval.summary.default"
     noun_text = t(f"approval.noun.{noun}") if noun in _USER_SUMMARY_NOUNS else noun

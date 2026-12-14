@@ -14,7 +14,7 @@ import sys
 import pytest
 
 from tools import workflow_departure as wd
-from tools.process_registry import ProcessRegistry, ProcessSession, _CHECKPOINT_FIELDS
+from terminal_backends.process_registry import ProcessRegistry, ProcessSession, _CHECKPOINT_FIELDS
 
 
 # ---------------------------------------------------------------- detection / gate

@@ -1,6 +1,6 @@
 """Dangerous-command detection: normalization, tokenizing, and pattern tables.
 
-Pure command classification for :mod:`tools.approval` — no approval state, config reads, or
+Pure command classification for :mod:`approval.gate` — no approval state, config reads, or
 prompting live here.
 """
 
@@ -14,28 +14,28 @@ import tempfile
 import unicodedata
 
 from agent.file_safety import SHELL_RC_FILES
-from tools import approval_parser_budget as _parser_budget
-from tools.approval_parser_budget import _scan_backtick_end, _scan_dollar_paren_end, _scan_shell
-from tools.approval_ansi_c import _is_shell_comment_start, expand_ansi_c_quotes
-from tools.approval_git_options import (_GIT, _GIT_PUSH, _GIT_PUSH_ARGS, _git_push_args_with,
-                                        _join_escaped_word_chars)
-from tools.approval_config_set import _HERMES_CONFIG_SET_APPROVAL_POLICY
-from tools.approval_env_split import _env_split_payload
-from tools.approval_fetch_exec import (
+from approval.detection import parser_budget as _parser_budget
+from approval.detection.parser_budget import _scan_backtick_end, _scan_dollar_paren_end, _scan_shell
+from approval.detection.ansi_c import _is_shell_comment_start, expand_ansi_c_quotes
+from approval.detection.git_options import _GIT, _GIT_PUSH, _GIT_PUSH_ARGS, _join_escaped_word_chars
+from approval.detection.config_set import _HERMES_CONFIG_SET_APPROVAL_POLICY
+from approval.detection.env_split import _env_split_payload
+from approval.detection.fetch_exec import (
     _PIPE_PATH_PREFIX_RE,
     _PIPE_WRAPPERS_RE,
     DownloadThenRunMatcher,
     heredoc_scan_sources,
 )
-from tools.approval_grep_spans import _grep_safe_detection_variant, _quoted_grep_pattern_spans  # re-exported
-from tools.approval_hermes_store import _HERMES_HOME_BARE, _HERMES_STORE_FILE, _HERMES_STORE_PATH, _HERMES_STORE_ROOT
-from tools.approval_home_fold import _rewrite_resolved_hermes_home, _rewrite_resolved_user_home
-from tools.approval_shell_tokens import _shell_tokens_with_spans
-from tools.approval_windows_hardline import whatif_preview_is_real, windows_hardline_patterns, windows_whatif_strict_patterns
-from tools.approval_applescript import OSASCRIPT_OPAQUE_DESCRIPTION, OSASCRIPT_RISKY_DESCRIPTION, classify_osascript
-from tools.approval_quoted_newlines import _mask_quoted_newlines
-from tools.approval_variation_selectors import _EMOJI_RANGE, _HIDDEN_VARIATION_SELECTOR_RE
-from tools.approval_wmic import WmicShadowDeleteMatcher
+from approval.detection.grep_spans import _grep_safe_detection_variant, _quoted_grep_pattern_spans  # re-exported
+from approval.detection.hermes_store import _HERMES_HOME_BARE, _HERMES_STORE_FILE, _HERMES_STORE_PATH, _HERMES_STORE_ROOT
+from approval.detection.home_fold import _rewrite_resolved_hermes_home, _rewrite_resolved_user_home
+from approval.detection.shell_tokens import _shell_tokens_with_spans
+from approval.detection.windows_hardline import whatif_preview_is_real, windows_hardline_patterns, windows_whatif_strict_patterns
+from approval.detection.applescript import OSASCRIPT_OPAQUE_DESCRIPTION, OSASCRIPT_RISKY_DESCRIPTION, classify_osascript
+from approval.detection.quoted_args import unquoted_word_variant
+from approval.detection.quoted_newlines import _mask_quoted_newlines
+from approval.detection.variation_selectors import _EMOJI_RANGE, _HIDDEN_VARIATION_SELECTOR_RE
+from approval.detection.wmic import WmicShadowDeleteMatcher
 
 
 # Sensitive write targets, matched via ~ / $HOME / $HERMES_HOME spellings. The resolved absolute
@@ -134,7 +134,7 @@ _CMDPOS = (
     r'(?:^|\n(?![^\S\n]*+\n)|`|\$\()' r'\s*+'  # start position, optional whitespace
     r'(?:sudo\s++(?:-[^\s]++\s++)*+)?' r'(?:env\s++(?:\w+=\S*+\s++)*+)?'  # optional sudo with flags, env VAR=VAL pairs
     r'(?:(?:exec|nohup|setsid|time)\s++)*+' r'\s*+'  # optional wrapper commands
-    + _MULTI_CALL_PREFIX  # other wrappers (nice, timeout, command ...) are peeled by tools.approval_wrappers
+    + _MULTI_CALL_PREFIX  # other wrappers (nice, timeout, command ...) are peeled by approval.detection.wrappers
     + _CMD_PATH
 )
 
@@ -213,7 +213,7 @@ HARDLINE_PATTERNS = [
     (_CMDPOS + r'kill\s+(-[^\s]+\s+)*-1\b', "kill all processes"),
     (_CMDPOS + r'(shutdown|reboot|halt|poweroff)\b(?!-|\.(?!exe\b))', "system shutdown/reboot"),
     (_CMDPOS + r'init\s+[06]\b', "init 0/6 (shutdown/reboot)"),
-    (_CMDPOS + r'systemctl\s+' + _GLOBAL_FLAGS + r'(poweroff|reboot|halt|kexec)\b', "systemctl poweroff/reboot"),
+    (_CMDPOS + r'systemctl\s+(poweroff|reboot|halt|kexec)\b', "systemctl poweroff/reboot"),
     (_CMDPOS + r'telinit\s+[06]\b', "telinit 0/6 (shutdown/reboot)"),
     *windows_hardline_patterns(_CMDPOS),
 ]
@@ -355,18 +355,12 @@ def _mask_quoted_prose(command: str) -> str:
     )
 
 
-# ---- Sudo stdin guard: without SUDO_PASSWORD configured, an explicit "sudo -S" is the LLM piping
-# a guessed password via stdin (brute-force vector). Unconditional block.
-_SUDO_STDIN_RE = re.compile(r'(?:^|[;&|`\n]|&&|\|\||\$\()\s*sudo\s+-S\b', re.IGNORECASE)
-
-
 def _check_sudo_stdin_guard(command: str) -> tuple:
-    """Detect ``sudo -S`` without configured SUDO_PASSWORD -> (is_blocked, description). When
-    SUDO_PASSWORD is set, ``_transform_sudo_command`` injects ``-S`` itself, so this guard only
-    fires when the LLM wrote it explicitly."""
-    if "SUDO_PASSWORD" not in os.environ and _SUDO_STDIN_RE.search(_normalize_command_for_detection(command).lower()):
-        return (True, "sudo password guessing via stdin (sudo -S)")
-    return (False, None)
+    """Detect sudo reading a password from stdin without SUDO_PASSWORD configured -> (is_blocked,
+    description); see :mod:`approval.detection.sudo_stdin`."""
+    from approval.detection.sudo_stdin import check_sudo_stdin_guard  # health: allow PLC0415 -- the guard module builds on this module's shell parser and the gate imports the guard from here
+
+    return check_sudo_stdin_guard(command)
 
 
 def detect_hardline_command(command: str) -> tuple:
@@ -419,12 +413,40 @@ def _hardline_fallback(command: str) -> str | None:
 
 
 def hardline_scan_incomplete(command: str) -> bool:
-    """True when the hardline scan of *command* ran out of budget before reading all of it."""
+    """True when the hardline scan of *command* ran out of budget before reading all of it, or when
+    the command may expand text as a prompt string (:func:`_may_expand_prompt_string`)."""
     complete = _parser_budget.recorded_scan(command)
     if complete is None:
         detect_hardline_command(command)
         complete = _parser_budget.recorded_scan(command)
-    return complete is False
+    return complete is False or _may_expand_prompt_string(command)
+
+
+# Bash expands `${name@P}` and, under `set -x`, PS4 as prompt strings: prompt escapes are decoded
+# (`\140` is a backtick) and, with `promptvars` on (the default), command substitution then runs, so
+# a value that reads as data (`a='\140touch marker\140'`) executes when expanded. The other
+# @-transforms (Q K k A a E u U L) do not prompt-expand: they produce a word that is not re-parsed —
+# no more hidden than a plain `$name`.
+_QUOTE_CHARS = str.maketrans("", "", "'\"\\")
+
+
+def _may_expand_prompt_string(command: str) -> bool:
+    """Whether *command* contains ``@P}`` or names PS4, wherever it appears.
+
+    Bash only accepts the operator as a literal ``@P}`` (modulo backslash-newline), so the text test
+    is exact for what runs, but where it runs is not judged: heredoc bodies, ANSI-C quoting, quotes
+    inside ``$(…)`` and carriers such as ``xargs bash -c`` or ``trap`` make a quote or comment walk
+    disagree with bash. A quoted or commented mention is flagged too. PS4 is matched as a substring
+    with quotes and backslashes removed (``export P"S4"=…`` assigns it), with no name boundary: an
+    option cluster can carry the name (``printf -vPS4``), so ``GPS4`` or ``$PS40`` prompt too. Both
+    checks also run on the ``$'…'``-decoded text, as the hardline floor reads it: a shell started
+    with ``bash -c $'${a@\\x50}'`` reads the decoded operator. Both are linear in the length."""
+    return any(_names_prompt_expansion(text) for text in (command, expand_ansi_c_quotes(command)))
+
+
+def _names_prompt_expansion(command: str) -> bool:
+    text = command.replace("\\\n", "")  # bash joins backslash-newline before it reads `${`
+    return "@P}" in text or "PS4" in text.translate(_QUOTE_CHARS)
 
 
 def _detect_hardline_command(command: str) -> tuple:
@@ -439,7 +461,7 @@ def _detect_hardline_command(command: str) -> tuple:
     for source in heredoc_scan_sources(command, _SHELL_NAMES_RE, floors=True):
         if _grep_safe_detection_variant(_mask_quoted_newlines(expand_ansi_c_quotes(source)))[1]:
             return (True, _MALFORMED_EXEC_DESCRIPTION)
-    from tools.approval_wrappers import hardline_detection_variants
+    from approval.detection.wrappers import hardline_detection_variants
 
     # The -WhatIf preview exemption holds only when every guarded statement previews on its own (judged on the raw
     # command: masking a quoted newline joins statements); otherwise those rules apply without it.
@@ -466,13 +488,6 @@ def _detect_hardline_command(command: str) -> tuple:
 
 
 # ---- Dangerous command patterns -----------------------------------------------------------
-# A git push DESTINATION — or the ref a lease is held against — that is main/master, in any
-# spelling git accepts: bare, `+name` (forced refspec), `refs/heads/name`, `src:name`,
-# `HEAD:name`, `"name"`. The separator class is what keeps path-adjacent text out (`feature/main`
-# is not `main`), and the trailing lookahead keeps near-misses (`main-ref`, `main/x`, `main~1`)
-# out — the block must land on the default branch, not on any name that merely starts with it.
-_PUSH_MAIN_REF = r'''[:+\s"'](?:refs/heads/)?(?:main|master)(?![\w./^~-])'''
-
 # PowerShell accepts any unambiguous parameter prefix (``-r`` is ``-Recurse``, ``-fo`` is
 # ``-Force``), so spelling the switches out in full misses ``ri -r -fo``. On Remove-Item and
 # Remove-ItemProperty ``-f`` alone is ambiguous with ``-Filter`` and refuses to run; on
@@ -569,7 +584,7 @@ DANGEROUS_PATTERNS = [
     # Backup/recovery destruction — classic ransomware prep.
     (r'\bvssadmin\b[^\n]*\bdelete\s+shadows\b', "delete volume shadow copies (vssadmin)"),
     # WMIC twin of the vssadmin rule — same shadow-copy destruction, older spelling. Not compiled:
-    # DANGEROUS_PATTERNS_COMPILED swaps in WmicShadowDeleteMatcher (tools/approval_wmic.py), which checks each
+    # DANGEROUS_PATTERNS_COMPILED swaps in WmicShadowDeleteMatcher (approval/detection/wmic.py), which checks each
     # command-position word (wrappers, full paths, cmd /c, pwsh) instead of an unanchored regex over the whole line.
     (r'wmic shadowcopy delete', _WMIC_SHADOW_DELETE_DESCRIPTION),
     (r'\bwbadmin\b[^\n]*\bdelete\b', "delete backups (wbadmin)"),
@@ -616,7 +631,7 @@ DANGEROUS_PATTERNS = [
      "SQL DELETE without WHERE"),
     (r'\bTRUNCATE\s+(TABLE)?\s*\w', "SQL TRUNCATE"),
     (rf'>\s*{_SYSTEM_CONFIG_PATH}', "overwrite system config"),
-    (rf'\bsystemctl\s+{_GLOBAL_FLAGS}(stop|restart|disable|mask)\b', "stop/restart system service"),
+    (r'\bsystemctl\s+(-[^\s]+\s+)*(stop|restart|disable|mask)\b', "stop/restart system service"),
     (r'\bkill\s+-9\s+-1\b', "kill all processes"),
     (r'\bpkill\s+-9\b', "force kill processes"),
     # killall with SIGKILL (-9 / -KILL / -s KILL / -SIGKILL) and `killall -r <regex>` broad sweeps
@@ -635,7 +650,7 @@ DANGEROUS_PATTERNS = [
     # eval/source/. $(curl ...) — equivalent to piping remote content to a shell.
     (r'(?:\beval\b|\bsource\b|\.)\s*["\']?(?:\$\(\s*|`\s*)(?:curl|wget)\b', "execute remote content via command substitution"),
     # Not compiled: DANGEROUS_PATTERNS_COMPILED swaps in DownloadThenRunMatcher (linear two-step
-    # match, tools/approval_fetch_exec.py); the string only feeds the legacy approval-key alias.
+    # match, approval/detection/fetch_exec.py); the string only feeds the legacy approval-key alias.
     (r'\b(?:curl|wget)\b.*(?:\s-[a-z]*o|--output|>).*(?:;|&&|\|\||\n)',
      _DOWNLOAD_THEN_RUN_DESCRIPTION),
     # Reverse shells (parity with Skills Guard's network rows). Not compiled: DANGEROUS_PATTERNS_COMPILED swaps in
@@ -726,8 +741,6 @@ DANGEROUS_PATTERNS = [
     # Removing a container or volume is strictly more destructive than stopping it, and the canonical
     # `container` spelling and the prunes (every stopped container, unused volume/image data) are the same
     # verbs (#132483). `docker image rm`/`rmi`/`network rm` stay ungated: a pull or a recreate restores them.
-    # Descriptions must name a word `hermes approvals suggest` treats as destructive (`rm`, `delete`), or
-    # it offers the class for the permanent allowlist.
     (r'\b(?:docker|podman)\s+' + _GLOBAL_FLAGS + r'(?:rm|container\s+(?:rm|remove))\b', "docker/podman rm (container destruction)"),
     (r'\bdocker(?:-compose|\s+compose)\s+' + _GLOBAL_FLAGS + r'rm\b', "docker compose rm (container destruction)"),
     (r'\b(?:docker|podman)\s+' + _GLOBAL_FLAGS + r'volume\s+(?:rm|remove|prune)\b', "docker/podman volume rm/prune (volume data destruction)"),
@@ -811,29 +824,6 @@ DANGEROUS_PATTERNS = [
     # --ha, --har): --hard is the only reset mode starting with "h", and `--help` is special-cased
     # by git before mode resolution.
     (rf'{_GIT}reset\s+--h(?:a(?:r(?:d)?)?)?\b', "git reset --hard (destroys uncommitted changes)"),
-    # `git push --force-with-lease` is ONE verb with TWO verdicts, and it is NOT the bare
-    # `--force` class: it refuses to overwrite a remote tip that moved since the lease was
-    # taken, so it can be consented to on its own (``command_allowlist`` holds the pattern key,
-    # see ``tools/approval.py::_is_permanently_approved``). ORDER IS THE MECHANISM — this function
-    # returns the FIRST matching pattern — so the scope guards come first and keep the BARE key
-    # for everything outside the authorized shape: a leased push whose destination (or lease ref)
-    # is main/master, and the bulk `--all` / `--mirror` / `-a` forms, which are never "the
-    # caller's own branch". `_git_push_args_with` keeps each token inside the PUSH's own command
-    # segment (quotes are atoms inside _GIT_PUSH_ARGS) so an unrelated later command cannot
-    # contaminate the verdict, and scans for each token with its own linear lookahead. The token
-    # pair is a conjunction, not a sequence: both orders carried the same key and verdict. An
-    # ABBREVIATED spelling
-    # (`--force-with-leas`, which git resolves) does not match the lease pattern below and falls
-    # through to the bare key: it fails CLOSED.
-    (_GIT_PUSH + _git_push_args_with('--force-with-lease', _PUSH_MAIN_REF),
-     "git force push (rewrites remote history)"),
-    (_GIT_PUSH + _git_push_args_with('--force-with-lease', r'(?:\s)(?:--(?:mirror|all)|-a)\b'),
-     "git force push (rewrites remote history)"),
-    # The lease-checked form itself, with its OWN key so a profile can pre-approve exactly this
-    # verb and nothing wider. Covers `--force-with-lease` and `--force-with-lease=<ref>` (`\b`
-    # sits between the flag name and `=`).
-    (_GIT_PUSH + _git_push_args_with(r'--force-with-lease\b'),
-     "git push --force-with-lease (lease-checked force push)"),
     # Git force push. The flag search is bounded to the PUSH's own command segment, so a LATER
     # command's `-f` (grep -f, pkill -f) no longer trips the force-push prompt on a plain push.
     # The short form takes git's combined spelling (`-qf`), and the `+refspec` force spelling is a
@@ -969,7 +959,7 @@ def _approval_key_aliases(pattern_key: str) -> set[str]:
 def _normalize_command_for_detection(command: str) -> str:
     """Normalize a command before pattern matching so ANSI escapes, null bytes, Unicode fullwidth
     forms, and shell splicing tricks cannot bypass detection."""
-    from tools.ansi_strip import strip_ansi
+    from utils.text import strip_ansi
     # Decode $'...' first: the escape strip below would turn $'\x72\x6d' into $'x72x6d', and the
     # home fold must see the decoded absolute path.
     command = expand_ansi_c_quotes(command)
@@ -1028,7 +1018,7 @@ _COMMAND_WRAPPER_NON_EXECUTING_OPTIONS = {
 }
 
 _COMMAND_WRAPPER_POSITIONAL_ARGS = {"chroot": 1, "chrt": 1, "taskset": 1, "timeout": 1}
-_SHELL_COMMAND_TRANSITIONS = {"if", "then", "else", "elif", "do", "while", "until", "!"}
+_SHELL_COMMAND_TRANSITIONS = {"if", "then", "else", "elif", "do", "while", "until", "!", "coproc"}
 _SHELL_REDIRECTION_RE = re.compile(r"(?:[0-9]+)?(?:>>|<<|<>|>&|<&|>\||[<>])")
 
 _INTERPRETER_NAME_RES = tuple((family, re.compile(pattern)) for family, pattern in (
@@ -1211,29 +1201,39 @@ def _interpreter_exec_flag(family: str, args: list[str]) -> str | None:
 
 def _bash_exec_payload(args: list[str]) -> tuple[bool, str | None]:
     """Return whether Bash ``-c`` occurs and the command string it owns.
-    Bash's O/o options consume the following argument even when they precede a later ``-c`` or
-    share its short-option bundle; the two startup-file long options own their next token.
-    Parsing those first prevents both missed payloads and false ``-c`` hits."""
+
+    ``-c`` is an invocation flag, not an option that immediately consumes the
+    next word. Shells keep parsing invocation options after it: in
+    ``sh -c -x cmd`` and ``bash -c -o nounset cmd``, ``cmd`` is the command
+    string. Parse the complete option prefix, including option operands and
+    ``--``, before selecting the first non-option word as the payload.
+    """
     index = 0
+    found_c = False
     while index < len(args):
         token = args[index]
-        if token == "--" or not token.startswith(("-", "+")):
+        if token == "--":
+            index += 1
+            break
+        if not token.startswith(("-", "+")):
             break
         if token in _BASH_OPTIONS_WITH_ARG:
             index += 2
             continue
-        chars = token[1:]
-        # Bash option letters are case-sensitive; restricting to the documented alphabet
-        # preserves invalid controls such as `-Wc`.
-        if token.startswith("--") or not set(chars) <= _BASH_SHORT_OPTION_LETTERS:
+        if token.startswith("--"):
             index += 1
             continue
-        consumed_option_arg = int("O" in chars or "o" in chars)
-        if "c" in chars:
-            payload_index = index + 1 + consumed_option_arg
-            return True, (args[payload_index] if payload_index < len(args) else None)
-        index += 1 + consumed_option_arg
-    return False, None
+        chars = token[1:]
+        # Bash option letters are case-sensitive. Restricting this to its
+        # documented alphabet preserves invalid controls such as `-Wc`.
+        if not set(chars) <= _BASH_SHORT_OPTION_LETTERS:
+            index += 1
+            continue
+        found_c = found_c or "c" in chars  # `+c` is the command-string flag too
+        consumed_option_arg = "O" in chars or "o" in chars
+        index += 1 + int(consumed_option_arg)
+    payload = args[index] if found_c and index < len(args) else None
+    return found_c, payload
 
 
 def _read_tool_exec_flag(tool: str, args: list[str]) -> tuple[str, str] | None:
@@ -1401,7 +1401,7 @@ def _replace_simple_command_substitutions(word: str) -> str:
         opener = 2 if word.startswith("$(", i) else 1 if word[i] == "`" else 0
         end = (_scan_dollar_paren_end if opener == 2 else _scan_backtick_end)(word, i) if opener else None
         replacement = _literal_command_substitution_output(word[i + opener:end - 1]) if end is not None else None
-        if replacement is None:
+        if replacement is None or end is None:
             replacement, end = word[i], i + 1
         chars.append(replacement)
         i = end
@@ -1501,7 +1501,7 @@ def _mark_command_starts(command: str, marker: str = "\n", skip=()) -> str:
 
 def _iter_shell_command_word_spans(command: str):
     """Yield command-position words that may be executable names."""
-    from tools.approval_wrappers import _is_query_option
+    from approval.detection.wrappers import _is_query_option
     for pos in _iter_shell_command_starts(command):
         wrapper, positionals = None, 0
         options, skip_arg = True, False
@@ -1562,67 +1562,6 @@ def _shell_command_segment(command: str, start: int) -> str:
     return command[start:end].strip()
 
 
-def _dequoted_escape(char: str, quote: str | None) -> str:
-    """What a backslash escape leaves after shell quote removal."""
-    if char == "\n":
-        return ""
-    return char if quote is None or char in '$`"\\' else "\\" + char
-
-
-def _deny_command_variants(command: str):
-    """Add executable projections without reparsing normalized argument data.
-
-    Whole-input matching is retained for existing globs. New projections parse
-    the original quote state, preserve path-specific rules, and fold only the
-    executable basename (never arbitrary argument paths).
-    """
-    yield from _command_detection_variants(command, floors=True)
-    # Heredoc bodies are masked first, then ANSI-C expanded: `$'...'` inside a body is literal data.
-    pending = list(dict.fromkeys(
-        expand_ansi_c_quotes(source) for source in heredoc_scan_sources(command, _SHELL_NAMES_RE, floors=True)))
-    seen = set()
-    while pending:
-        source = pending.pop()
-        if source in seen:
-            continue
-        seen.add(source)
-        for start, end, word in _iter_shell_command_word_spans(source):
-            segment = _shell_command_segment(source, start)
-            executable = _deobfuscate_shell_word_for_detection(word)
-            tail = segment[end - start:]
-            # Collapse only unquoted inter-word whitespace; quoted prose is data.
-            parts, bare = [], []
-            for kind, i, j, quote in _scan_shell(tail):
-                if kind == "char" and quote is None and tail[i].isspace():
-                    if not parts or parts[-1] != " ":
-                        parts.append(" ")
-                        bare.append(" ")
-                else:
-                    parts.append(tail[i:j])
-                    # Quote removal as the shell performs it, so `git "status"` meets a `git status` rule.
-                    if kind == "esc":
-                        bare.append(_dequoted_escape(tail[i + 1], quote))
-                    elif kind != "quote":
-                        bare.append(tail[i:j])
-            tail = "".join(parts)
-            for name in dict.fromkeys((executable, os.path.basename(executable))):
-                candidate = name + tail
-                yield candidate
-                yield name + "".join(bare)
-                # Apply the existing text matching semantics only AFTER locating
-                # executable positions; never parse its rewritten quotes again.
-                yield _normalize_command_for_detection(candidate)
-            if os.path.basename(executable) == "env":
-                tokens = _shell_segment_tokens(segment, 0)
-                if tokens:
-                    payload = _env_split_payload(tokens)
-                    if payload:
-                        pending.append(payload)
-        for _, payload in _execution_flag_findings(source):
-            if payload:
-                pending.append(payload)
-
-
 def _command_detection_variants(
         command: str, eval_depth: int = 0, capped: list[str] | None = None, *, floors: bool = False):
     """Variants of the command with provably inert heredoc bodies dropped (#140704).
@@ -1644,7 +1583,7 @@ def _command_detection_variants(
 
 def _single_command_detection_variants(
         command: str, eval_depth: int = 0, capped: list[str] | None = None, *, floors: bool = False):
-    from tools.approval_wrappers import literal_heredoc_bodies
+    from approval.detection.wrappers import literal_heredoc_bodies
     # Mask quoted newlines BEFORE normalization: normalization strips escapes (\" -> ") and ""
     # pairs, corrupting quote tracking (`echo "a\""` becomes an unterminated quote) so masking
     # afterwards could swallow a REAL unquoted newline separator. The raw command carries faithful quote state
@@ -1723,6 +1662,7 @@ def _single_command_detection_variants(
     joined = _join_escaped_word_chars(command)
     if joined != command and fresh(variant := _normalize_command_for_detection(_mask_quoted_newlines(joined))):
         yield variant
+    yield from filter(fresh, [unquoted_word_variant(command, _iter_shell_command_word_spans, _normalize_command_for_detection, _mark_command_starts)])  # rm '-rf' X (#131539)
     # Quoting/escaping can spell an executable in pieces (r\m, r''m). Keep that deobfuscation scoped
     # to command words so arguments don't false-positive.
     # One variant with EVERY command word deobfuscated, not one full-length variant per word: a heredoc

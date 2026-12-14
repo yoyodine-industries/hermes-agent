@@ -130,7 +130,7 @@ def _send(adapter, **kwargs):
 def _hold_turn_lock(home, profile="default"):
     """Hold the target profile's turn lock, which is what makes a target BUSY."""
     from tools.bot_mode_probe import _hermes_root
-    from tools.bot_relay import acquire_turn_lock
+    from bots.relay import acquire_turn_lock
 
     return acquire_turn_lock(_hermes_root(home), profile, timeout_seconds=0)
 

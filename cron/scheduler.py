@@ -2184,7 +2184,7 @@ def _final_response_from_result(result: dict, job_id: str, job_name: str, AIAgen
         # Render every persistence-cause variant or cause-refined text slips through.
         _explainer_variants = []
         try:
-            from hermes_state_errors import PERSISTENCE_ERROR_CAUSES as _causes
+            from persistence.core.errors import PERSISTENCE_ERROR_CAUSES as _causes
         except Exception:
             _causes = ("locked", "disk", "unknown")
         # The finalizer fills the model name into the explainer; render with the same name (and
@@ -3735,11 +3735,7 @@ def _launch_external_cron_worker(job: dict) -> bool:
     from agent.secret_scope import is_multiplex_active
     from cron.scheduler_provider import routed_profile_fire
     from tools.environments.local import build_subprocess_env, strip_launch_profile_env
-    from tools.process_registry import (
-        restart_safe_gateway_child_argv,
-        scoped_spawn_lost_user_bus,
-        systemd_user_bus_env,
-    )
+    from terminal_backends.process_registry import restart_safe_gateway_child_argv, scoped_spawn_lost_user_bus, systemd_user_bus_env
 
     # A fire routed to another profile is multiplexed at this handoff even when the process flag is
     # off (the desktop ticker is not a multiplexer): the payload says so, and the worker env is built

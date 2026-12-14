@@ -21,7 +21,7 @@ import asyncio
 import logging
 import os
 
-from hermes_state_dbfile import HEADER_PROBE_IDLE_SECONDS
+from persistence.sqlite._state.dbfile import HEADER_PROBE_IDLE_SECONDS
 
 _log = logging.getLogger(__name__)
 

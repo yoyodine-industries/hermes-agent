@@ -202,7 +202,7 @@ class TestSafeRootDenialMessageIntegration:
     @pytest.fixture
     def ops(self, tmp_path: Path):
         from tools.environments.local import LocalEnvironment
-        from tools.file_operations import ShellFileOperations
+        from tools.builtin.files.operations import ShellFileOperations
         env = LocalEnvironment(cwd=str(tmp_path))
         return ShellFileOperations(env, cwd=str(tmp_path))
 
@@ -289,7 +289,7 @@ class TestAtomicWrite:
     @pytest.fixture
     def ops(self, tmp_path: Path):
         from tools.environments.local import LocalEnvironment
-        from tools.file_operations import ShellFileOperations
+        from tools.builtin.files.operations import ShellFileOperations
         env = LocalEnvironment(cwd=str(tmp_path))
         return ShellFileOperations(env, cwd=str(tmp_path))
 
@@ -336,7 +336,7 @@ class TestBomHandling:
     @pytest.fixture
     def ops(self, tmp_path: Path):
         from tools.environments.local import LocalEnvironment
-        from tools.file_operations import ShellFileOperations
+        from tools.builtin.files.operations import ShellFileOperations
         env = LocalEnvironment(cwd=str(tmp_path))
         return ShellFileOperations(env, cwd=str(tmp_path))
 
@@ -446,7 +446,7 @@ class TestBomHandling:
         # never reach the decode. "TERM" is four base64 characters: unfenced it decodes to b"LDL" and
         # lands at the head of the file. Remote backends announce things on connect, so the local
         # native fast path is off here and the base64 transport is what runs.
-        from tools.file_operations import ShellFileOperations
+        from tools.builtin.files.operations import ShellFileOperations
         monkeypatch.setenv("HERMES_NATIVE_FILE_READ", "0")
 
         target = tmp_path / "conf.txt"
@@ -463,7 +463,7 @@ class TestBomHandling:
         # in front of the byte-exact read, so backend noise joined onto its base64 decides whether a
         # file is editable at all and what a refusal reports about it. The sample must be the file's
         # own leading bytes, not the backend's banner decoded into them.
-        from tools.file_operations import ShellFileOperations
+        from tools.builtin.files.operations import ShellFileOperations
         monkeypatch.setenv("HERMES_NATIVE_FILE_READ", "0")
 
         target = tmp_path / "head.bin"
@@ -491,7 +491,7 @@ class TestBomHandling:
     def test_byte_exact_read_falls_back_to_hex_without_base64(self, tmp_path: Path, monkeypatch):
         # base64 is not on every backend. The sample path already degrades when it is missing
         # (_detect_binary), so the byte-exact read must too, and byte-exactly.
-        from tools.file_operations import ShellFileOperations
+        from tools.builtin.files.operations import ShellFileOperations
         monkeypatch.setenv("HERMES_NATIVE_FILE_READ", "0")
         target = tmp_path / "conf.txt"
         original = b"HEADER\nVERSION=1\n"
@@ -507,7 +507,7 @@ class TestBomHandling:
         # `Add File` uses read_file_raw's error as its existence check. A backend with no byte
         # transport at all makes that read FAIL, which must not read as "the path is free" —
         # that writes the Add payload over the file the check exists to protect.
-        from tools.file_operations import ShellFileOperations
+        from tools.builtin.files.operations import ShellFileOperations
         monkeypatch.setenv("HERMES_NATIVE_FILE_READ", "0")
         target = tmp_path / "KEEP.txt"
         precious = b"KEEP ME\n"
@@ -524,7 +524,7 @@ class TestBomHandling:
             self, tmp_path: Path, monkeypatch):
         # Validation must keep "the read failed" apart from "the path is absent" for a Move
         # destination too, and the apply must re-check it before `mv` replaces whatever is there.
-        from tools.file_operations import ShellFileOperations
+        from tools.builtin.files.operations import ShellFileOperations
         monkeypatch.setenv("HERMES_NATIVE_FILE_READ", "0")
         dst = tmp_path / "dst.txt"
         dst.write_bytes(b"PRECIOUS DESTINATION\n")
@@ -545,7 +545,7 @@ class TestBomHandling:
         # The fence drops noise around the read, not noise printed WHILE it runs: a BASH_ENV DEBUG
         # hook firing for the transport command alone puts text inside the payload that still
         # decodes ("TERM" is b"LDL"; "4c 44" is hex). Such a read must fail, and no edit may write.
-        from tools.file_operations import ShellFileOperations
+        from tools.builtin.files.operations import ShellFileOperations
         monkeypatch.setenv("HERMES_NATIVE_FILE_READ", "0")
         hook = tmp_path / "hook.sh"
         hook.write_text(f"trap '[[ $BASH_COMMAND == {transport}* ]] && echo \"{noise}\"' DEBUG\n")
@@ -584,7 +584,7 @@ class TestBomHandling:
         # to take a FIFO; the native path must hand it over instead of opening it. Stubbing the
         # shell read keeps this about the native branch: if it opens the FIFO the test hangs.
         import signal
-        from tools.file_operations import ExecuteResult, ShellFileOperations
+        from tools.builtin.files.operations import ExecuteResult, ShellFileOperations
         from tools.environments.local import LocalEnvironment
         fifo = tmp_path / "pipe"
         os.mkfifo(fifo)  # no writer: a blocking open never returns
@@ -608,7 +608,7 @@ class TestBomHandling:
         # A user rc / BASH_ENV with `set -x` must not break byte-exact reads, or every edit fails
         # its read. (The post-write sha256 check under noisy stdout is a separate issue.)
         import shutil
-        from tools.file_operations import ShellFileOperations
+        from tools.builtin.files.operations import ShellFileOperations
         from tools.environments.local import LocalEnvironment
         if not shutil.which("bash"):
             pytest.skip("bash not installed")
@@ -711,7 +711,7 @@ class TestProtectedInstructionFiles:
 
     def test_prompts_even_under_yolo(self, tmp_path, approvals, monkeypatch):
         """The whole point: auto-approve/yolo must NOT bypass this gate."""
-        import tools.approval as A
+        import approval.gate as A
         monkeypatch.setattr(A, "_YOLO_MODE_FROZEN", True)
         target = tmp_path / "AGENTS.md"
         approvals["answer"] = "deny"
@@ -950,7 +950,7 @@ class TestProtectedInstructionFiles:
     # ---- gateway round-trip ----------------------------------------------
 
     def test_gateway_notify_resolve_once_allows(self, tmp_path):
-        import tools.approval as A
+        import approval.gate as A
         from tools import approval_context
         session_key = "protected-files-test-session"
         token = approval_context.set_current_session_key(session_key)
@@ -979,7 +979,7 @@ class TestProtectedInstructionFiles:
         users tapped it and got re-prompted on every write (#81887). Asserting
         the two layers together is what catches that drift.
         """
-        import tools.approval as A
+        import approval.gate as A
         from tools import approval_context
         from tui_gateway.server import _approval_request_payload
 

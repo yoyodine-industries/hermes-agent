@@ -490,7 +490,7 @@ class GatewayStatusCommandsMixin:
     async def _handle_agents_command(self, event: MessageEvent) -> str:
         """Handle /agents command - list active agents and running tasks."""
         from gateway.run import _AGENT_PENDING_SENTINEL
-        from tools.process_registry import process_registry
+        from terminal_backends.process_registry import process_registry
         from tools.process_registry_output import format_uptime_short
         now = time.time()
         current_session_key = self._session_key_for_source(event.source)
@@ -514,7 +514,7 @@ class GatewayStatusCommandsMixin:
         # Background (async) delegations — delegate_task(background=true).
         # Live per-child activity comes from the registry's progress sampler (#51690): api calls, current
         # tool, seconds since last activity.
-        from tools.async_delegation import list_async_delegations
+        from agent.subagents.background import list_async_delegations
         delegations = [d for d in _quiet_sync(list_async_delegations, [])
                        if d.get("status") in ("running", "stalling", "finalizing")]
 

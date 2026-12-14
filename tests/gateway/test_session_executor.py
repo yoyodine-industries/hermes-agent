@@ -30,7 +30,7 @@ from gateway.session_executor import (
     DEADLINE, SATURATED, SessionStoreExecutor, SessionStoreRefused, reset_for_tests,
     run_session_write,
 )
-from hermes_state_runtime import RuntimeStoreError
+from persistence.core.errors import AuthorityRefusal
 
 
 @pytest.fixture(autouse=True)

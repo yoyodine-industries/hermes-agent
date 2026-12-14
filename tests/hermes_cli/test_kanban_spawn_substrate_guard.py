@@ -343,7 +343,7 @@ def test_classifier_keeps_other_failures_on_the_card(tmp_path):
     OUTSIDE the dispatching tree all stay ``card``; only the tree's own disagreement is
     ``substrate_import``.
     """
-    from tools.process_registry import RestartSafeScopeUnavailable
+    from terminal_backends.process_registry import RestartSafeScopeUnavailable
 
     tree = _make_scratch_tree(tmp_path)
     assert kbd.classify_spawn_failure(RuntimeError("boom"), tree=tree) == "card"

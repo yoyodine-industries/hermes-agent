@@ -15,7 +15,7 @@ import json
 
 import pytest
 
-import tools.approval as A
+import approval.gate as A
 from tools import approval_prompt
 from tools import approval_context
 from tools import approval_detection

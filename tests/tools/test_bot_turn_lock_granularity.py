@@ -35,13 +35,7 @@ import pytest
 
 pytestmark = pytest.mark.platforms("posix")
 
-from tools.bot_relay import (
-    TurnBusyError,
-    acquire_delivery_turn_lock,
-    acquire_turn_lock,
-    read_turn_lock_holder,
-    turn_lock_path,
-)
+from bots.relay import TurnBusyError, acquire_delivery_turn_lock, acquire_turn_lock, read_turn_lock_holder, turn_lock_path
 
 DESKTOP = "session:7f3a-desktop"
 BOTCHAT = "session:19c4-botchat"

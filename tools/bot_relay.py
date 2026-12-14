@@ -407,7 +407,7 @@ def _settle_pre_upgrade_claim(root: Path | str, path: Path, env_id: str, label: 
     old drain's own re-offer point passes (``REOFFER_AFTER_SECONDS`` after its claim — the claim mtime
     — by which time a live delivery has posted the Desktop's timeout reply) the outcome is settled as
     ``unknown``: the waiter resolves, the envelope is never offered again, and nothing auto-resends."""
-    from tools.bot_failure_reasons import UNKNOWN
+    from bots.failure_reasons import UNKNOWN
 
     if now - path.stat().st_mtime < REOFFER_AFTER_SECONDS:
         return
@@ -436,7 +436,7 @@ def write_reply(root: Path | str, envelope_id: str, *, reply: str = "", error: s
         return path
     err, code = str(error or ""), str(reason or "")
     if not code and err:
-        from tools.bot_failure_reasons import classify_agent_error
+        from bots.failure_reasons import classify_agent_error
 
         code = classify_agent_error(err)
     _atomic_write_json(path, {"id": safe, "at": int(time.time()), "reply": str(reply or ""), "error": err, "reason": code})

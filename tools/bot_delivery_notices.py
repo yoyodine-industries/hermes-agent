@@ -82,10 +82,7 @@ def _deliver_into_live_context(
     from tools import bot_delivery_queue as q
 
     try:
-        from tools.bot_live_delivery import (
-            deliver_to_live_owner,
-            find_canonical_live_owner,
-        )
+        from bots.live_delivery import deliver_to_live_owner, find_canonical_live_owner
 
         owner = find_canonical_live_owner(Path(home))
         if owner is None:

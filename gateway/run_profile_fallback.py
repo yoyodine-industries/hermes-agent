@@ -130,7 +130,7 @@ def profile_alias_from_roster(name: str) -> Optional[str]:
     """
     try:
         from tools.bot_mode_probe import _default_home, _hermes_root
-        from tools.bot_relay import read_remote_roster
+        from bots.relay import read_remote_roster
         roster = read_remote_roster(_hermes_root(Path(_default_home())))
     except Exception:
         logger.debug("bot-relay roster unavailable while aliasing profile %r", name, exc_info=True)

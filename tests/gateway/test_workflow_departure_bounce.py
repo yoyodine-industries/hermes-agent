@@ -33,7 +33,7 @@ from gateway import workflow_runs as wfr
 from gateway.run import GatewayRunner
 from gateway.run_shutdown import GatewayShutdownMixin
 from tools import workflow_departure as wd
-from tools.process_registry import process_registry
+from terminal_backends.process_registry import process_registry
 
 LEDGER_SCHEMA = """
 CREATE TABLE runs (

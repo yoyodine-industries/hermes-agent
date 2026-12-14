@@ -685,7 +685,7 @@ def classify_spawn_failure(exc: BaseException, *, tree: Optional[Path] = None) -
     if isinstance(exc, WorktreeAnchorNotRepo):
         return SPAWN_FAILURE_WORKSPACE_NOT_REPO
     try:
-        from tools.process_registry import RestartSafeScopeUnavailable
+        from terminal_backends.process_registry import RestartSafeScopeUnavailable
     except Exception:  # pragma: no cover - a host without the module has no such refusal
         RestartSafeScopeUnavailable = ()  # type: ignore[assignment]
     if RestartSafeScopeUnavailable and isinstance(exc, RestartSafeScopeUnavailable):
@@ -8548,7 +8548,7 @@ def _restart_safe_worker_argv(task: Task, command: list[str]) -> list[str]:
     (``Type=oneshot`` dispatch timers, #113612) ``outlives_parent=True`` gets the
     worker its own scope so the unit's cgroup teardown cannot kill it.
     """
-    from tools.process_registry import restart_safe_gateway_child_argv
+    from terminal_backends.process_registry import restart_safe_gateway_child_argv
 
     if task.current_run_id is None:
         # Outside managed systemd this is harmless, but a managed dispatch must
@@ -8694,7 +8694,7 @@ def _default_spawn(task: Task, workspace: str, *, board: Optional[str] = None) -
     # cgroup before startup; otherwise restarting the service kills the worker
     # that is performing the handoff.
     cmd = _restart_safe_worker_argv(task, cmd)
-    from tools.process_registry import systemd_user_bus_env
+    from terminal_backends.process_registry import systemd_user_bus_env
     env = systemd_user_bus_env(env)
     log_f = _open_worker_log(task, board)
     try:

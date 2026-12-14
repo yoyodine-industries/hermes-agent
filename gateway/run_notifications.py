@@ -891,7 +891,7 @@ class GatewayNotificationsMixin(GatewayUpdateNotificationsMixin, GatewayNotifica
         from gateway.session_authorities import active_authority
         from gateway.session_automation import committed_route_envelope
         from gateway.session_envelope import restore_native
-        from hermes_state_runtime import RuntimeStoreError
+        from persistence.core.errors import AuthorityRefusal
         authority = active_authority(self)
         if authority is None:
             return None
@@ -989,7 +989,7 @@ class GatewayNotificationsMixin(GatewayUpdateNotificationsMixin, GatewayNotifica
             authority = active_authority(self)
             if authority is not None:
                 from gateway.session_automation import admit_process_notice
-                from hermes_state_runtime import RuntimeStoreError
+                from persistence.core.errors import AuthorityRefusal
                 try:
                     await admit_process_notice(self, authority, adapter, synth_event, evt)
                 except RuntimeStoreError as exc:
@@ -1130,7 +1130,7 @@ class GatewayNotificationsMixin(GatewayUpdateNotificationsMixin, GatewayNotifica
         """Best-effort ``drop``/``release`` of a durable completion claim."""
         fn_name, fail_msg = _DURABLE_CLAIM_OPS[kind]
         try:
-            import tools.async_delegation as _ad
+            import agent.subagents.background as _ad
             getattr(_ad, fn_name)(delegation_id, claim_id)
         except Exception:
             logger.log(logging.WARNING if kind == "complete" else logging.DEBUG, fail_msg, exc_info=True)
@@ -1194,7 +1194,7 @@ class GatewayNotificationsMixin(GatewayUpdateNotificationsMixin, GatewayNotifica
             claim.delegation_id = str(evt.get("delegation_id") or "")
             if claim.delegation_id:
                 try:
-                    from tools.async_delegation import claim_completion_delivery
+                    from agent.subagents.background import claim_completion_delivery
                     claim.claim_id = f"gateway:{id(self)}:{__import__('uuid').uuid4().hex}"
                     if not claim_completion_delivery(claim.delegation_id, claim.claim_id):
                         claim.proceed = False
@@ -1560,7 +1560,7 @@ class GatewayNotificationsMixin(GatewayUpdateNotificationsMixin, GatewayNotifica
     async def _deliver_async_delegation_group_scoped(self, group: list[dict]) -> Optional[bool]:
         from gateway.run import _format_gateway_process_notification
         from gateway.session_local_recovery import restore_completion_route
-        from tools.process_registry import process_registry as _pr
+        from terminal_backends.process_registry import process_registry as _pr
         restore_completion_route(self, str(group[0].get("session_key") or ""))
         # API delivery does not start a model turn, so there is nothing to coalesce.
         # Keep each unit's stable identity with its row across partial delivery/retry.
@@ -1600,7 +1600,7 @@ class GatewayNotificationsMixin(GatewayUpdateNotificationsMixin, GatewayNotifica
         for evt, _text in deliverable:
             if not await self._completion_delivery_ready(evt):
                 return False
-        from tools.async_delegation import claim_event_delivery
+        from agent.subagents.background import claim_event_delivery
         primary_evt, primary_text = deliverable[0]
         blocks = [primary_text]
         siblings: list[tuple[dict, str]] = []
@@ -1642,8 +1642,8 @@ class GatewayNotificationsMixin(GatewayUpdateNotificationsMixin, GatewayNotifica
         """Re-queue undelivered async completions from every SECONDARY profile's ledger. The process
         registry's ``restore_completions()`` covers only the launch profile's ``state.db``; a
         secondary's rows would otherwise never be replayed after a restart."""
-        from tools.async_delegation import restore_undelivered_completions
-        from tools.process_registry import process_registry as _pr
+        from agent.subagents.background import restore_undelivered_completions
+        from terminal_backends.process_registry import process_registry as _pr
         self._each_secondary_ledger(profile_homes, lambda: restore_undelivered_completions(_pr.completion_queue),
                                     "Restored")
 
@@ -1651,8 +1651,8 @@ class GatewayNotificationsMixin(GatewayUpdateNotificationsMixin, GatewayNotifica
         """Offer completions whose owner process died while this gateway runs (#97202): the launch
         ledger in the launch scope, each served secondary under its own. Startup replay only covers
         owners that were already gone when the gateway started."""
-        from tools.async_delegation import sweep_orphaned_completions
-        from tools.process_registry import process_registry as _pr
+        from agent.subagents.background import sweep_orphaned_completions
+        from terminal_backends.process_registry import process_registry as _pr
         sweep = lambda: sweep_orphaned_completions(_pr.completion_queue)
         with _log_suppressed(logging.DEBUG, "Orphaned async completion sweep failed: %s"):
             if count := sweep():
@@ -1714,7 +1714,7 @@ class GatewayNotificationsMixin(GatewayUpdateNotificationsMixin, GatewayNotifica
         if not delegation_id:
             return
         try:
-            from tools.async_delegation import claim_completion_delivery, drop_completion_delivery
+            from agent.subagents.background import claim_completion_delivery, drop_completion_delivery
             claim_id = f"gateway-requeue-cap:{id(self)}"
             if claim_completion_delivery(delegation_id, claim_id):
                 drop_completion_delivery(delegation_id, claim_id)
@@ -1728,8 +1728,8 @@ class GatewayNotificationsMixin(GatewayUpdateNotificationsMixin, GatewayNotifica
         consumer; both must progress without a later foreground turn.
         """
         await asyncio.sleep(3)  # let platforms finish connecting
-        from tools.async_delegation import ORPHAN_SWEEP_INTERVAL_S
-        from tools.process_registry import process_registry as _pr
+        from agent.subagents.background import ORPHAN_SWEEP_INTERVAL_S
+        from terminal_backends.process_registry import process_registry as _pr
         last_orphan_sweep = None
         while self._running:
             with _log_suppressed(logging.DEBUG, "Async delegation watcher error: %s"):
@@ -1807,7 +1807,7 @@ class GatewayNotificationsMixin(GatewayUpdateNotificationsMixin, GatewayNotifica
         """Last ``limit`` chars of process output through the secret redactors (unconditional floor)."""
         from gateway.run import _redact_gateway_user_facing_secrets
         from utils.text import strip_ansi
-        from tools.process_registry import transform_process_output
+        from terminal_backends.process_registry import transform_process_output
         new_output = strip_ansi(session.output_buffer[-limit:]) if session.output_buffer else ""
         if new_output:
             from agent.redact import redact_terminal_output
@@ -1847,7 +1847,7 @@ class GatewayNotificationsMixin(GatewayUpdateNotificationsMixin, GatewayNotifica
         from gateway.run import _redact_gateway_user_facing_secrets
         from agent.redact import redact_terminal_output
         from utils.text import strip_ansi
-        from tools.process_registry import transform_process_output
+        from terminal_backends.process_registry import transform_process_output
         _command = getattr(session, "command", "") or ""
         _raw = strip_ansi(session.output_buffer) if session.output_buffer else ""
         _raw = transform_process_output(_raw, command=_command, returncode=session.exit_code,
@@ -1949,7 +1949,7 @@ class GatewayNotificationsMixin(GatewayUpdateNotificationsMixin, GatewayNotifica
         (``display.background_process_notifications``): concise (default one-liner; failures append
         the output tail) / all (running updates + final raw) / result (final raw) / error (final raw
         if exit != 0) / off."""
-        from tools.process_registry import process_registry
+        from terminal_backends.process_registry import process_registry
         from tools.process_registry_notifications import format_process_notification, should_surface_notification
         session_id = watcher["session_id"]
         interval = watcher["check_interval"]

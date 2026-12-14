@@ -8,9 +8,9 @@ clears the unattended (`-q`/cron) deny path for the own-branch form only.
 
 from unittest.mock import patch as mock_patch
 
-import tools.approval as approval_module
+import approval.gate as approval_module
 from tools import approval_context
-from tools.approval import detect_dangerous_command
+from approval.detection.patterns import detect_dangerous_command
 
 
 class TestForceWithLeaseDetectorKey:

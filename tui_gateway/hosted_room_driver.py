@@ -37,7 +37,7 @@ def room_session_key(room_id: str) -> str:
     Imported lazily on purpose: ``tools.bot_relay`` pulls in the delivery queue, which must not load
     when the driver module is merely imported.
     """
-    from tools.bot_relay import room_session_key as _key
+    from bots.relay import room_session_key as _key
     return _key(room_id)
 
 _CANCEL_ROUTE_RETRIES = 8

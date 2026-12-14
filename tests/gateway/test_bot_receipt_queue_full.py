@@ -5,8 +5,9 @@ import contextlib
 import pytest
 
 from gateway.session_contract import SessionActor, SessionRef
-from hermes_state_runtime import (ADMISSION_QUEUE_MAX, RuntimeStoreError, admit_session_input,
-                                  list_session_admissions)
+from persistence.authority.vocabulary import ADMISSION_QUEUE_MAX
+from persistence.core.errors import AuthorityRefusal
+from persistence.sqlite.authority._admission_store import admit_session_input, list_session_admissions
 
 pytest_plugins = ['tests.gateway.test_session_bot_retry']
 
@@ -16,7 +17,7 @@ KEY = 'b' * 32
 @pytest.mark.asyncio
 async def test_queue_full_refusal_withdraws_the_pin_and_the_retry_admits(bot):
     from gateway.session_bot import deliver
-    from tools.bot_live_delivery import read_delivery_result
+    from bots.live_delivery import read_delivery_result
     authority = bot.authority
     authority._schedule = lambda ref: None  # hold the backlog: nothing drains until we cancel it
     # The cap is per delivery class: this delivery is an automation notice (a producer report, no

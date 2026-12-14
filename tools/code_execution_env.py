@@ -303,7 +303,7 @@ def _resolve_child_cwd(mode: str, staging_dir: str, task_id: str = "") -> str:
         if recorded and os.path.isdir(recorded):
             return recorded
         try:
-            from tools.file_tools_paths import _registered_task_cwd_override
+            from terminal_backends.workspace_paths import _registered_task_cwd_override
             session_cwd = _registered_task_cwd_override(task_id)
         except Exception:
             session_cwd = None
@@ -315,3 +315,42 @@ def _resolve_child_cwd(mode: str, staging_dir: str, task_id: str = "") -> str:
         if candidate and os.path.isdir(candidate):
             return candidate
     return staging_dir
+
+
+# restored from upstream f3325ca7 (card t-d588f37340): 14 merged callers import it
+def _child_cwd_ladder(mode: str, staging_dir: str, task_id: str = "") -> tuple[str, str]:
+    """``(child cwd, wanted-but-gone directory)``. Strict: the staging dir. Project mirrors the
+    terminal/file-tool ladder so every file-writing path agrees: session cwd record (`cd` state) →
+    registered ``session.cwd.set`` override → TERMINAL_CWD → process cwd → staging dir (never
+    Popen on a missing cwd).
+
+    The second item is ``""`` when the script runs where the session expects. Otherwise it is
+    the first rung that names a directory which no longer exists (the session's record, its
+    override, TERMINAL_CWD), or the launch directory when only that is gone, so the result can
+    tell the model its relative paths resolved somewhere else.
+
+    (#56047)
+    """
+    if mode != "project":
+        return staging_dir, ""
+    missing = ""  # the first rung that names a directory which is gone
+    if task_id:
+        recorded = tool_session_cwd(task_id)
+        if recorded and os.path.isdir(recorded):
+            return recorded, ""
+        missing = str(recorded or "")
+        session_cwd = _registered_task_cwd_override(task_id)
+        if session_cwd and os.path.isdir(session_cwd):
+            return session_cwd, missing
+        missing = missing or str(session_cwd or "")
+    raw = scope_terminal_cwd().strip()
+    # "auto", "cwd" and "." mean "not configured": no directory to look for, or to report as gone.
+    configured = "" if raw.lower() in _TERMINAL_CWD_SENTINELS else os.path.expanduser(raw)
+    if configured and os.path.isdir(configured):
+        return configured, missing
+    missing = missing or configured
+    # process_cwd(): a deleted process cwd (removed worktree) is skipped, not raised.
+    launch = process_cwd()
+    if launch and os.path.isdir(launch):
+        return launch, missing
+    return staging_dir, missing or _LAUNCH_DIR_LABEL

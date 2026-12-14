@@ -18,15 +18,9 @@ from typing import Any
 
 from agent.file_safety import deny_key, get_nt_namespace_error
 from hermes_constants import get_hermes_home, named_profile_home
-from tools import file_state
-from tools.binary_extensions import (
-    has_binary_extension,
-    has_opaque_document_extension,
-    is_pdf_path,
-    is_sqlite_sidecar,
-)
-from tools.file_tools_paths import (
-    _expand_tilde, _resolve_path_for_task, _ssh_path_escapes_home, _terminal_env_type_for_task)
+from tools.builtin.files import state as file_state
+from tools.builtin.files.binary import has_binary_extension
+from terminal_backends.workspace_paths import _expand_tilde, _resolve_path_for_task, _ssh_path_escapes_home, _terminal_env_type_for_task
 from tools.file_tools_read_tracking import _has_full_write_baseline, _is_own_blind_patch, _read_mtime_drifted
 import itertools
 
@@ -366,10 +360,10 @@ def _request_protected_instruction_approval(reasons: list[str], task_id: str = "
     denied = blocked.format(why="was denied by the user.")
 
     try:
-        import tools.approval as _approval
-        from tools.approval_context import _fire_approval_hook, get_current_session_key
+        import approval.gate as _approval
+        from approval.context import _fire_approval_hook, get_current_session_key
         from tools.approval_gateway_wait import _await_gateway_decision
-        from tools.approval_prompt import prompt_dangerous_approval
+        from approval.prompt import prompt_dangerous_approval
     except Exception:
         return blocked.format(why=_APPROVAL_UNAVAILABLE)
 
@@ -406,7 +400,7 @@ def _request_protected_instruction_approval(reasons: list[str], task_id: str = "
             return blocked.format(why=_NO_HUMAN)
         # -q (every kanban worker), cron and unattended platforms can have a callback registered that nobody
         # answers: fail closed now, and never auto-approve, whatever approvals.<context>_mode says.
-        from tools.approval_context import _no_user_can_answer
+        from approval.context import _no_user_can_answer
         if _no_user_can_answer():
             return blocked.format(why=_NO_HUMAN)
         # Same observer payload as the gateway branch (#131876), fired like the
@@ -538,7 +532,7 @@ def _check_approval_required_write(paths: list[str], task_id: str = "default") -
             "without the user's explicit consent.")
 
         try:
-            import tools.approval as _approval
+            import approval.gate as _approval
         except Exception:
             return blocked.format(why=_APPROVAL_UNAVAILABLE)
 

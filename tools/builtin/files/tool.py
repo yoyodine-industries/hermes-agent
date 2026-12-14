@@ -19,18 +19,15 @@ from contextlib import ExitStack
 from pathlib import Path, PurePosixPath
 
 from agent.file_safety import get_nt_namespace_error, get_read_block_error, is_blocked_device_path
-from agent.tool_result_classification import GUARDRAIL_REFUSAL_KEY
-from tools.binary_extensions import has_binary_extension
+from tools.results import GUARDRAIL_REFUSAL_KEY
+from tools.builtin.files.binary import has_binary_extension
 from tools.skill_provenance import is_background_review
-from tools.file_operations import (
-    ShellFileOperations, normalize_read_pagination, normalize_search_pagination)
-from tools.file_operations_common import DEFAULT_READ_LIMIT, count_conflict_blocks
-from tools import file_state
+from tools.builtin.files.operations import ShellFileOperations, normalize_read_pagination, normalize_search_pagination
+from tools.builtin.files.models import DEFAULT_READ_LIMIT, count_conflict_blocks
+from tools.builtin.files import state as file_state
 from hermes_platform.host import facts
 from agent.redact import _is_secret_file_arg, redact_sensitive_text
-from tools.file_tools_paths import (
-    _expand_tilde, _hosted_tilde, _path_resolution_warning, _resolve_base_dir, _resolve_entry_for_task,
-    _resolve_path_for_task)
+from terminal_backends.workspace_paths import _expand_tilde, _hosted_tilde, _path_resolution_warning, _resolve_base_dir, _resolve_entry_for_task, _resolve_path_for_task
 from tools.file_tools_write_guards import (
     _READ_DEDUP_STATUS_MESSAGE, _check_approval_required_write, _check_binary_document_write,
     _check_consent_surface, _check_cross_profile_path, _check_protected_instruction_write,

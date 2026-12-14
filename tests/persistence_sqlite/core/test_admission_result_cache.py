@@ -99,7 +99,7 @@ def test_a_whole_result_body_is_stored_bounded_not_stripped(tmp_path):
     OLDEST rows go and ``_body.messages_dropped_sha256`` fingerprints exactly the list that went
     — a digest a caller can re-derive from the original body plus the reported allowance.
     """
-    from hermes_state_runtime import _json
+    from persistence.sqlite.authority._runtime import _json
     from hermes_message_bounds import cap_tool_payloads
     db = SessionDB(tmp_path / 'state.db')
     try:

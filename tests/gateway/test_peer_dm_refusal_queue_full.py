@@ -7,7 +7,7 @@ dropped both the check that fired and that remedy (t-8ff0ed888d b).
 """
 
 from gateway.platforms.api_server_bot_chat import _refusal
-from hermes_state_runtime import RuntimeStoreError
+from persistence.core.errors import AuthorityRefusal
 
 
 def test_queue_full_refusal_names_the_check_its_measurement_and_the_retry():

@@ -439,7 +439,7 @@ def slot_held(home: str | os.PathLike[str], profile: str,
     """
     try:
         from tools.bot_mode_probe import _hermes_root
-        from tools.bot_relay import BOT_CHAT_SESSION_KEY, TurnBusyError, acquire_delivery_turn_lock
+        from bots.relay import BOT_CHAT_SESSION_KEY, TurnBusyError, acquire_delivery_turn_lock
 
         key = BOT_CHAT_SESSION_KEY if session is None else session
         try:
@@ -569,7 +569,7 @@ def lease_holder(home: str | os.PathLike[str], profile: str,
     """
     try:
         from tools.bot_mode_probe import _hermes_root
-        from tools.bot_relay import BOT_CHAT_SESSION_KEY, read_turn_lock_holder
+        from bots.relay import BOT_CHAT_SESSION_KEY, read_turn_lock_holder
 
         return read_turn_lock_holder(_hermes_root(Path(home)), profile,
                                      BOT_CHAT_SESSION_KEY if session is None else session)
@@ -599,7 +599,7 @@ def _claimer_alive(entry: dict[str, Any]) -> bool | None:
     lazily because :mod:`tools.bot_relay` imports this module at module level.
     """
     try:
-        from tools.bot_relay import _pid_alive
+        from bots.relay import _pid_alive
 
         return _pid_alive(entry.get("pid"))
     except (ImportError, OSError, TypeError, ValueError):  # pragma: no cover - unknown, not dead
@@ -2463,7 +2463,7 @@ def build_receipt(
     if holder:
         # Lazy: tools.bot_relay imports this module at module level (a top-level back-import
         # would be a cycle), and the wording lives there so receipt and refusal cannot drift.
-        from tools.bot_relay import holder_fragment
+        from bots.relay import holder_fragment
 
         fragment = holder_fragment(holder)
         if fragment:

@@ -10,7 +10,7 @@ from __future__ import annotations
 from typing import TYPE_CHECKING
 
 if TYPE_CHECKING:  # pragma: no cover - typing only (the registry is the import home)
-    from tools.process_registry import ProcessSession
+    from terminal_backends.process_registry import ProcessSession
 
 
 def _not_found(session_id: str) -> dict:

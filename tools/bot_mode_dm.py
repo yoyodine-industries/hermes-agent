@@ -221,7 +221,7 @@ def _local_claims(target: str, roster: list[str], root: Path) -> set[str]:
 
 
 def _err(message: str, *, roster: list[str] | None = None, peers: list[str] | None = None) -> str:
-    from tools.bot_failure_reasons import classify_agent_error
+    from bots.failure_reasons import classify_agent_error
 
     payload: dict[str, Any] = {"error": message, "reason": classify_agent_error(message)}
     if roster is not None:
@@ -325,7 +325,7 @@ def _dispatch(raw_target: str, content: str, sender: Sender, *, wake: Any) -> st
     back: ``"notify"`` (a tracked runner whose completion wakes the sender), ``"none"`` (notify-only:
     nothing waits), or a list collecting the runner commands one fan-out runner joins."""
     from tools.bot_mode_probe import _handle, _profile_name as _self_profile_name
-    from tools.bot_relay import _hermes_cli
+    from bots.relay import _hermes_cli
 
     root, me, roster_homes, peers = sender.root, sender.me, sender.roster_homes, sender.peers
     roster = list(roster_homes)
@@ -412,10 +412,7 @@ def _try_relay_delivery(root: Path, raw_target: str, content: str, me: str, *,
     the sender through the standard completion-notification path."""
     try:
         from tools.bot_mode_probe import _handle, _hermes_root, _roster, local_taken_forms
-        from tools.bot_relay import (
-            EnvelopeRefusedError, _target_aliases, enqueue_envelope, read_remote_roster, remote_target_forms,
-            resolve_remote_target, waiter_command,
-        )
+        from bots.relay import EnvelopeRefusedError, _target_aliases, enqueue_envelope, read_remote_roster, remote_target_forms, resolve_remote_target, waiter_command
 
         roster = read_remote_roster(root)
         match = resolve_remote_target(raw_target, roster) if roster else None
@@ -580,7 +577,7 @@ def _delivery_lock(argv: list[str], *, stdin_file: bool):
     if stdin_file or len(argv) < 3 or cli not in ("hermes", "hermes.exe") or argv[1] != "-p":
         return contextlib.nullcontext()
     from tools.bot_mode_probe import _hermes_root
-    from tools.bot_relay import BOT_CHAT_SESSION_KEY, acquire_delivery_turn_lock
+    from bots.relay import BOT_CHAT_SESSION_KEY, acquire_delivery_turn_lock
 
     # §2.5 step 1 / P10: the DELIVERY path probes the turn lock non-blockingly. The lock is a
     # mutual-exclusion primitive here, never a waiting room: a held lock raises TurnBusyError at
@@ -623,7 +620,7 @@ class LiveTargetHeldError(LiveTargetUnavailableError):
 
     @property
     def reason(self) -> str:
-        from tools.bot_failure_reasons import HELD_NOT_SENT
+        from bots.failure_reasons import HELD_NOT_SENT
         return HELD_NOT_SENT
 
 
@@ -827,14 +824,13 @@ def _settled_no_send(dm_file: str, exc: LiveTargetUnavailableError) -> str:
 def _held_disposition(record: dict | None) -> bool:
     """The owner's terminal not-sent receipt for a delivery refused while another writer held the
     chat (``gateway/session_bot.py:_not_sent_record``)."""
-    from tools.bot_failure_reasons import HELD_NOT_SENT
+    from bots.failure_reasons import HELD_NOT_SENT
     return bool(record) and record.get("refused") is True and record.get("reason") == HELD_NOT_SENT
 
 
 def _admit_live_dm(profile_home: Path | None, dm_file: str, author: Optional[dict] = None) -> dict | None:
     """Pin intent before admission; retries may inspect, never change transport."""
-    from tools.bot_live_delivery import (PreDialError, deliver_to_live_owner, find_canonical_live_owner,
-                                         read_delivery_result)
+    from bots.live_delivery import PreDialError, deliver_to_live_owner, find_canonical_live_owner, read_delivery_result
     from utils import fsync_directory
 
     intent: dict[str, Any]
@@ -869,8 +865,8 @@ def _admit_live_dm(profile_home: Path | None, dm_file: str, author: Optional[dic
     record = read_delivery_result(home, intent["delivery_id"])
     if record is None or intent["owner"].get("canonical"):
         from hermes_cli.gateway_client import GatewayRPCError
-        from tools.bot_failure_reasons import HELD_NOT_SENT
-        from tools.bot_live_delivery import settle_held_delivery
+        from bots.failure_reasons import HELD_NOT_SENT
+        from bots.live_delivery import settle_held_delivery
 
         identity = dict(delivery_id=intent["delivery_id"], author=intent.get("author"))
         try:
@@ -903,9 +899,8 @@ def _admit_live_dm(profile_home: Path | None, dm_file: str, author: Optional[dic
 
 
 def _wait_live_dm(home: str, delivery_id: str, *, dm_file: str | os.PathLike | None = None) -> int:
-    from tools.bot_failure_reasons import RUNTIME_OFFLINE
-    from tools.bot_live_delivery import (
-        await_delivery, cancel_queued_delivery, owner_holds_delivery, public_delivery_status)
+    from bots.failure_reasons import RUNTIME_OFFLINE
+    from bots.live_delivery import await_delivery, cancel_queued_delivery, owner_holds_delivery, public_delivery_status
 
     deadline = time.monotonic() + _LIVE_WAIT_MAX_SECONDS
     missed, unreachable = 0, False
@@ -1062,7 +1057,7 @@ def _run_delivery(argv: list[str], dm_file: str, *, stdin_file: bool,
         print(json.dumps({"reason": "runtime_unavailable", "error": "No canonical Bot Chat authority; payload retained."}))
         return 1
     try:
-        from tools.bot_relay import delivery_env
+        from bots.relay import delivery_env
 
         env = delivery_env(author, profile_home if not stdin_file else None)
         with _delivery_lock(argv, stdin_file=stdin_file):
@@ -1121,7 +1116,7 @@ def _start_delivery(argv: list[str], content: str, label: str, *, stdin_file: bo
             notification = json.loads(_spawn_delivery(command, label, delivery_id=record["delivery_id"],
                                                       task_id=task_id, agent=agent, wake=wake))
             from tools import bot_delivery_queue as delivery_queue
-            from tools.bot_live_delivery import public_delivery_status
+            from bots.live_delivery import public_delivery_status
 
             result = dict(status=public_delivery_status(record["status"]),
                           result=delivery_queue.RESULT_RECEIPT,
@@ -1265,7 +1260,7 @@ def _persist_reply_when_done(proc_id: str, agent: Any) -> bool:
     completion; mirrors gateway.wake.persist_delegation_delivery). A sender that already read
     the outcome via process(action='wait'/'log') is not told twice. Returns False (nothing
     armed) when the sender has no session transcript or the process is not tracked here."""
-    from tools.process_registry import process_registry
+    from terminal_backends.process_registry import process_registry
 
     db, session_id = getattr(agent, "_session_db", None), getattr(agent, "session_id", None)
     proc = process_registry.get(proc_id)
@@ -1365,7 +1360,7 @@ def _delivery_main(args: list[str]) -> int:
         # Every refusal ships a typed reason on stdout so the completion notification carries it
         # back to the sender (#93091): a held turn slot is handled above as a receipt, everything
         # else gets the same vocabulary-guarded classification the relay lane applies.
-        from tools.bot_failure_reasons import delivery_failure_reason
+        from bots.failure_reasons import delivery_failure_reason
 
         print(json.dumps({"error": str(exc), "reason": delivery_failure_reason(exc)}))
         return 1

@@ -1503,7 +1503,7 @@ def _handle_create(args: dict, **kw) -> str:
                                                  source_task_id=self_tid)
     with _board(fired_board) as (kb, conn):
         from gateway.session_context import get_session_env
-        from tools.async_delegation import _current_origin_session_id
+        from agent.subagents.background import _current_origin_session_id
         self_task = kb.get_task(conn, self_tid) if self_tid else None
         # The worker/API runtime may be transient; the owning task's origin is durable.
         # The ambient id is the request-scoped ContextVar binding, not the process-global

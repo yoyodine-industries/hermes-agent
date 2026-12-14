@@ -136,7 +136,7 @@ def _external_worker_env(tmp_path, monkeypatch, job: dict) -> dict[str, str]:
     from unittest.mock import Mock
 
     from cron import scheduler
-    from tools.process_registry import GatewayChildDispatch
+    from terminal_backends.process_registry import GatewayChildDispatch
 
     execution_id = job["execution_id"]
     monkeypatch.setattr(scheduler, "_get_hermes_home", lambda: tmp_path)

@@ -27,7 +27,7 @@ DID = "deleg-scope-owner-0001"
 def isolated_registry(tmp_path, monkeypatch):
     """The drain reads tools.process_registry: keep the registry and its queue in tmp state."""
     monkeypatch.setenv("HERMES_HOME", str(tmp_path / "root"))
-    import tools.process_registry as pr_module
+    import terminal_backends.process_registry as pr_module
 
     monkeypatch.setattr(pr_module, "CHECKPOINT_PATH", tmp_path / "processes.json")
     registry = pr_module.ProcessRegistry()

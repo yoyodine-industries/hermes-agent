@@ -100,7 +100,7 @@ def delivery_run_kwargs(record: dict[str, Any]) -> dict[str, Any]:
 def _failure_reason(error: str) -> str:
     """Classify a turn failure with the fork's shared reason table."""
     try:
-        from tools.bot_failure_reasons import UNKNOWN, classify_agent_error
+        from bots.failure_reasons import UNKNOWN, classify_agent_error
     except Exception:
         return "unknown"
     try:
@@ -468,7 +468,7 @@ async def drain_once(
     while this sweep logged ``actions=0`` (card t_8a7a47d7).
     """
     from tools.bot_mode_probe import _delivery_homes, _hermes_root
-    from tools.bot_relay import BOT_CHAT_SESSION_KEY, TurnBusyError, acquire_turn_lock
+    from bots.relay import BOT_CHAT_SESSION_KEY, TurnBusyError, acquire_turn_lock
 
     root = _hermes_root(home)
     budget = SWEEP_DRAIN_BUDGET_SECONDS if budget_seconds is None else budget_seconds

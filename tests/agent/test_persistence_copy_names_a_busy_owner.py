@@ -17,7 +17,8 @@ from agent.turn_explainers import (
     _PERSISTENCE_CAUSES,
     _persistence_explanation_key,
 )
-from hermes_state_errors import PERSISTENCE_ERROR_CAUSES, classify_persistence_error
+from persistence.core.errors import PERSISTENCE_ERROR_CAUSES
+from persistence.sqlite._state.errors import classify_persistence_error
 
 
 def test_a_missed_receipt_classifies_and_renders_its_own_copy():

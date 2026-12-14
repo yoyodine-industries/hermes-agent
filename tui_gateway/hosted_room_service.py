@@ -315,7 +315,7 @@ class HostedRoomService:
         ``session`` is a transcript handle (``bot_relay.room_session_key(room_id)``), never the
         profile: a Group Chat room's turn must not exclude the seat's DM/Desktop turns.
         """
-        from tools.bot_relay import acquire_turn_lock
+        from bots.relay import acquire_turn_lock
         return acquire_turn_lock(self.root, profile, session=session)
 
     def start(self) -> None:
@@ -635,7 +635,7 @@ class HostedRoomService:
     def route_authority(self, room_id: str) -> tuple[str, int]:
         """Check publication authority under peer_route_lock, including an in-progress Disband."""
         if room_id in self._disbanding_rooms:
-            from hermes_state_runtime import RuntimeStoreError
+            from persistence.core.errors import AuthorityRefusal
             # Stop can still fail: this temporary refusal must not owe a surviving route's revoke.
             raise RuntimeStoreError("room_disbanding_retry")
         return self._owned_authority(room_id)

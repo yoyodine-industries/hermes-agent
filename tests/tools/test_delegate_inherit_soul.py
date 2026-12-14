@@ -4,7 +4,7 @@ import unittest
 from unittest.mock import MagicMock, patch
 
 from tests.tools.test_delegate import _make_mock_parent
-from tools.delegate_tool import _build_child_agent
+from agent.subagents.spawn import _build_child_agent
 
 
 class TestDelegationInheritSoul(unittest.TestCase):

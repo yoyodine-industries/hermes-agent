@@ -57,7 +57,7 @@ def test_a_model_less_custom_pick_never_takes_the_entrys_default_model(tmp_path)
 def test_a_model_less_pick_of_an_entry_serving_another_model_is_refused(tmp_path):
     """(b) The stamped shape: ``custom:yoyodine`` declares only ``yaan-main``, so a model-less turn that
     resolves the profile's ``deepseek-flash`` cannot run there — refused, naming both."""
-    from hermes_state_runtime import RuntimeStoreError
+    from persistence.core.errors import AuthorityRefusal
     policy = _policy(tmp_path, PROFILE, provider='custom:yoyodine')
     with pytest.raises(RuntimeStoreError) as refused:
         policy.effective()
@@ -68,7 +68,7 @@ def test_a_model_less_pick_of_an_entry_serving_another_model_is_refused(tmp_path
 def test_a_model_less_base_url_pick_is_judged_against_the_entry_owning_it(tmp_path):
     """(b) The false-clean door: ``--base-url`` 7777 with no model used to land ``deepseek-flash`` on
     the ``custom:yoyodine`` endpoint (the weights served were ``yaan-main``'s) — now refused."""
-    from hermes_state_runtime import RuntimeStoreError
+    from persistence.core.errors import AuthorityRefusal
     policy = _policy(tmp_path, PROFILE, base_url=LOCAL_7777)
     with pytest.raises(RuntimeStoreError) as refused:
         policy.effective()
@@ -138,7 +138,7 @@ def test_the_legacy_list_entry_is_located_by_its_indexed_config_path():
 
 def test_a_model_less_provider_pick_of_a_legacy_list_entry_is_refused(tmp_path):
     """Estate shape, provider door: a legacy ``custom:yoyodine`` declares only ``yaan-main``."""
-    from hermes_state_runtime import RuntimeStoreError
+    from persistence.core.errors import AuthorityRefusal
     policy = _policy(tmp_path, LEGACY_ESTATE, provider='custom:yoyodine')
     with pytest.raises(RuntimeStoreError) as refused:
         policy.effective()
@@ -149,7 +149,7 @@ def test_a_model_less_provider_pick_of_a_legacy_list_entry_is_refused(tmp_path):
 def test_a_model_less_base_url_pick_of_a_legacy_list_entry_is_refused(tmp_path):
     """Estate shape, false-clean door: ``--base-url`` 7777 with no model used to land ``deepseek-flash``
     there under ``yaan-main``'s weights — it must refuse now."""
-    from hermes_state_runtime import RuntimeStoreError
+    from persistence.core.errors import AuthorityRefusal
     policy = _policy(tmp_path, LEGACY_ESTATE, base_url=LOCAL_7777)
     with pytest.raises(RuntimeStoreError) as refused:
         policy.effective()

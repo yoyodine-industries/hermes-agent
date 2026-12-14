@@ -61,7 +61,7 @@ from cron.job_args import (
     _validate_context_from_refs,
     _validate_cron_base_url,
     _validate_cron_script_path)
-from tools.delegate_tool_config import _get_max_async_children
+from agent.subagents.config import _get_max_async_children
 from tools.registry import registry, tool_error
 
 
@@ -490,7 +490,7 @@ def _background_session_key(session_id: Optional[str]) -> str:
     """Routing key for a detached completion, captured on THIS thread (contextvars don't
     cross the pool). Empty string = no durable consumer."""
     try:
-        from tools.approval_context import get_current_session_key
+        from approval.context import get_current_session_key
         session_key = get_current_session_key(default="")
     except Exception:
         session_key = ""
@@ -615,7 +615,7 @@ def _try_dispatch_background_run(
         pass
 
     try:
-        from tools.async_delegation import _current_origin_session_id, dispatch_async_delegation
+        from agent.subagents.background import _current_origin_session_id, dispatch_async_delegation
         origin_session_id = _current_origin_session_id()
     except Exception as e:
         logger.warning(

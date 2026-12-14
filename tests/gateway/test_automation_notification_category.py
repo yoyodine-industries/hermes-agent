@@ -8,7 +8,8 @@ from gateway.platforms.event import MessageEvent
 from gateway.run import GatewayRunner
 from gateway.session_authority import SessionAuthority, initialize_session_authority
 from gateway.session_contract import SessionActor
-from hermes_state_runtime import RuntimeStoreError, get_session_admission, list_session_admissions
+from persistence.core.errors import AuthorityRefusal
+from persistence.sqlite.authority._admission_store import get_session_admission, list_session_admissions
 
 
 async def _authority(tmp_path, monkeypatch):
@@ -184,7 +185,7 @@ async def test_native_automation_roundtrip_keeps_a_relayed_peer_dm_author(tmp_pa
     needs ``turn_author`` inside it to tell a fact from a hint -- and ``restore_native`` puts it
     back on the way in (t_1bc575c0). Without it, widening the predicate would hold a fact back."""
     from gateway.session_envelope import restore_native
-    from hermes_state_runtime import AUTOMATION, INTERACTIVE, admission_class
+    from persistence.sqlite.authority._admission_store import AUTOMATION, INTERACTIVE, admission_class
     runner, authority, adapter, source, metadata = await _native_owner(tmp_path, monkeypatch, 'human-1')
     author = {'id': 'bot:platform-stl', 'name': 'platform-stl', 'is_bot': True}
     try:
@@ -287,7 +288,7 @@ async def test_a_queue_full_watch_refusal_is_logged_at_info_not_warning(tmp_path
     (requeued, never given up) and the refusal is logged at INFO so the WARNING stream keeps only
     the refusals that need a reader (t_0b41230f)."""
     import logging
-    from hermes_state_runtime import RuntimeStoreError
+    from persistence.core.errors import AuthorityRefusal
     runner, authority, _adapter, _source, metadata = await _native_owner(tmp_path, monkeypatch, 'human')
     try:
         async def full(*args, **kwargs):

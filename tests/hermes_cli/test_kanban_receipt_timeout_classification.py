@@ -19,7 +19,8 @@ The three assertions that make the chain un-reachable again:
 """
 import pytest
 
-from hermes_state_errors import PERSISTENCE_ERROR_CAUSES, classify_persistence_error
+from persistence.core.errors import PERSISTENCE_ERROR_CAUSES
+from persistence.sqlite._state.errors import classify_persistence_error
 
 from hermes_cli.cli_single_query import (
     _TRANSIENT_STORAGE_REASONS,
