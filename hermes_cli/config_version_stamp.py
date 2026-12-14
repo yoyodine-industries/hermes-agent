@@ -40,8 +40,11 @@ def read_config_version_stamp(*, raise_on_parse_error: bool = False) -> tuple[Op
     try:
         config = read_config_doc(config_path)
     except Exception as e:
+        from hermes_cli.config_read_errors import _is_yaml_engine_unavailable, _yaml_engine_message
         _warn_config_parse_failure(config_path, e)
         if raise_on_parse_error:
+            if _is_yaml_engine_unavailable(e):
+                raise InvalidUserConfigError(_yaml_engine_message(config_path, e)) from e
             raise InvalidUserConfigError(
                 f"Cannot inspect {config_path}: config.yaml is not valid YAML ({e})"
             ) from e
