@@ -1537,3 +1537,13 @@ async def initialize_session_authority(runner, *, profile_id, instance_id, db=No
     from gateway.session_local_recovery import recover_local_sessions
     recover_local_sessions(authority)
     return authority
+
+
+def admission_row(record):
+    """The admission row dict of *record* (None stays None) that the drain, the settlement and the
+    producers read; a claim's row keeps its ``transcript_mark``."""
+    if record is None:
+        return None
+    row = asdict(record)
+    row.pop('queued_owner_epoch', None)
+    return row

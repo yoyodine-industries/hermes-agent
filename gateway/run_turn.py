@@ -2063,3 +2063,13 @@ class GatewayTurnMixin(GatewayBackgroundMixin, GatewayTurnPrepareMixin, GatewayT
         await self._run_agent_mark_streamed_delivery(response, turn_ctx)
         register_bubble_cleanup(response, turn_ctx)
         return response
+
+
+def is_context_overflow_failure_result(agent_result: dict, history_len: int) -> bool:
+    """Re-export: the verdict lives in ``gateway.run_turn_context_overflow`` (one implementation), and
+    ``gateway.run`` plus the transcript-persistence site import it by this name."""
+    from gateway.run_turn_context_overflow import (
+        is_context_overflow_failure_result as _impl,
+    )
+
+    return _impl(agent_result, history_len)

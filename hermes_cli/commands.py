@@ -595,3 +595,42 @@ def registered_command_key(names, name: str):
     folded = [key for key in keys if normalize_command_name(key) == hyphen]
     return next((key for key in folded if key.lower() == bare.lower()),
                 next((key for key in folded if key.lower() == hyphen), folded[0] if folded else None))
+
+
+# Every retired command name (normalized) -> what to use instead. The gateway and the CLI answer a
+# retired name with the replacement rather than "unknown command", so a renamed command never looks
+# like a missing feature.
+RETIRED_COMMANDS: dict[str, str] = {
+    "set-home": "sethome",
+    "platform": "platforms",
+    "gateway": "platforms",
+    "snapshot": "backup snapshot",
+    "snap": "backup snapshot",
+    "export": "backup export",
+    "import": "backup import",
+    "sessions": "resume",
+    "session": "resume",
+    "switch": "resume",
+    "reload-mcp": "reload mcp",
+    "reload-skills": "reload skills",
+    "focus": "verbose focus",
+    "battery": "statusbar battery",
+    "indicator": "statusbar indicator",
+    "egress": "status",
+    "codex-runtime": "model --runtime",
+    "hatch": "pet hatch",
+    "generate-pet": "pet hatch",
+    "subgoal": "goal add",
+    "commands": "help",
+    "topup": "billing topup",
+    "subscription": "billing upgrade",
+    "upgrade": "billing upgrade",
+    "heartbeat": "loop … --later --forever",
+    "hb": "loop … --later --forever",
+    "proactive": "loop",
+}
+
+
+def retired_command_replacement(name: str):
+    """The replacement for a retired command *name* (``None`` when it is not retired)."""
+    return RETIRED_COMMANDS.get(normalize_command_name(name)) if name else None
