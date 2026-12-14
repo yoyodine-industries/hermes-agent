@@ -27,7 +27,7 @@ def _dashboard_backend(home, mode, outcome, channel):
     from hermes_state import SessionDB
     from tests.agent.test_cross_process_turn_lease import _agent_with_db
     from tests.tui_gateway.test_auto_continue import _session
-    from tools import async_delegation
+    import agent.subagents.background as async_delegation
     from tui_gateway import server
 
     release = threading.Event()

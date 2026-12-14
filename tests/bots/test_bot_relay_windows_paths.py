@@ -24,8 +24,8 @@ from pathlib import Path
 
 import pytest
 
-from tools import bot_mode_dm
-from tools import bot_relay
+import bots.dm_delivery as bot_mode_dm
+import bots.relay as bot_relay
 
 
 ENV = {"id": "d" * 32, "target_handle": "researcher", "target_connection": "ssh-vps"}

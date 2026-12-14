@@ -16,7 +16,7 @@ from gateway.config import GatewayConfig, Platform, PlatformConfig
 from gateway.platforms.api_server import APIServerAdapter
 from gateway.run import GatewayRunner
 from hermes_state import SessionDB
-from tools import async_delegation as delegation
+import agent.subagents.background as async_delegation
 
 #: Raw X-Hermes-Session-Id key of the api_server session owned by the SECONDARY profile.
 SID = "run_secondary_owner_0001"

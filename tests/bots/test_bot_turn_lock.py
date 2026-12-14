@@ -33,7 +33,8 @@ import pytest
 pytestmark = pytest.mark.platforms("posix")
 
 from tools import bot_delivery_queue as delivery_queue
-from tools import bot_mode_dm, bot_relay
+import bots.dm_delivery as bot_mode_dm
+import bots.relay as bot_relay
 from bots.relay import TurnBusyError, acquire_delivery_turn_lock, acquire_turn_lock, turn_lock_path
 
 

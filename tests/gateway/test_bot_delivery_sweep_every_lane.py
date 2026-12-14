@@ -24,7 +24,7 @@ import pytest
 from gateway.platforms import api_server as api
 from gateway.platforms import api_server_bot_delivery as drain
 from tools import bot_delivery_queue as q
-from tools import bot_relay
+import bots.relay as bot_relay
 
 DEFAULTS = dict(q._DEFAULTS)
 
@@ -310,7 +310,7 @@ def test_an_unoffered_expiry_is_classified_and_files_no_notice(home):
 
 def test_the_failure_reaches_the_senders_live_context_when_it_has_one(home, monkeypatch):
     """(c) first branch: into the sender's NEXT TURN CONTEXT, never a queued turn."""
-    from tools import bot_live_delivery as live
+    import bots.live_delivery as bot_live_delivery
 
     target = _lane(home, "platform-stl")
     sender = _lane(home, "platform-coder")

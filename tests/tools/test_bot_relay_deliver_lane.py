@@ -25,7 +25,7 @@ import pytest
 pytestmark = pytest.mark.platforms("linux")
 
 from tests.tools.test_bot_turn_lock import _WithReason, _hold_flock, _hold_flock_with_holder
-from tools import bot_relay
+import bots.relay as bot_relay
 from bots.relay import TurnBusyError, turn_lock_path
 
 

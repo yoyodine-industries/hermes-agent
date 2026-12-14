@@ -35,8 +35,8 @@ import pytest
 
 from tools import bot_delivery_queue as q
 from tools import bot_delivery_strand_alert as alert_mod
-from tools import bot_failure_reasons as reasons
-from tools import bot_relay
+import bots.failure_reasons as bot_failure_reasons
+import bots.relay as bot_relay
 
 DEFAULTS = dict(q._DEFAULTS)
 TTL = DEFAULTS["delivery_queue_ttl_seconds"]

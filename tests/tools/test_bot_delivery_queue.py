@@ -93,7 +93,7 @@ def test_no_target_busy_in_vocabulary():
 
 
 def test_failure_reason_vocabulary_adds_only_queue_full():
-    from tools import bot_failure_reasons as reasons
+    import bots.failure_reasons as bot_failure_reasons
 
     assert "queue_full" in reasons.ALL_REASONS
     assert "target_busy" not in reasons.ALL_REASONS
@@ -483,7 +483,7 @@ def test_build_envelope_delivered(tmp_path):
 
 def test_never_offered_is_in_the_documented_failure_vocabulary():
     """The reason we settle with must be a code consumers were told about (t_43f11055 b)."""
-    from tools import bot_failure_reasons as reasons
+    import bots.failure_reasons as bot_failure_reasons
 
     assert q.REASON_NEVER_OFFERED == reasons.NEVER_OFFERED
     assert reasons.NEVER_OFFERED in reasons.ALL_REASONS

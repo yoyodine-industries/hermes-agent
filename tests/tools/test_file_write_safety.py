@@ -951,7 +951,7 @@ class TestProtectedInstructionFiles:
 
     def test_gateway_notify_resolve_once_allows(self, tmp_path):
         import approval.gate as A
-        from tools import approval_context
+        import approval.context as approval_context
         session_key = "protected-files-test-session"
         token = approval_context.set_current_session_key(session_key)
         try:
@@ -980,7 +980,7 @@ class TestProtectedInstructionFiles:
         the two layers together is what catches that drift.
         """
         import approval.gate as A
-        from tools import approval_context
+        import approval.context as approval_context
         from tui_gateway.server import _approval_request_payload
 
         session_key = "protected-files-payload-session"

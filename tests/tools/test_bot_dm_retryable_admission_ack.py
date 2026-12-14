@@ -13,9 +13,9 @@ from pathlib import Path
 
 import pytest
 
-from tools import bot_live_delivery as mailbox
+import bots.live_delivery as bot_live_delivery
 from tools import bot_delivery_queue as delivery_queue
-from tools import bot_mode_dm
+import bots.dm_delivery as bot_mode_dm
 
 
 def _owner(home):
@@ -55,7 +55,7 @@ def _refusing(tmp_path, monkeypatch, bot_mode_dm, exc):
 
 
 def test_queue_full_is_NOT_told_do_not_resend_and_is_recorded_durably(tmp_path, monkeypatch, sender_log):
-    from tools import bot_mode_dm
+    import bots.dm_delivery as bot_mode_dm
 
     assert "queue_full" in delivery_queue.RETRYABLE_REASONS
     dm_files = _refusing(tmp_path, monkeypatch, bot_mode_dm, RuntimeError("queue_full"))
@@ -82,7 +82,7 @@ def test_queue_full_is_NOT_told_do_not_resend_and_is_recorded_durably(tmp_path, 
 
 def test_the_second_refusal_for_the_same_delivery_is_attempt_2(tmp_path, monkeypatch, sender_log):
     """The attempt is COUNTED off the durable log, so a repeat is never reported as the first try."""
-    from tools import bot_mode_dm
+    import bots.dm_delivery as bot_mode_dm
 
     _refusing(tmp_path, monkeypatch, bot_mode_dm, RuntimeError("queue_full"))
     first = json.loads(bot_mode_dm._start_delivery(
@@ -101,7 +101,7 @@ def test_the_second_refusal_for_the_same_delivery_is_attempt_2(tmp_path, monkeyp
 
 def test_a_FINAL_reason_keeps_do_not_resend(tmp_path, monkeypatch, sender_log):
     """The pairing is the claim: only a NON-retryable reason may tell the sender to stop."""
-    from tools import bot_mode_dm
+    import bots.dm_delivery as bot_mode_dm
 
     _refusing(tmp_path, monkeypatch, bot_mode_dm, RuntimeError("profile-authority-not-ready"))
     payload = json.loads(bot_mode_dm._start_delivery(
@@ -117,7 +117,7 @@ def test_a_FINAL_reason_keeps_do_not_resend(tmp_path, monkeypatch, sender_log):
 
 def test_the_classification_is_READ_from_the_queue_not_restated_here(monkeypatch):
     """A new retryable reason must land in one place: the queue's set, not a copy in this module."""
-    from tools import bot_mode_dm
+    import bots.dm_delivery as bot_mode_dm
 
     monkeypatch.setattr(delivery_queue, "RETRYABLE_REASONS", frozenset({"brand_new_reason"}))
     assert bot_mode_dm._retryable_reason(RuntimeError("refused: brand_new_reason")) == "brand_new_reason"
@@ -125,7 +125,7 @@ def test_the_classification_is_READ_from_the_queue_not_restated_here(monkeypatch
 
 
 def test_the_log_path_is_durable_and_env_overridable(tmp_path, monkeypatch):
-    from tools import bot_mode_dm
+    import bots.dm_delivery as bot_mode_dm
 
     monkeypatch.delenv("HERMES_DELIVERY_LOG_DIR", raising=False)
     assert bot_mode_dm._delivery_attempt_log() == Path.home() / ".hermes" / "state" / "bot_delivery_attempts.jsonl"
@@ -199,7 +199,7 @@ def test_every_reason_this_module_EMITS_is_in_the_closed_vocabulary_or_mapped_to
             if isinstance(sub.value, ast.Constant) and isinstance(sub.value.value, str):
                 emitted.add(sub.value.value)
 
-    from tools import bot_failure_reasons as vocabulary
+    import bots.failure_reasons as bot_failure_reasons
     known = {value for name, value in vars(vocabulary).items()
              if name.isupper() and isinstance(value, str)}
     mapped = set(getattr(bot_mode_dm, "_REASON_ALIASES", {}))

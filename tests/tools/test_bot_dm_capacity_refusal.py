@@ -11,7 +11,7 @@ import pytest
 
 import hermes_state_runtime as rt
 from hermes_state import SessionDB
-from tools import bot_mode_dm
+import bots.dm_delivery as bot_mode_dm
 
 
 class _Refusal(Exception):

@@ -13,7 +13,7 @@ queue depth and the wait.
 import hmac
 import os
 
-from gateway.session_admission import admission_fingerprint
+from persistence.authority.vocabulary import admission_fingerprint
 from gateway.session_executor import SessionStoreRefused, run_session_write
 from gateway.session_store_bridge import (
     adopt_worker_execution, mutate_worker_execution, register_worker_execution,

@@ -19,7 +19,7 @@ from pathlib import Path
 
 import pytest
 
-import hermes_state_dbfile as dbfile
+import persistence.sqlite._state.dbfile as dbfile
 import hermes_state_registry as registry
 
 

@@ -9,7 +9,7 @@ clears the unattended (`-q`/cron) deny path for the own-branch form only.
 from unittest.mock import patch as mock_patch
 
 import approval.gate as approval_module
-from tools import approval_context
+import approval.context as approval_context
 from approval.detection.patterns import detect_dangerous_command
 
 

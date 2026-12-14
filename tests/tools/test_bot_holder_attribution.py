@@ -21,7 +21,8 @@ import time
 import pytest
 
 from tools import bot_delivery_queue as delivery_queue
-from tools import bot_mode_dm, bot_relay
+import bots.dm_delivery as bot_mode_dm
+import bots.relay as bot_relay
 from bots.relay import TurnBusyError, holder_fragment, read_turn_lock_holder, turn_lock_path
 
 #: The frozen §1.3 tuple, verbatim as it stood on the live tip before this change.

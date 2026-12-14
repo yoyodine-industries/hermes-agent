@@ -9,8 +9,8 @@ import json
 
 import pytest
 
-from tools import bot_live_delivery as mailbox
-from tools import bot_mode_dm
+import bots.live_delivery as bot_live_delivery
+import bots.dm_delivery as bot_mode_dm
 
 
 @pytest.fixture()

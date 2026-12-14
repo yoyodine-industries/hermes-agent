@@ -16,9 +16,9 @@ import json
 import pytest
 
 import approval.gate as A
-from tools import approval_prompt
-from tools import approval_context
-from tools import approval_detection
+import approval.prompt as approval_prompt
+import approval.context as approval_context
+import approval.detection as approval_detection
 from hermes_cli import approvals_test as at
 
 

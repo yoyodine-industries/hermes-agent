@@ -26,7 +26,7 @@ from tools.builtin.files.binary import has_binary_extension
 from agent.file_safety import get_write_denied_error
 from tools.builtin.files.models import ExecuteResult, PatchResult, ReadResult, SearchResult, WriteResult, _UTF8_BOM, _detect_line_ending, _has_bom, _normalize_line_endings, _strip_bom, _strip_terminal_fence_leaks, filename_match_key, normalize_read_pagination, normalize_search_pagination
 from tools.file_operations_lint import LINTERS_INPROC, LintMixin, _FAIL_CLOSED_INPROC_EXTS
-from tools.file_operations_search import SearchMixin
+from tools.builtin.files.search import SearchMixin
 from tools import file_operations_native as _native_io
 
 logger = logging.getLogger(__name__)

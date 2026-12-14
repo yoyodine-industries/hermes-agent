@@ -292,7 +292,7 @@ def message_agent_tool(target: str = "", message: str = "", task_id: Optional[st
     sender = Sender(home=home, root=root, me=me, roster_homes=roster_homes, peers=peers,
                     teammates=[_handle(n, list(roster_homes)) for n in roster_homes if n != me], task_id=task_id, agent=agent)
     if str(cancel or "").strip():
-        from tools.bot_mode_dm_coordination import cancel_own_delivery
+        from bots.dm_coordination import cancel_own_delivery
 
         return cancel_own_delivery(str(cancel).strip(), str(target or ""), sender)
 
@@ -303,7 +303,7 @@ def message_agent_tool(target: str = "", message: str = "", task_id: Optional[st
         return _err(f"message too long ({len(body)} chars > {MESSAGE_MAX_CHARS}). "
                     "Send the essentials; share large content as a file path instead.")
 
-    from tools.bot_mode_dm_coordination import split_targets
+    from bots.dm_coordination import split_targets
 
     targets = split_targets(target, sender)
     if not targets:
@@ -313,7 +313,7 @@ def message_agent_tool(target: str = "", message: str = "", task_id: Optional[st
     reply = _wants_reply(expects_reply)
     # Sender signature: the friendly name when the bot has one (#89720); the @handle stays the routing alias.
     signature = f"Message from 🤖 {_display_name(me, roster_homes.get(me, Path(home)), list(roster_homes))} (@{_handle(me, list(roster_homes))}): "
-    from tools.bot_mode_dm_chain import send_gated
+    from bots.dm_chain import send_gated
 
     # The runtime's chain rules run before any transport (hop cap, repeated ask, reply to a bot: #137027).
     return send_gated(targets, reply, body, lambda wants: signature + ("" if wants else f"{NO_REPLY_MARKER} ") + body,
@@ -950,7 +950,7 @@ def _wait_live_dm(home: str, delivery_id: str, *, dm_file: str | os.PathLike | N
         # plaintext) — the live branch returns before _run_delivery's own unlink.
         _unlink_dm_file(_live_intent_file(dm_file))
         _unlink_dm_file(str(dm_file))
-    from tools.bot_mode_dm_outcome import outcome_line
+    from bots.dm_outcome import outcome_line
 
     who = f"@{Path(home).name}" if Path(home).parent.name == "profiles" else "Your teammate"
     print(json.dumps({"outcome": outcome_line(who, payload), **payload}))
@@ -1324,7 +1324,7 @@ def _delivery_main(args: list[str]) -> int:
     if args[:1] == ["--wait-reply"]:
         return _wait_reply_main(*args[1:]) if len(args) == 4 else 2
     if args[:1] == ["--fan-out"]:
-        from tools.bot_mode_dm_coordination import run_fan_out
+        from bots.dm_coordination import run_fan_out
 
         return run_fan_out(args[1]) if len(args) == 2 else 2
     parsed = _runner_argv(args)

@@ -17,7 +17,7 @@ from gateway.config import GatewayConfig, Platform, PlatformConfig
 from gateway.platforms.api_server import APIServerAdapter
 from gateway.run import GatewayRunner
 from hermes_state import SessionDB
-from tools import async_delegation as delegation
+import agent.subagents.background as async_delegation
 
 #: Raw X-Hermes-Session-Id key of an api_server session that has no transcript row.
 RAW_SID = "run_gone_target_0001"

@@ -11,7 +11,7 @@ import asyncio
 import pytest
 
 import hermes_cli.web_server_probe_reaper as reaper
-import hermes_state_dbfile as dbfile
+import persistence.sqlite._state.dbfile as dbfile
 
 
 def test_idle_window_defaults_to_the_state_default(monkeypatch):

@@ -463,7 +463,7 @@ def _get_shared_detector():
     if not _shared_detector_tried:
         _shared_detector_tried = True
         try:
-            from tools.approval_detection import detect_dangerous_command
+            from approval.detection import detect_dangerous_command
         except (ImportError, AttributeError):  # standalone / vendored use
             _shared_detector = None
         else:
