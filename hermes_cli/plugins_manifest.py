@@ -499,12 +499,28 @@ def version_satisfies(spec: str, current: str) -> bool:
     return True
 
 
+_BACKPORTED_PLUGIN_FLOORS = {
+    # plugin name -> Hermes capability version its required surface was backported from.
+    "google": "0.23.6",
+}
+
+
 def requires_hermes_error(manifest: PluginManifest | Mapping[str, Any]) -> Optional[str]:
     """Load-blocking reason when the manifest's ``requires_hermes`` rejects the running version."""
+    name = (manifest.get("name", "") if isinstance(manifest, Mapping)
+            else getattr(manifest, "name", ""))
     spec = manifest.get("requires_hermes", "") if isinstance(manifest, Mapping) else manifest.requires_hermes
+    current = running_hermes_version()
+    # BACKPORTED-CAPABILITY FLOOR (t-a36e98baf7): the official `google` plugin targets the
+    # capability surface backported onto overrides/live from 0.23.6, and this fork's version
+    # identity stays the upstream base (0.23.2) with no self-invented tag. So for that plugin
+    # the backported surface counts as the floor version: a spec the FLOOR satisfies is met.
+    # A spec ABOVE the floor (a capability not backported) still falls through and blocks.
+    floor = _BACKPORTED_PLUGIN_FLOORS.get(str(name or "").strip().lower())
+    if floor and (not spec or version_satisfies(spec, floor)):
+        return None
     if not spec:
         return None
-    current = running_hermes_version()
     if version_satisfies(spec, current):
         return None
     return f"requires hermes {spec}, running {current}"
