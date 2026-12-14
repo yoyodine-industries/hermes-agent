@@ -27,8 +27,8 @@ import time
 from dataclasses import dataclass, field
 from typing import Any, Callable, Optional
 
-from hermes_state_runtime import (claim_session_input, get_session_admission, release_session_input,
-                                  settle_session_input)
+from persistence.sqlite.authority._admission_store import (
+    claim_session_input, get_session_admission, release_session_input, settle_session_input)
 
 #: Statuses that are not settled: either of them PINS the frontier at its own seq.
 PENDING = ('queued', 'started')

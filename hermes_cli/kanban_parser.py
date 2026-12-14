@@ -484,6 +484,9 @@ _SPECS = [
     _cmd("schedule", [
         _TASK_ID,
         _arg("reason", nargs="*", help="Reason/timing note (also appended as a comment)"),
+        _arg("--until", metavar="ISO8601",
+             help="Wake deadline (ISO8601, e.g. 2026-10-14T09:30+03:00); the dispatcher "
+                  "auto-promotes the task when it passes. No offset = the configured Hermes timezone."),
         _bulk_ids("schedule"),
         _arg("--due", metavar="WHEN",
              help="Clock-fence the park: a due time (ISO-8601 local 2026-09-16T01:40, "

@@ -304,10 +304,11 @@ describe('disband', () => {
 
     const configure = room.gateway.rpcFor('profiles.configure').at(-1)
 
-    const envelope = (configure?.params.ui_meta as Record<string, { deleted?: Record<string, number> }>)[
+    const envelope = (configure?.params.ui_meta as Record<string, { deleted?: Record<string, number> }> | undefined)?.[
       'hermes-bots-groups'
     ]
 
+<<<<<<< HEAD
     expect(Object.keys((envelope as { rooms?: object }).rooms || {})).toEqual([])
     // A pre-roomId room has no durable identity to tombstone, and a `name:`
     // key must never be published: it is immortal in the mirror and would bar
@@ -336,6 +337,9 @@ describe('disband', () => {
 
     expect(envelope.deleted?.['id:rm-gone-1']).toBeGreaterThan(0)
     expect(envelope.deleted?.['name:Gone']).toBeUndefined()
+=======
+    expect(envelope?.deleted?.['name:Gone']).toBeGreaterThan(0)
+>>>>>>> f3325ca7cb4d83de562638e01afdd47b3063e464
   })
 
   it('outlives a gateway mirror that missed the tombstone push (#105275)', async () => {
