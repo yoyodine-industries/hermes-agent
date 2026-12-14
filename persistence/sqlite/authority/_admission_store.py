@@ -149,16 +149,28 @@ def admit_session_input(holder, *, epoch: int, principal_id: str, session_id: st
                 check_replaced_input(conn, replaces.admission_id,
                                      replacement_binding(principal_id, session_id, request_id))
             return _row(old), False
-        queued = conn.execute('''SELECT COUNT(*) FROM session_admissions WHERE target_session_id=?
-            AND status='queued' ''', (session_id,)).fetchone()[0]
-        # Main's cap holds in both states: a FIFO paused behind an unknown turn runs every accepted
+        # Two classes, two budgets: a full class of automation HINTS must never refuse a FACT, and
+        # vice versa. ``ADMISSION_QUEUE_MAX`` bounds each class, not the union; the refusal names the
+        # budget that fired so a client can tell "the seat is behind on notices" from "the seat is
+        # behind on people".
+        excluded = replaces.admission_id if replaces is not None else None
+        counted = conn.execute(
+            'SELECT COALESCE(SUM(' + _AUTOMATION_ROW_SQL + "),0) AS automation, COUNT(*) AS total"
+            " FROM session_admissions WHERE target_session_id=? AND status='queued'"
+            + (' AND admission_id != ?' if excluded is not None else ''),
+            (session_id,) if excluded is None else (session_id, excluded)).fetchone()
+        if admission_class(payload) == AUTOMATION:
+            used, budget = counted['automation'], 'automation_fifo'
+        else:
+            used, budget = counted['total'] - counted['automation'], 'interactive_fifo'
+        # The cap holds in both states: a FIFO paused behind an unknown turn runs every accepted
         # input after Discard, so it must not grow without bound while nobody resolves it.
-        if queued >= ADMISSION_QUEUE_MAX:
+        if used >= ADMISSION_QUEUE_MAX:
             logger.warning(
-                'Admission refused (queue_full) for session %s: %d/%d queued (principal=%s)',
-                session_id, queued, ADMISSION_QUEUE_MAX, principal_id,
+                'Admission refused (queue_full) for session %s: %d/%d queued in %s (principal=%s)',
+                session_id, used, ADMISSION_QUEUE_MAX, budget, principal_id,
             )
-            raise AuthorityRefusal('queue_full')
+            raise AuthorityRefusal('queue_full', field=budget)
         raise_gate(gate)
         authorize_admission(holder, conn, epoch=epoch, principal_id=principal_id, session_id=session_id,
                             request_id=request_id, replaces=replaces, supersedes=supersedes,
