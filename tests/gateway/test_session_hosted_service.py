@@ -171,3 +171,19 @@ def test_rejected_create_never_leaves_owner_only_reservation(tmp_path, monkeypat
             assert sorted(raced) == ['ok', 'permission_denied'], raced
             assert counts() == (5, 5)
         asyncio.run(probe())
+
+
+def test_canonical_turn_lock_accepts_the_driver_transcript_handle(tmp_path, monkeypatch):
+    """HostedRoomDriver calls turn_lock(profile, room_session_key(room_id)) (t_47082c1d).
+    The canonical service's override must accept that transcript handle: a one-argument
+    override raised TypeError and every group-room member turn failed to start."""
+    from gateway.session_hosted_service import CanonicalHostedRoomService
+    monkeypatch.setenv('HERMES_HOME', str(tmp_path))
+    with SessionDB(tmp_path / 'state.db') as db:
+        authority = SimpleNamespace(db=db, profile_id=str(tmp_path),
+                                    epoch=begin_runtime_epoch(db, instance_id='test'))
+        service = CanonicalHostedRoomService(authority, None)
+        with service._turn_lock('default', 'bot_room:room-1'):
+            pass
+        with service._turn_lock('default'):
+            pass

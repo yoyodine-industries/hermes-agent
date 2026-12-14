@@ -1,8 +1,9 @@
 """Authority-bound hosted service; no legacy session server is constructed."""
 import asyncio
 import hashlib
-from contextlib import nullcontext, suppress
+from contextlib import AbstractContextManager, nullcontext, suppress
 from pathlib import Path
+from typing import cast
 
 from gateway.session_contract import SessionActor
 from gateway.session_authorities import active_authority, all_authorities, owner_scope, serving_authorities
@@ -144,8 +145,10 @@ class CanonicalHostedRoomService(HostedControls, HostedRoomService):
                 'SELECT key FROM state_meta WHERE key LIKE ?', (_OWNER + '%',))}
         return tuple(b for b in super().bindings() if b.room_id in owned)
 
-    def _turn_lock(self, profile):
-        return nullcontext()
+    def _turn_lock(self, profile: str, session: str | None = None) -> AbstractContextManager[Path]:
+        # `session` is the transcript handle the driver passes since t_47082c1d; the canonical
+        # service takes no turn lock, but the HostedRoomDriver calls turn_lock(profile, session).
+        return cast(AbstractContextManager[Path], nullcontext())
 
     def authorize_room(self, actor_subject, room_id, *, create=False, conn=None):
         """Check (or, with ``create``, claim) room ownership. A ``conn`` runs the claim inside
