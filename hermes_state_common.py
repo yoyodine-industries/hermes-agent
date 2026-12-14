@@ -12,6 +12,12 @@ cannot change without a data migration; the storage layer keeps its own copy and
 TITLE_SOURCE_DERIVED = "derived"
 TITLE_SOURCE_LLM = "llm"
 
+#: Config key the deferred FTS-rebuild marker is stored under, on the store's own key/value table.
+#: The fork defers a full FTS rebuild to the next open instead of doing it inside a turn; the
+#: constant lives here because both the writer (session store) and the reader (maintenance) resolve
+#: it by name and neither may import the other.
+FTS_REBUILD_DEFERRAL_KEY = "fts_rebuild_deferral"
+
 __all__ = ["TITLE_SOURCE_DERIVED", "TITLE_SOURCE_LLM"]
 
 # CREATE TABLE IF NOT EXISTS session_admissions

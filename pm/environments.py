@@ -36,6 +36,19 @@ def installs_root() -> Path:
     return dependency_home_root() / "installs"
 
 
+def named_install_state_dir() -> Path | None:
+    """The state folder a launcher named for this process (``HERMES_INSTALL_STATE_DIR``), else ``None``.
+
+    A launcher names one when it starts Hermes on an interpreter it prepared, where the install's own
+    state cannot be used: a sandbox that may read the selected environment and nothing else still
+    sees that folder, cannot read or lock it, and would end at start on it. Such a process and its
+    children keep their locks and markers in the named folder.
+    """
+    # health: allow HX002 -- a launcher's fact about one process tree, read at start before any config loads
+    value = os.environ.get("HERMES_INSTALL_STATE_DIR", "").strip()
+    return Path(value) if value and Path(value).is_absolute() else None
+
+
 def install_state_dir(project_root: Path) -> Path:
     return installs_root() / install_key(project_root)
 
