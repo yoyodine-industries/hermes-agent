@@ -762,3 +762,21 @@ def hosted_owner(tmp_path, monkeypatch):
     thread.join()
     loop.close()
     store._db.close()
+
+
+# Minimal async-test runner for environments without pytest-asyncio (the shared prod venv):
+# runs a coroutine test function via asyncio.run. Skipped when pytest-asyncio is installed.
+try:  # pragma: no cover - environment probe
+    import pytest_asyncio as _pytest_asyncio  # noqa: F401
+except ImportError:  # pragma: no cover - exercised only in the shared venv
+    import asyncio as _asyncio
+    import inspect as _inspect
+
+    def pytest_pyfunc_call(pyfuncitem):
+        obj = pyfuncitem.obj
+        if not _inspect.iscoroutinefunction(obj):
+            return None
+        kwargs = {name: pyfuncitem.funcargs[name]
+                  for name in pyfuncitem._fixtureinfo.argnames if name in pyfuncitem.funcargs}
+        _asyncio.run(obj(**kwargs))
+        return True

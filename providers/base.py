@@ -14,7 +14,7 @@ from __future__ import annotations
 import logging
 import threading
 from dataclasses import KW_ONLY, dataclass, field
-from typing import TYPE_CHECKING, Any, Callable
+from typing import TYPE_CHECKING, Any, Callable, Mapping, Protocol, Required, TypedDict
 
 if TYPE_CHECKING:
     from agent.account_usage import AccountUsageSnapshot
@@ -136,6 +136,43 @@ class LazyHeaders(dict[str, str]):
 
     def update(self, *args: Any, **kwargs: Any) -> None:
         dict.update(self._resolved(), *args, **kwargs)
+
+
+class PKCESession(Protocol):
+    """In-flight browser PKCE sign-in returned by ``ProviderProfile.start_pkce_login``.
+
+    The session only exchanges the authorization code; it never saves credentials.
+    """
+
+    auth_url: str  # authorize URL the UI opens
+    expires_in: int  # seconds before the session lapses (optional attribute; core defaults to 600)
+    poll_interval: int  # UI poll cadence in seconds (optional attribute; core defaults to 2)
+
+    def wait_for_callback(self, *, cancelled: Callable[[], bool] | None = None) -> Mapping[str, Any] | None:
+        """Block until the loopback redirect arrives and return the token fields; ``None`` once
+        *cancelled* returns True or the session was closed/completed elsewhere; raise on timeout."""
+        ...
+
+    def submit_code(self, raw_code_or_url: str) -> Mapping[str, Any]:
+        """Exchange a pasted callback URL (``?code=...&state=...``) or bare code for token fields."""
+        ...
+
+    def close(self) -> None:
+        """Release the loopback listener; idempotent."""
+        ...
+
+
+class PKCEStartResult(TypedDict, total=False):
+    """Preferred ``start_pkce_login()`` return value.
+
+    ``on_complete(tokens) -> Mapping | None`` is the ONLY place credentials are saved: core calls it
+    once with the token fields inside the session's profile scope (and skips it when the session was
+    cancelled first); its optional ``account_email``/``email`` is shown in the UI. A bare
+    :class:`PKCESession` is still accepted, but then core saves nothing and only marks the provider active.
+    """
+
+    session: Required[PKCESession]
+    on_complete: Callable[[Mapping[str, Any]], Mapping[str, Any] | None]
 
 
 @dataclass
@@ -276,6 +313,27 @@ class ProviderProfile:
     # ``account_status() -> Mapping``: that card's live status (``logged_in``, ``source``, ``source_label``…);
     # subprocess- and network-free, it runs on every Accounts list. None = ``auth.get_auth_status(name)``.
     account_status: Callable[[], Any] | None = None
+    # ``start_pkce_login()``: in-app loopback PKCE sign-in (Desktop/CLI "Sign in with Google (AI Ultra)").
+    # The profile binds a loopback listener, builds the authorize URL and returns a
+    # :class:`PKCEStartResult` (or, for compatibility, a bare :class:`PKCESession`). Core calls
+    # ``wait_for_callback(cancelled=...)`` / ``submit_code(...)`` / ``close()``; ``on_complete`` saves
+    # the credentials.
+    start_pkce_login: Callable[[], PKCEStartResult | PKCESession] | None = None
+    # ``disconnect_account(mode="disconnect", sub=None) -> Mapping``: split local sign-out
+    # (``mode="sign_out"``) vs remote revocation + local wipe (``mode="disconnect"``) for Desktop/API.
+    disconnect_account: Callable[..., Any] | None = None
+    # Proactive OAuth refresh skew in seconds before ``expires_at_ms``; None = pool default (120 s).
+    proactive_refresh_margin_seconds: int | None = None
+    # Env names holding this provider's own secrets (tokens, client secrets): stripped from every
+    # spawned subprocess while the profile is registered. Empty = nothing extra is stripped.
+    secret_env_vars: tuple[str, ...] = ()
+    # The provider rotates refresh tokens on every use: its pool rows get the same single-grant,
+    # no-profile-fork handling as the built-in single-use-refresh providers.
+    single_use_refresh_token: bool = False
+    # True when ``create_client`` owns this provider's native transport: a client-creation error
+    # propagates instead of falling back to the standard OpenAI client, and the auxiliary api-key
+    # auto-discovery chain consults ``create_client(..., auxiliary_chain=True)``.
+    strict_client: bool = False
     # In-app device-code sign-in (Desktop "Login" button; the card's flow becomes ``device_code``):
     # ``start_device_login() -> {user_code, verification_url, expires_in, interval, state}`` asks the
     # provider for a code; ``poll_device_login(state) -> {status: pending|approved|denied|expired,
