@@ -33,7 +33,7 @@ import urllib.parse
 import urllib.request
 import uuid
 from pathlib import Path
-from tools.ansi_strip import sanitize_display_text
+from utils.text import sanitize_display_text
 
 BOT_CHAT_TITLE = "Bot Chat"
 _PEER_NAME_RE = re.compile(r"^[a-z0-9][a-z0-9_-]{0,63}$")

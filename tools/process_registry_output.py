@@ -19,7 +19,7 @@ def _not_found(session_id: str) -> dict:
 
 def _output_tail(session: ProcessSession, n: int) -> str:
     """Last *n* chars of the session output with ANSI sequences stripped."""
-    from tools.ansi_strip import strip_ansi
+    from utils.text import strip_ansi
 
     return strip_ansi(session.output_buffer[-n:])
 
