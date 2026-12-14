@@ -299,7 +299,7 @@ def catalog_hermes_error(entry: PluginCatalogEntry) -> Optional[str]:
     (:func:`~hermes_cli.plugins_manifest.requires_hermes_error`): same version source, same comparison, so
     a dev checkout or canary build is judged the same by both, and an unknown version never blocks."""
     from hermes_cli.plugins_manifest import requires_hermes_error, running_hermes_version
-    if not requires_hermes_error({"requires_hermes": entry.requires_hermes}):
+    if not requires_hermes_error({"name": entry.name, "requires_hermes": entry.requires_hermes}):
         return None
     return f"{entry.name} needs Hermes {entry.requires_hermes}; this is {running_hermes_version()}."
 

@@ -146,7 +146,7 @@ def held_for_newer_hermes(result: CheckResult) -> Optional[str]:
     if not result.min_hermes:
         return None
     from hermes_cli.plugins_manifest import requires_hermes_error, running_hermes_version
-    if not requires_hermes_error({"requires_hermes": result.min_hermes}):
+    if not requires_hermes_error({"name": result.name, "requires_hermes": result.min_hermes}):
         return None
     return f"needs Hermes {result.min_hermes}; this is {running_hermes_version()}"
 
