@@ -18,6 +18,18 @@ TITLE_SOURCE_LLM = "llm"
 #: it by name and neither may import the other.
 FTS_REBUILD_DEFERRAL_KEY = "fts_rebuild_deferral"
 
-__all__ = ["TITLE_SOURCE_DERIVED", "TITLE_SOURCE_LLM"]
+__all__ = ["TITLE_SOURCE_DERIVED", "TITLE_SOURCE_LLM", "path_is_under"]
+
+
+def path_is_under(path, root) -> bool:
+    """True when *path* is *root* or a file inside it (normcase, resolved).
+
+    Re-exported because the store and the admission ledger import it by this name; the one
+    implementation lives on the persistence side (``persistence.sqlite._state.common``) so a
+    containment test can never differ between the two.
+    """
+    from persistence.sqlite._state.common import path_is_under as _path_is_under
+
+    return _path_is_under(path, root)
 
 # CREATE TABLE IF NOT EXISTS session_admissions
