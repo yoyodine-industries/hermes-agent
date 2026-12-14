@@ -1783,7 +1783,13 @@ def require_readable_config_before_write(config_path: Optional[Path] = None) -> 
     except OSError as exc:
         raise _refuse_overwrite(config_path, "cannot be read", exc, _FIX_PERMS) from exc
     except Exception as exc:
+        from hermes_cli.config_read_errors import _is_yaml_engine_unavailable
         _warn_config_parse_failure(config_path, exc, fallback="refuse-write")
+        if _is_yaml_engine_unavailable(exc):
+            raise _refuse_overwrite(
+                config_path, "could not be parsed because the YAML engine (ruamel.yaml) is not "
+                "installed for this Python interpreter (it is NOT known to be malformed)", exc,
+                "Run hermes with the Python that has its dependencies, or install ruamel.yaml.") from exc
         raise _refuse_overwrite(
             config_path, "has a formatting error", exc, _FIX_YAML.format(backups=_backups_dir_display())) from exc
     if loaded is None:
@@ -3495,7 +3501,11 @@ def _cmd_config_check(args):
     """Non-interactive report of missing and stale configuration."""
     _print_banner("📋 Configuration Status")
 
-    current_ver, latest_ver = check_config_version(raise_on_parse_error=True)
+    try:
+        current_ver, latest_ver = check_config_version(raise_on_parse_error=True)
+    except InvalidUserConfigError as exc:
+        print(color(f"  ✗ {exc}", Colors.RED))
+        sys.exit(1)
     if current_ver >= latest_ver:
         print(f"  Config version: {current_ver} ✓")
     else:
