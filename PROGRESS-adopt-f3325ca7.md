@@ -1,0 +1,51 @@
+# PROGRESS MAP — hermes-agent adopt f3325ca7 onto overrides/live (t-d588f37340)
+
+Branch `adopt/base-f3325ca7`, golden worktree
+`/opt/hermes_sandbox/platform/work/platform-coder/hermes-agent-adopt-f3325ca7`.
+Pinned gate: `tests/hermes_cli/test_kanban_deploy_proof.py` = 72 passed, 1 skipped (re-run after every
+commit). Spine regression: `tests/persistence_sqlite/authority` = 347 passed.
+
+## Landed (all pushed)
+
+| sha | unit |
+|---|---|
+| 1f74df564f | persistence/ + session_persistence onto the upstream spine; B1/B3 re-applied; startup leases on the published phase vocabulary and claimed only when there is work |
+| 13af43347f | SessionStore no longer eagerly opens a store the spine pins |
+| 13dbbf353c | B4 ported (admission_class + per-class claim ORDER BY); pm/environments union |
+| 0649c829fd | ADMISSION_RETRY_AFTER_SECONDS re-homed; bot_mode_dm repointed |
+| 1667aece66 | per-class admission budgets + B4 oracle migrated (7 passed) |
+| f248b3d150 | gateway admission seam via a bridge (TO BE REPLACED — see ruling) |
+| de287285ed | worker-execution verbs repointed |
+| 5711bacacc | **B5 part 1**: PruneCriteria.include_auto_archived + `_ARCHIVED_ELIGIBLE_SQL`; `retention_window_census`; sessions_cmd:814 resolves |
+| 7087e2a630 | **B5 part 2**: chunked `prune_archived_messages` on the spine |
+
+## RULING ON THE ADMISSION SEAM (platform-stl, 2026-12-13)
+
+Option **B**, and upstream already carries the seam — reuse it, invent nothing:
+
+* `gateway/session_persistence.py::authority_persistence(authority)` → `authority.persistence`
+* `gateway/session_authority.py::admission_row(record)` (near :1542) → AdmissionRecord → dict
+
+So: delete `gateway/session_store_bridge.py` and repoint
+
+* `gateway/session_authority.py` — the 8+ call sites (`:328 :518 :675 :794 :829 :840 :895 :899 :907
+  :1100 :1129 :1156 :1181 :1238 :1278`) to `authority_persistence(self).admissions.<verb>(...)`, wrapping
+  record results in `admission_row(...)`; the pre-authority sites at `:1502/:1504` use the handle behind
+  `db` (`getattr(db, "_store", db).admissions.recover` / `.runtime.begin_epoch`).
+* `gateway/session_worker.py` — the three db-first wrappers → `authority_persistence(authority).worker_executions.<verb>`.
+* `gateway/session_stale_admissions.py` — `retire_stale_admissions` still has no spine equivalent (open question).
+* 4 blocked tests the same way, assertions intact.
+
+## Next, in order
+
+1. B5 oracles: `tests/persistence_sqlite/core/test_retention_window_census.py` and
+   `test_prune_reaches_auto_archived.py` — fixtures build `hermes_state.SessionDB` then touch `db._conn`
+   (refused by the façade). Migrate the fixture to backend + `store.holder()` + `ProfileScope`, the same
+   pattern already proven in `tests/gateway/test_admission_class_priority.py`.
+2. B6 — sidecar-blind `preflight_db_writability` arm in `persistence/sqlite/_state/repair.py` (function at
+   :559); drop `vacuum(truncate_checkpoint=False)`.
+3. Pass C measured (kanban #357 refusal, write guards, cron #360 + t_579bbf1a) with test names.
+4. Pass D measured (ac4b73c687 in gateway/run_turn_prepare.py, google.yaml b39209a8450d,
+   multiplex_profile_allowlist, #358/#359/#361, LanceDB, peer dm/run) with file:line.
+5. `python -m pm.build_env --source . --out .venv --group dev --group test`, then `scripts/run_tests.sh`.
+6. Push, PR vs `overrides/live` (never main), receipts on t-d588f37340, notify platform-stl + default.
