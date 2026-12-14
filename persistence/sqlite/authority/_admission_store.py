@@ -22,6 +22,7 @@ from persistence.core.errors import AuthorityRefusal
 
 from ._admission_owner import authorize_admission, close_discarded_turn
 from ._runtime import (
+
     _CANCEL_QUEUED,
     _admission,
     _epoch,
@@ -41,6 +42,55 @@ from ._runtime import (
     settle_steer_transfers,
     terminal_admission,
 )
+
+
+# ── per-class FIFO ────────────────────────────────────────────────────────────────────────────────
+# A person's queued input outranks an automation's, and seq keeps FIFO order inside a class. The
+# Python twin (:func:`admission_class`) is exactly the SQL expression below, so a caller that ranks
+# the queue in Python agrees with the ORDER BY the claim runs.
+AUTOMATION_DESCRIPTOR_PATHS = ('local_automation_v1', 'native_text_v1.automation')
+INTERACTIVE = 'person'
+AUTOMATION = 'automation'
+
+
+def _automation_row_sql(path: str) -> str:
+    """One shape's test over ``payload_json`` -- the SQL twin of the Python walk below.
+
+    ``COALESCE(json_type(...),'')='object'`` is the SQL spelling of ``isinstance(block, dict)``, so
+    a descriptor a transport wrote as a string or a list is not automation in either twin. The
+    COALESCE is load-bearing: an absent path makes ``json_type`` NULL and ``NULL = 'object'`` would
+    poison the whole OR with NULL."""
+    pointer = "'$." + path + "'"
+    return ("(COALESCE(json_type(payload_json," + pointer + "),'') = 'object'"
+            " AND json_extract(payload_json,'$." + path + ".turn_author') IS NULL)")
+
+
+_AUTOMATION_ROW_SQL = '(' + ' OR '.join(_automation_row_sql(path) for path in AUTOMATION_DESCRIPTOR_PATHS) + ')'
+_CLAIM_ORDER_SQL = _AUTOMATION_ROW_SQL + ', seq'
+
+
+def _automation_descriptors(payload):
+    """Every automation descriptor ``payload`` carries, in either shape the gateway writes."""
+    for path in AUTOMATION_DESCRIPTOR_PATHS:
+        block = payload
+        for key in path.split('.'):
+            block = block.get(key) if isinstance(block, dict) else None
+        if isinstance(block, dict):
+            yield block
+
+
+def admission_class(payload) -> str:
+    """``AUTOMATION`` or ``INTERACTIVE`` for an admission payload -- the same test as
+    ``_AUTOMATION_ROW_SQL`` in Python. An unrecognised payload is INTERACTIVE: holding back a hint
+    is recoverable, dropping a fact is not."""
+    if any(descriptor.get('turn_author') is None for descriptor in _automation_descriptors(payload)):
+        return AUTOMATION
+    return INTERACTIVE
+
+
+def admission_claim_rank(row) -> tuple:
+    """``(class_rank, seq)`` -- the order :func:`claim_session_input` drains a FIFO in."""
+    return (1 if admission_class(row.get('payload')) == AUTOMATION else 0, row.get('seq') or 0)
 
 __all__ = [
     "_ANY_HEAD",
@@ -181,7 +231,7 @@ def claim_session_input(holder, *, epoch: int, session_id: str, gate=None, head=
             raise AuthorityRefusal('unknown_execution')
         if blocked or workers:
             return None
-        row = conn.execute("SELECT * FROM session_admissions WHERE target_session_id=? AND status='queued' ORDER BY seq LIMIT 1", (session_id,)).fetchone()
+        row = conn.execute("SELECT * FROM session_admissions WHERE target_session_id=? AND status='queued' ORDER BY " + _CLAIM_ORDER_SQL + " LIMIT 1", (session_id,)).fetchone()
         if head is not _ANY_HEAD and (row['admission_id'] if row is not None else None) != head:
             return False
         if row is None:
