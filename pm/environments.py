@@ -49,6 +49,24 @@ def named_install_state_dir() -> Path | None:
     return Path(value) if value and Path(value).is_absolute() else None
 
 
+def refuse_dependency_change() -> None:
+    """Refuse to build a dependency environment from a process whose launcher named its state folder.
+
+    The environment would be recorded in that folder, where no process ever selects one, and the
+    command would report it installed.
+    """
+    if named_install_state_dir() is None:
+        return
+    from pm.package import InstallError
+
+    raise InstallError(
+        "venv",
+        "this Hermes runs on the Python environment its launcher chose "
+        "(HERMES_INSTALL_STATE_DIR is set), so dependency changes are refused here: "
+        "prepare the environment before the launch, or unset HERMES_INSTALL_STATE_DIR.",
+    )
+
+
 def install_state_dir(project_root: Path) -> Path:
     return installs_root() / install_key(project_root)
 
