@@ -15,10 +15,11 @@ import os
 
 from gateway.session_admission import admission_fingerprint
 from gateway.session_executor import SessionStoreRefused, run_session_write
-from hermes_state_runtime import (
-    RuntimeStoreError, _secret_digest, adopt_worker_execution,
-    mutate_worker_execution, register_worker_execution,
+from gateway.session_store_bridge import (
+    adopt_worker_execution, mutate_worker_execution, register_worker_execution,
 )
+from persistence.core.errors import AuthorityRefusal as RuntimeStoreError
+from persistence.sqlite.authority._runtime import _secret_digest
 
 _SCOPE = {'profile_id', 'session_id', 'execution_id', 'generation', 'pid', 'birth', 'secret'}
 

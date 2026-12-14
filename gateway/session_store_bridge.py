@@ -103,3 +103,23 @@ def admissions(db: Any) -> _Admissions:
 def runtime(db: Any) -> _Runtime:
     """The runtime ledger for *db*."""
     return _Runtime(db)
+
+
+# ── worker executions ────────────────────────────────────────────────────────────────────────────
+# The gateway passes these as db-first callables into its durable-write wrapper, so they keep that
+# shape here rather than becoming methods.
+
+def _workers(db: Any) -> Any:
+    return _repo(db, "worker_executions")
+
+
+def register_worker_execution(db: Any, **kwargs: Any):
+    return _mapping(_workers(db).register(**kwargs))
+
+
+def adopt_worker_execution(db: Any, **kwargs: Any):
+    return _mapping(_workers(db).adopt(**kwargs))
+
+
+def mutate_worker_execution(db: Any, **kwargs: Any):
+    return _mapping(_workers(db).persist_operation(**kwargs))
