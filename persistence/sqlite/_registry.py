@@ -437,67 +437,6 @@ def _release_header_probes_under(root: Path) -> None:
                 continue  # a tracked connection opened after the scan
 
 
-def release_idle_header_probes(max_idle_seconds: float, *, root: Path | str | None = None) -> int:
-    """Close this process's cached header probes nothing has read for *max_idle_seconds*; returns
-    how many were closed.
-
-    The bounded half of the probe cache. A multiplexed READER (``hermes dashboard``) opens each
-    profile's ``state.db`` read-only per request and closes it, but the lock-safe header probe
-    keeps one O_RDONLY fd per store for the life of the process -- so a store the dashboard once
-    listed stays a foreign holder forever and its owner-applied ``auto_vacuum`` rewrite is
-    skipped. Releasing the idle entries is what makes the dashboard a holder of only the stores it
-    is actually serving.
-
-    Same lock discipline as ``_release_header_probes_under``: a probe closes only while no other
-    descriptor in this process holds its inode, re-checked under the path's lifecycle lock and
-    ``offline_file_access``, so a store with a live connection (the gateway, an open chat) keeps
-    its probe. ``close_header_probe_if_idle`` re-checks the read timestamp under the probe lock,
-    so a probe read again after the snapshot survives this sweep.
-    """
-    from hermes_cli.sqlite_safe_read import LiveConnectionError, offline_file_access
-    from persistence.sqlite._state.dbfile import (
-        close_header_probe_if_idle, idle_header_probes, inodes_with_other_descriptors,
-    )
-
-    try:
-        under = Path(root).expanduser() if root is not None else None
-    except OSError:
-        under = Path(root) if root is not None else None
-    candidates: dict[str, tuple[Path, tuple[int, int, int]]] = {}
-    for key, entry in idle_header_probes(max_idle_seconds).items():
-        try:
-            path = Path(key).resolve()
-        except OSError:
-            path = Path(key)
-        if under is not None and not _path_is_under(path, under):
-            continue
-        candidates[key] = (path, entry)
-    if not candidates:
-        return 0
-    closed = 0
-    with _lock:
-        locks = {path: _path_lifecycle_lock_locked(path) for path, _entry in candidates.values()}
-    with contextlib.ExitStack() as stack:
-        for path in sorted(locks, key=str):  # one fixed order: two sweeps never deadlock
-            stack.enter_context(locks[path])
-        held_elsewhere = inodes_with_other_descriptors({entry[1:] for _path, entry in candidates.values()})
-        if held_elsewhere is None:
-            return 0  # descriptor table unreadable: unknown is unsafe
-        for key, (path, entry) in candidates.items():
-            if entry[1:] in held_elsewhere:
-                continue
-            try:
-                with offline_file_access(path, what="release the idle header probe of"):
-                    held = inodes_with_other_descriptors({entry[1:]})
-                    if held is None or entry[1:] in held:
-                        continue  # opened after the first scan, maybe through another pathname
-                    if close_header_probe_if_idle(key, entry, max_idle_seconds):
-                        closed += 1
-            except LiveConnectionError:
-                continue  # a tracked connection opened after the scan
-    return closed
-
-
 def other_generations_for_path(
     db_path: Path, *, exclude: Optional[StoreHolder] = None
 ) -> list[str]:
@@ -609,3 +548,65 @@ def release_or_close(db: StoreHolder) -> None:
     plain ``db.close()``: read-only opens, CLI one-shots and test fakes fall back."""
     if not release(db):
         _close_quietly(db, "release_or_close fallback close failed")
+
+
+def release_idle_header_probes(max_idle_seconds: float, *, root: Path | str | None = None) -> int:
+    """Close this process's cached header probes nothing has read for *max_idle_seconds*; returns
+    how many were closed.
+
+    The bounded half of the probe cache. A multiplexed READER (``hermes dashboard``) opens each
+    profile's ``state.db`` read-only per request and closes it, but the lock-safe header probe
+    keeps one O_RDONLY fd per store for the life of the process -- so a store the dashboard once
+    listed stays a foreign holder forever and its owner-applied ``auto_vacuum`` rewrite is
+    skipped. Releasing the idle entries is what makes the dashboard a holder of only the stores it
+    is actually serving.
+
+    Same lock discipline as ``_release_header_probes_under``: a probe closes only while no other
+    descriptor in this process holds its inode, re-checked under the path's lifecycle lock and
+    ``offline_file_access``, so a store with a live connection (the gateway, an open chat) keeps
+    its probe. ``close_header_probe_if_idle`` re-checks the read timestamp under the probe lock,
+    so a probe read again after the snapshot survives this sweep.
+    """
+    from hermes_cli.sqlite_safe_read import LiveConnectionError, offline_file_access
+    from persistence.sqlite._state.dbfile import (
+        close_header_probe_if_idle, idle_header_probes, inodes_with_other_descriptors,
+    )
+
+    try:
+        under = Path(root).expanduser() if root is not None else None
+    except OSError:
+        under = Path(root) if root is not None else None
+    candidates: dict[str, tuple[Path, tuple[int, int, int]]] = {}
+    for key, entry in idle_header_probes(max_idle_seconds).items():
+        try:
+            path = Path(key).resolve()
+        except OSError:
+            path = Path(key)
+        if under is not None and not _path_is_under(path, under):
+            continue
+        candidates[key] = (path, entry)
+    if not candidates:
+        return 0
+    closed = 0
+    with _lock:
+        locks = {path: _path_lifecycle_lock_locked(path) for path, _entry in candidates.values()}
+    with contextlib.ExitStack() as stack:
+        for path in sorted(locks, key=str):  # one fixed order: two sweeps never deadlock
+            stack.enter_context(locks[path])
+        held_elsewhere = inodes_with_other_descriptors({entry[1:] for _path, entry in candidates.values()})
+        if held_elsewhere is None:
+            return 0  # descriptor table unreadable: unknown is unsafe
+        for key, (path, entry) in candidates.items():
+            if entry[1:] in held_elsewhere:
+                continue
+            try:
+                with offline_file_access(path, what="release the idle header probe of"):
+                    held = inodes_with_other_descriptors({entry[1:]})
+                    if held is None or entry[1:] in held:
+                        continue  # opened after the first scan, maybe through another pathname
+                    if close_header_probe_if_idle(key, entry, max_idle_seconds):
+                        closed += 1
+            except LiveConnectionError:
+                continue  # a tracked connection opened after the scan
+    return closed
+

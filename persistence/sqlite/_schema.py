@@ -1073,7 +1073,6 @@ def _init_schema(holder: StoreHolder):
     # _MAX_LEASE_S=900. Honest worst case: a genuinely wedged DB init delays supervisor respawn by up to
     # the lease duration. Per-chunk renewal would shrink that, but adds complexity to the migration
     # loops for a rare failure mode.
-    report_startup_progress(600.0, phase="state_db_init_schema")
     from persistence.sqlite.conversation._store.legacy_refusal import (
         LEGACY_REFUSAL_REPAIR_DONE, advance_legacy_refusal_repair,
     )
@@ -1081,6 +1080,18 @@ def _init_schema(holder: StoreHolder):
     if conn is None:
         raise sqlite3.ProgrammingError(f"SessionDB for {holder.db_path} is closed")
     cursor = conn.cursor()
+    # The lease protects the watchdog from misreading a LONG open as a parked deadlock. A
+    # store already at SCHEMA_VERSION does none of that work (declarative column
+    # reconciliation with nothing to add, no data migration), so leasing on every warm boot
+    # buys no protection and inflates the supervisor's deadline: read the stamp first and
+    # lease only when there is work to do.
+    try:
+        _stamp = conn.execute("SELECT version FROM schema_version LIMIT 1").fetchone()
+    except sqlite3.Error:  # table missing: a fresh store, the expensive path
+        _stamp = None
+    _version_now = _stamp[0] if _stamp and _stamp[0] is not None else None
+    if _version_now is None or int(_version_now) < SCHEMA_VERSION:
+        report_startup_progress(600.0, phase="store_open")  # gateway.startup_progress.PHASE_STORE_OPEN
     cursor.executescript(SCHEMA_SQL)
     # Before the table rebuilds below: renaming a table re-parses every trigger, and the retired
     # index's triggers name a tokenizer this process cannot load.
@@ -1211,8 +1222,10 @@ def _best_effort_backfill(version: int, *, stamps: bool, swallow: type[Exception
 def _run_data_migrations(holder: StoreHolder, cursor: sqlite3.Cursor, current_version: int, fts5_available: bool) -> None:
     """Version-gated chain for DATA migrations only (row backfills); column additions never
     belong here. Advances schema_version at the end unless FTS5 is unavailable."""
-    # Renew the lease: the chain can rewrite whole tables on large DBs.
-    report_startup_progress(600.0, phase="state_db_data_migrations")
+    # Renew the lease only when this chain will actually rewrite tables: a store already at
+    # SCHEMA_VERSION has no pending data migration.
+    if current_version < SCHEMA_VERSION:
+        report_startup_progress(600.0, phase="data_migrations")  # gateway.startup_progress.PHASE_DATA_MIGRATIONS
     # (v10 trigram backfill and v11 inline FTS re-index were superseded by v23 and removed.)
     # v11 (SUPERSEDED by v23): re-index FTS5 tables to cover tool_name + tool_calls in inline mode
     # (#16751). v23 drops and rebuilds both FTS tables in external-content form, so running the v11

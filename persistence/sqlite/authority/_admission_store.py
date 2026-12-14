@@ -398,31 +398,6 @@ def recover_session_inputs(holder, *, epoch: int) -> int:
     return holder._execute_write(write)
 
 
-def release_session_input(holder, *, epoch: int, admission_id: str, generation: int) -> bool:
-    """Hand an unstarted claim back to its FIFO place: ``started`` -> ``queued`` at its own seq.
-
-    A drain that claimed a row and could not do the work releases it rather than settling it. The
-    row then pins the frontier at its own seq and is the first row the next pass retries, so no
-    later row can be claimed past it. Only the claim's own owner and generation may release it.
-
-    ``return_session_claim`` is the same two updates, but it RAISES ``AuthorityRefusal`` on a
-    stale claim and takes the queued owner epoch explicitly. A frontier release is exactly the
-    case where "somebody else already moved this row" must be a quiet ``False``, so this keeps the
-    bool contract the drain loop reads.
-    """
-    row = get_session_admission(holder, admission_id=admission_id)
-    if not row or row['status'] != 'started' or row['owner_epoch'] != epoch:
-        return False
-    if type(generation) is not int or row['generation'] != generation:
-        return False
-    try:
-        return_session_claim(holder, epoch=epoch, admission_id=admission_id,
-                             generation=generation, queued_owner_epoch=epoch)
-    except AuthorityRefusal:
-        return False
-    return True
-
-
 def _canonical_chain(conn, session_id):
     # Same selector as the store's get_compression_chain, on OUR transaction connection.
     from ..conversation._store.compression import _CHAIN_STEP_SQL
@@ -475,3 +450,29 @@ def resolve_unknown_session_input(holder, *, epoch: int, admission_id: str, gene
         conn.execute('UPDATE sessions SET runtime_revision=runtime_revision+1 WHERE id=?', (row['target_session_id'],))
         return _row(_admission(conn, admission_id))
     return holder._execute_write(write)
+
+
+def release_session_input(holder, *, epoch: int, admission_id: str, generation: int) -> bool:
+    """Hand an unstarted claim back to its FIFO place: ``started`` -> ``queued`` at its own seq.
+
+    A drain that claimed a row and could not do the work releases it rather than settling it. The
+    row then pins the frontier at its own seq and is the first row the next pass retries, so no
+    later row can be claimed past it. Only the claim's own owner and generation may release it.
+
+    ``return_session_claim`` is the same two updates, but it RAISES ``AuthorityRefusal`` on a
+    stale claim and takes the queued owner epoch explicitly. A frontier release is exactly the
+    case where "somebody else already moved this row" must be a quiet ``False``, so this keeps the
+    bool contract the drain loop reads.
+    """
+    row = get_session_admission(holder, admission_id=admission_id)
+    if not row or row['status'] != 'started' or row['owner_epoch'] != epoch:
+        return False
+    if type(generation) is not int or row['generation'] != generation:
+        return False
+    try:
+        return_session_claim(holder, epoch=epoch, admission_id=admission_id,
+                             generation=generation, queued_owner_epoch=epoch)
+    except AuthorityRefusal:
+        return False
+    return True
+

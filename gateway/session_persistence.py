@@ -9,7 +9,6 @@ import functools
 import logging
 import json
 import threading
-import time
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, Dict, Optional
 from utils import atomic_json_write
@@ -1158,27 +1157,8 @@ class SessionPersistenceMixin:
         return getattr(self, "_routing_fallback_baseline", None) is None
 
     def _save_sessions_json(self, data: dict[str, Any]) -> None:
-        """Write the legacy sessions.json mirror of the routing index (atomic + fsync).
-
-        Measured on every write. This is one full O(entries) rewrite of a single fleet-shared
-        file, and every whole-index save runs it under ``_save_lock`` inside a worker of the
-        shared default executor (``AsyncSessionStore`` offloads through ``asyncio.to_thread``) —
-        the same pool that serves ``worker.persist``. Without a per-write bytes/ms record,
-        contention on this path only surfaces later as another lane's receipt timeout, so the
-        cost is logged where it is paid.
-        """
-        path = self.sessions_dir / "sessions.json"
-        started = time.monotonic()
-        atomic_json_write(path, {"_README": _SESSIONS_JSON_README, **data}, mode=0o600)
-        elapsed_ms = (time.monotonic() - started) * 1000.0
-        try:
-            size = path.stat().st_size
-        except OSError:
-            size = -1
-        logger.info(
-            "sessions.json mirror: wrote %d bytes (%d entries) in %.1f ms",
-            size, len(data), elapsed_ms,
-        )
+        """Write the legacy sessions.json mirror of the routing index (atomic + fsync)."""
+        atomic_json_write(self.sessions_dir / "sessions.json", {"_README": _SESSIONS_JSON_README, **data}, mode=0o600)
 
     def _save_entries(self) -> None:
         """Snapshot latest state under ``_lock`` and persist after releasing it."""
@@ -1339,103 +1319,3 @@ class SessionPersistenceMixin:
                         # revision (it may lack the candidate and land after it): retry above it.
                         continue
                     return bool(publish_locked(current, state))
-
-    def _open_session_db_for_active_scope(self, db_path: Optional[Path] = None):
-        """SessionDB for the active profile scope. ``db_path`` pins the store; otherwise
-        ``_default_db_path()`` follows the context-local HERMES_HOME (resolved per call so
-        multiplexed profiles reach their own store). Handles are cached per path; failed opens enter
-        a bounded backoff during which callers keep using the JSONL fallback.
-
-        Resolving here rather than once in ``__init__`` is the whole fix for #88532: it lets the scoping
-        that the multiplexed inbound path already performs actually reach session storage.
-        """
-        from hermes_state import _default_db_path
-        from hermes_state_registry import acquire
-
-        path = Path(db_path) if db_path is not None else Path(_default_db_path())
-
-        def _open():
-            try:
-                return acquire(path)  # process-wide registry: one writer per path
-            except Exception as e:
-                if not _is_live_system_guard(e):
-                    print(f"[gateway] Warning: SQLite session store unavailable, falling back to JSONL: {e}")
-                raise
-
-        return self._db_handle_cache.get(path, _open, non_cacheable=_is_live_system_guard)
-
-    @property
-    def _routing_db(self):
-        """The one store that owns the routing index, whatever scope is active. ``_entries`` is one
-        flat dict holding every profile's keys, so it must persist to ONE file (``_routing_home``),
-        not whichever profile is scoped — otherwise a mid-turn rewrite and the unscoped startup
-        load see different copies and crash markers under a secondary profile go unrecovered. A
-        pinned handle still wins; bare test instances lacking the handle cache report no DB.
-
-        Reading it through ``_db`` made that file whichever profile happened to be scoped at the time: a
-        whole-index rewrite during one profile's turn copied every other profile's routing rows into that
-        profile's store, and startup — which runs unscoped — then loaded a different copy than the one the
-        last writer produced. See #66887.
-        """
-        pinned = self._pinned_db()
-        if pinned is not _DB_UNPINNED:
-            return pinned
-        home = getattr(self, "_routing_home", None)
-        try:
-            if home is None:
-                return self._db
-            return self._open_session_db_for_active_scope(db_path=home / "state.db")
-        except Exception:
-            return None
-
-    def _db_for_key(self, session_key: Optional[str]):
-        """The SessionDB holding *session_key*'s rows, whatever scope is active (the owning profile
-        is encoded in the key). ``_db`` follows the ambient HERMES_HOME that only the inbound message
-        path installs; unscoped background work (expiry watcher) would otherwise write profile rows
-        into the ROOT store until the stale-route self-heal drops a live conversation.
-
-        Background work runs unscoped while operating on every profile's keys out of the single process-wide
-        ``_entries`` dict — ``_session_housekeeping_watcher`` is the clearest case — so it reads and writes the
-        ROOT store for rows that actually live under ``profiles/<name>/state.db``. The two writers then
-        drift apart on the same logical session until the routing index disagrees with the row and the
-        #54878 self-heal drops a live conversation (#66887).
-        """
-        pinned = self._pinned_db()
-        if pinned is not _DB_UNPINNED:
-            return pinned
-        profile = self._named_profile_for_key(session_key)
-        if profile is None:
-            # Default-profile (``agent:main``) rows belong to the launch home, not to whichever
-            # profile's scope happens to be active: a scoped drain tick or cron mirror touching a
-            # default chat used to write its rows into the secondary's store (#102157's picture).
-            routing_home = getattr(self, "_routing_home", None)
-            if routing_home is None or not getattr(self.config, "multiplex_profiles", False):
-                return self._db
-            try:
-                return self._open_session_db_for_active_scope(db_path=routing_home / "state.db")
-            except Exception:
-                return None
-        home = self._profile_home_for_key(session_key)
-        if home is None:
-            # Falling back to the ambient store would split ONE session identity across two
-            # physical stores — fail closed; callers already handle a missing DB.
-            logger.warning(
-                "gateway.session: profile %r has no resolvable home (key %r); refusing to fall "
-                "back to the ambient store", profile, session_key)
-            return None
-        try:
-            return self._open_session_db_for_active_scope(db_path=home / "state.db")
-        except Exception:
-            return None  # same contract as ``_db``: a failed open degrades to JSONL fallback
-
-    def _db_for_session_id(self, session_id: Optional[str]):
-        """The SessionDB holding *session_id*'s row (owner from the index or a pre-published hint;
-        unknown ids fall back to the ambient store)."""
-        if not session_id:
-            return self._db
-        return self._db_for_key(self._owner_key_for_session_id(session_id))
-
-    def _routing_db_method(self, name: str):
-        """Bound ``_routing_db.<name>`` if the handle exists and has it, else None."""
-        method = getattr(self._routing_db or None, name, None)
-        return method if callable(method) else None

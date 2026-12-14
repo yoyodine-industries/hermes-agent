@@ -252,7 +252,7 @@ def _open_store(db_path: Path):
 
 
 def test_current_store_takes_no_data_migration_lease(tmp_path, monkeypatch):
-    from hermes_state_schema import SCHEMA_VERSION
+    from persistence.sqlite._schema_ddl import SCHEMA_VERSION
 
     calls = _watchdog_calls(monkeypatch)
     db_path = tmp_path / "state.db"
