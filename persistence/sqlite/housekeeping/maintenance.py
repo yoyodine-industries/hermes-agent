@@ -330,6 +330,14 @@ _WORKTREE_READ_BUSY_S = 2.0
 #: Sessions per ``IN (...)`` batch in the retention census (SQLite's bound-parameter ceiling).
 _CENSUS_CHUNK = 500
 
+#: The only sources whose archived rows the message-retention window may reach (a session that never
+#: ends is otherwise structurally out of session retention's reach). An empty tuple is fail-closed.
+MESSAGE_RETENTION_SOURCES: tuple = ("api_server",)
+#: Rows per retention chunk: bounded so one transaction never holds the write lock long.
+_ARCHIVED_MESSAGE_CHUNK_ROWS = 2000
+#: Pause between chunks: yields the write lock to a live gateway/CLI between transactions.
+_ARCHIVED_MESSAGE_PAUSE_S = 0.05
+
 
 def _inside_tree(worktree_path: str):
     """``inside(path) -> 0/1``: *path* is the tree or under it (native path identity: Windows is
@@ -599,6 +607,70 @@ class SQLiteSessionMaintenance(SessionPortability):
             session_id=SessionId(row["id"]), source=row["source"], title=row["title"], model=row["model"],
             started_at=row["started_at"], last_active=row["last_active"], ended_at=row["ended_at"],
             message_count=row["message_count"], archived=row["archived"]) for row in rows)
+
+    def prune_archived_messages(self, older_than_days: Optional[float] = None,
+                                sources: Optional[tuple] = None,
+                                chunk_rows: int = _ARCHIVED_MESSAGE_CHUNK_ROWS) -> int:
+        """Apply the DECLARED retention window to archived message ROWS of *sources* (card t_3e9bccd0).
+
+        Session retention keys on ``ended_at IS NOT NULL`` and idleness, so a source whose session is
+        written to forever (``api_server``'s canonical Bot Chat) is structurally out of its reach: the
+        session never ends and is never idle. The rows below the live window are compaction archive --
+        invisible to every model-facing read, unbounded by any policy.
+
+        The predicate is ALL of, in one statement: the owning session's ``source`` is in *sources* (an
+        empty tuple is fail-closed and deletes nothing); ``active = 0`` -- THE safety invariant, since
+        every model-facing read applies ``active = 1`` so no live turn can reference a row this deletes;
+        ``compacted = 1`` (the compaction archive, not Undo/Rewind rows); ``COALESCE(_compressed_summary,
+        0) = 0`` (a summary is display history, kept); and ``timestamp`` older than the window -- the
+        same one policy as ``sessions.retention_days``, no second knob.
+
+        Deletes in bounded chunks, each its own write transaction so the write lock is released between
+        chunks, renewing the startup-watchdog lease per chunk. Idempotent: a re-run matches only what is
+        still there. Returns the number of rows deleted.
+        """
+        if older_than_days is None or older_than_days < 0:
+            logger.warning(
+                "state.db message retention skipped: older_than_days=%r is outside the allowed range "
+                "(a whole number of days >= 0)", older_than_days)
+            return 0
+        source_list = tuple(MESSAGE_RETENTION_SOURCES if sources is None else sources)
+        if not source_list:
+            return 0
+        cutoff = time.time() - float(older_than_days) * 86400.0
+        where = ("m.session_id IN (SELECT s.id FROM sessions s WHERE s.source IN "
+                 f"({_placeholders(source_list)})) AND m.active = 0 AND m.compacted = 1 "
+                 "AND COALESCE(m._compressed_summary, 0) = 0 AND m.timestamp < ?")
+        params = (*source_list, cutoff)
+        holder = self._store.holder()
+
+        def _chunk(conn) -> list:
+            ids = [row[0] for row in conn.execute(
+                f"SELECT m.id FROM messages m WHERE {where} LIMIT {int(chunk_rows)}", params).fetchall()]
+            if ids:
+                # The FTS delete triggers own both indexes for a row whose session still exists, so the
+                # purge keeps pace with the delete (no explicit index work needed here).
+                conn.execute(f"DELETE FROM messages WHERE id IN ({_placeholders(ids)})", ids)
+            return ids
+
+        total = chunks = 0
+        while True:
+            # Renew per chunk: the delete is I/O-bound with ~zero CPU, which the watchdog's CPU fallback
+            # would misread as a parked deadlock.
+            report_startup_progress(900.0, phase="data_migrations")
+            ids = holder._execute_write(_chunk)
+            if not ids:
+                break
+            total += len(ids)
+            chunks += 1
+            # Yield the write lock between chunks: back-to-back BEGIN IMMEDIATE chunks starve a live
+            # gateway/CLI out of its lock retries.
+            time.sleep(_ARCHIVED_MESSAGE_PAUSE_S)
+        if total:
+            logger.info(
+                "state.db message retention: deleted %d archived message row(s) older than %.0f day(s) "
+                "from %s in %d chunk(s)", total, older_than_days, ",".join(source_list), chunks)
+        return total
 
     def retention_window_census(self, older_than_days: Optional[float] = None, source: Optional[str] = None, *,
                                 whole_lineages: bool = True, **filters) -> dict:

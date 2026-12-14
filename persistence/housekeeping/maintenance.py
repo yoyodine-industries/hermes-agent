@@ -369,6 +369,14 @@ class SessionMaintenance(Protocol):
         """The matching rows ordered by recency then ``started_at``; ``whole_lineages`` applies the prune's ancestor rule."""
         ...
 
+    def prune_archived_messages(self, older_than_days: Optional[float] = None,
+                                sources: Optional[tuple] = None,
+                                chunk_rows: int = 2000) -> int:
+        """Delete archived message ROWS of *sources* past the declared retention window, in bounded
+        chunks: ``active = 0`` and ``compacted = 1`` and no compaction summary, so the rule can only
+        touch rows no model-facing read can see. Idempotent; returns the number of rows deleted."""
+        ...
+
     def retention_window_census(self, older_than_days: Optional[float] = None, source: Optional[str] = None, *,
                                 whole_lineages: bool = True, **filters) -> dict:
         """What the retention window SELECTS and what it still HOLDS: ``selected_*`` is exactly the set
