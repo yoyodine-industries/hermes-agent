@@ -1,20 +1,29 @@
 """``hermes groups`` — operate a Hermes Group Chat (hosted room) without a client.
 
-A hosted room is not owned by Desktop, TUI or any WebSocket: its log, its roster and its
-authority epoch live in the ROOT install's ``shared-state.db`` (``hosted_rooms.default_db_path()``,
-``gateway/hosted_rooms.py:398``) — a coordination DB every process on the host may write. The
-*turns* are driven by the hosted-room worker the **gateway** supervises
+A hosted room is not owned by Desktop, TUI or any WebSocket. Its log, roster and authority epoch
+live in ONE store: the session store (``state.db``) of the home whose gateway owns it, or the ROOT
+install's ``shared-state.db`` for a room only a standalone backend holds (``gateway/hosted_room_stores.py``
+resolves which). The *turns* are driven by the hosted-room worker the **gateway** supervises
 (``gateway/run_startup.py`` → ``_ensure_hosted_room_worker``), which re-reads the room bindings
 on every poll (idle 5 s / active 0.25 s). So a room created from this CLI keeps running after the
 operator's laptop, Desktop, and even the dashboard go away.
 
-This verb therefore never speaks JSON-RPC, never starts a worker, never spawns a driver loop and
-never takes a lease: it opens :class:`~tui_gateway.hosted_room_service.HostedRoomService` over the
-store WITHOUT starting its runtime, and calls the same domain methods the ``groups.*`` RPC
-handlers call (``service.create_room`` / ``service.send`` / ``gateway.hosted_rooms.*``). Reusing
-the service object is mandatory rather than tidy: ``send`` resolves the room's authority epoch
-through ``_owned_authority()`` before appending, so a hand-rolled ``append_event`` could write
-under a stale epoch.
+Two paths, and the ready gateway wins:
+
+* **A gateway serves this home** — every verb is forwarded to it over the same host-scoped grant
+  native Desktop holds (``tui_gateway/owner_forward.forward_rpc``). The owner claims the room's
+  ownership inside the write's transaction, wakes the driver and fences the epoch, so the CLI can
+  never create a row the gateway will not drive and can never write under a stale authority. This
+  is the path that makes ``hermes groups`` and the Desktop the same writer.
+* **No gateway serves it** — the verb runs locally against the standalone store, exactly as before:
+  :class:`~tui_gateway.hosted_room_service.HostedRoomService` without its runtime, calling the same
+  domain methods the ``groups.*`` RPC handlers call (``service.create_room`` / ``service.send`` /
+  ``gateway.hosted_rooms.*``). Reusing the service object is mandatory rather than tidy: ``send``
+  resolves the room's authority epoch through ``_owned_authority()`` before appending, so a
+  hand-rolled ``append_event`` could write under a stale epoch. The gateway imports these rooms on
+  its next start (``gateway/hosted_rooms_gateway_import.py``), so nothing is stranded.
+
+``--db <path>`` always forces the local path: the caller named a store, not a gateway.
 
 Because no worker lives in this process, the ``groups.create``/``groups.send`` RPC "room worker
 unavailable" error shape (4123) is meaningless here and is never produced: creating a room on a
@@ -76,11 +85,101 @@ def _service(db_path: str | None = None):
 
 
 def _db_path(args: argparse.Namespace) -> Path:
-    """The room store this verb operates on: this install's, unless explicitly overridden."""
+    """An EXPLICITLY overridden room store (``--db``), or the install's standalone store.
+
+    Only a ``--db`` override lands here. Every other call resolves its store through
+    :mod:`gateway.hosted_room_stores`, because the room a view shows is not always in the
+    standalone store: the gateway imports rooms into ``state.db`` and fences the source row.
+    """
     from gateway.hosted_rooms import default_db_path
 
     override = getattr(args, "db", None)
     return Path(override) if override else default_db_path()
+
+
+def _home() -> Path:
+    """The home whose gateway owns this install's rooms (the one the CLI is running against)."""
+    from hermes_constants import get_hermes_home
+
+    return Path(get_hermes_home())
+
+
+def _owner() -> tuple[Path, Any] | None:
+    """``(home, endpoint)`` of the gateway that answers for this install's rooms, or ``None``.
+
+    A multiplex SECONDARY's own endpoint refuses every room call with ``permission_denied``: the
+    multiplexer serves the root home and owns the rooms there, while the secondary's
+    ``HERMES_HOME`` is ``profiles/<seat>``. So a secondary resolves through
+    ``control_home_for`` and its calls are forwarded to the control (root) home, which is where
+    every imported room lives — measured: forwarding a secondary's endpoint raised
+    ``permission_denied`` on all rooms, the root home answered at once.
+    """
+    from hermes_cli.gateway_runtime import control_home_for, discover_gateway_endpoint
+
+    home = _home()
+    discovery = discover_gateway_endpoint(home, timeout=5)
+    if discovery.state != "ready" or discovery.endpoint is None:
+        return None
+    control = Path(control_home_for(home, discovery.endpoint))
+    if control != home:
+        discovery = discover_gateway_endpoint(control, timeout=5)
+        if discovery.state != "ready" or discovery.endpoint is None:
+            return None
+        home = control
+    return home, discovery.endpoint
+
+
+def _owner_endpoint():
+    """The owning gateway's endpoint, or ``None`` (no gateway serves this install)."""
+    owner = _owner()
+    return owner[1] if owner is not None else None
+
+
+def _forward(args: argparse.Namespace, method: str, params: dict[str, Any]) -> dict[str, Any] | None:
+    """The owning gateway's answer to ``method``, or ``None`` when this process must run it.
+
+    Forwarding is what makes the CLI the same writer the Desktop is: the gateway claims the room's
+    ownership, wakes its worker and fences the write inside its own transaction. A ``--db`` override
+    always runs locally (the caller named a store, not a gateway), and so does a room that lives
+    ONLY in the un-imported standalone store: the owner does not hold it and refuses ``groups.*``
+    on it, which is exactly how a live gateway turned ``hermes groups state`` on
+    ``room-platform-strategy`` into ``permission_denied``.
+    """
+    if getattr(args, "db", None):
+        return None
+    room_id = str(params.get("room_id") or "")
+    if room_id and method != "groups.create":
+        from gateway.hosted_room_stores import standalone_holder
+
+        if standalone_holder(room_id) == "local":
+            return None
+    owner = _owner()
+    if owner is None:
+        return None
+    home, endpoint = owner
+    from tui_gateway import owner_forward
+
+    reply = owner_forward.forward_rpc(home, endpoint, method, params)
+    return reply if isinstance(reply, dict) else {}
+
+
+def _room_db(room_id: str) -> Path:
+    """The store that serves ``room_id`` (see :func:`gateway.hosted_room_stores.find_room_store`)."""
+    from gateway.hosted_room_stores import find_room_store
+    from gateway.hosted_rooms import RoomNotFoundError
+
+    store = find_room_store(room_id)
+    if store is None:
+        raise RoomNotFoundError("hosted room not found")
+    return store
+
+
+def _merged_rooms(*, include_disbanded: bool = False) -> list[dict[str, Any]]:
+    """Every hosted room on this install, whichever store serves it."""
+    from gateway.hosted_room_stores import merged_rooms
+
+    return [room for _, room in merged_rooms(include_disbanded=include_disbanded)]
+
 
 
 def _parse_member(spec: str, index: int) -> dict[str, Any]:
@@ -107,8 +206,12 @@ def _room_id(requested: str | None) -> str:
 def _cmd_create(args: argparse.Namespace) -> int:
     members = [_parse_member(spec, index) for index, spec in enumerate(args.member)]
     room_id = _room_id(args.room_id)
-    service = _service(getattr(args, "db", None))
-    room = service.create_room(room_id=room_id, name=args.name, members=members)
+    reply = _forward(args, "groups.create", {"room_id": room_id, "name": args.name, "members": members})
+    if reply is not None:
+        room = reply.get("room") or {}
+    else:
+        service = _service(getattr(args, "db", None))
+        room = service.create_room(room_id=room_id, name=args.name, members=members)
     roster = ", ".join(f"@{m['handle']} ({m['profile']})" for m in room.get("members") or [])
     return _ok(
         f"created hosted room {room_id!r} ({room.get('name')}) with {len(room.get('members') or [])} "
@@ -130,12 +233,19 @@ def _cmd_send(args: argparse.Namespace) -> int:
         return _fail("message text is empty", as_json=args.json)
     from gateway.hosted_rooms import user_event_id
 
-    service = _service(getattr(args, "db", None))
-    event = service.send(
-        room_id=args.room_id,
-        event_id=user_event_id(args.event_id or secrets.token_hex(16)),
-        payload={"text": text, "thread_id": args.thread_id},
-        actor_id="cli")
+    event_id = user_event_id(args.event_id or secrets.token_hex(16))
+    reply = _forward(args, "groups.send", {
+        "room_id": args.room_id, "event_id": event_id,
+        "payload": {"text": text, "thread_id": args.thread_id}})
+    if reply is not None:
+        event = reply.get("event") or {}
+    else:
+        db_path = _db_path(args) if getattr(args, "db", None) else _room_db(args.room_id)
+        service = _service(str(db_path))
+        event = service.send(
+            room_id=args.room_id, event_id=event_id,
+            payload={"text": text, "thread_id": args.thread_id},
+            actor_id="cli")
     return _ok(
         f"appended {event.get('kind')} seq={event.get('seq')} to {args.room_id!r}; "
         "the gateway's room worker will run the members' turns",
@@ -143,15 +253,32 @@ def _cmd_send(args: argparse.Namespace) -> int:
 
 
 def _cmd_list(args: argparse.Namespace) -> int:
+    from gateway.hosted_room_stores import page
     from gateway.hosted_rooms import MAX_ROOM_LIST_LIMIT, list_rooms
 
     limit = args.limit or MAX_ROOM_LIST_LIMIT
-    rooms = list_rooms(
-        _db_path(args),
-        include_disbanded=args.include_disbanded, limit=limit, offset=args.offset)
+    include = bool(args.include_disbanded)
+    if getattr(args, "db", None):
+        rooms = list_rooms(_db_path(args), include_disbanded=include, limit=limit, offset=args.offset)
+        next_offset = args.offset + limit if len(rooms) == limit else None
+    else:
+        reply = _forward(args, "groups.list", {
+            "limit": limit, "offset": args.offset, "include_disbanded": include})
+        if reply is not None:
+            rooms = list(reply.get("rooms") or [])
+            next_offset = reply.get("next_offset")
+            if not args.offset:
+                # The gateway lists only the rooms it owns. A room still held by the standalone
+                # backend is real and must not disappear from this view (the gateway imports it
+                # on its next start), so the first page carries those too.
+                seen = {str(room.get("room_id")) for room in rooms}
+                rooms += [room for room in _merged_rooms(include_disbanded=include)
+                          if str(room.get("room_id")) not in seen]
+        else:
+            rooms, next_offset = page(_merged_rooms(include_disbanded=include),
+                                      offset=args.offset, limit=limit)
     if args.json:
-        print(json.dumps({"rooms": rooms, "next_offset": args.offset + limit if len(rooms) == limit else None},
-                         indent=2, sort_keys=True))
+        print(json.dumps({"rooms": rooms, "next_offset": next_offset}, indent=2, sort_keys=True))
         return 0
     if not rooms:
         print("no hosted rooms on this install")
@@ -166,8 +293,13 @@ def _cmd_list(args: argparse.Namespace) -> int:
 def _cmd_state(args: argparse.Namespace) -> int:
     from gateway.hosted_rooms import room_state
 
-    db_path = _db_path(args)
-    room = room_state(db_path, room_id=args.room_id, include_disbanded=args.include_disbanded)
+    reply = _forward(args, "groups.state", {
+        "room_id": args.room_id, "include_disbanded": bool(args.include_disbanded)})
+    if reply is not None:
+        room = reply.get("room") or {}
+    else:
+        db_path = _db_path(args) if getattr(args, "db", None) else _room_db(args.room_id)
+        room = room_state(db_path, room_id=args.room_id, include_disbanded=args.include_disbanded)
     if args.json:
         print(json.dumps({"room": room}, indent=2, sort_keys=True))
         return 0
@@ -186,10 +318,16 @@ def _cmd_state(args: argparse.Namespace) -> int:
 def _cmd_log(args: argparse.Namespace) -> int:
     from gateway.hosted_rooms import read_events
 
-    db_path = _db_path(args)
-    page = read_events(
-        db_path, room_id=args.room_id, since_seq=args.since, limit=args.limit,
-        include_disbanded=args.include_disbanded)
+    reply = _forward(args, "groups.log", {
+        "room_id": args.room_id, "since_seq": args.since, "limit": args.limit,
+        "include_disbanded": bool(args.include_disbanded)})
+    if reply is not None:
+        page = reply
+    else:
+        db_path = _db_path(args) if getattr(args, "db", None) else _room_db(args.room_id)
+        page = read_events(
+            db_path, room_id=args.room_id, since_seq=args.since, limit=args.limit,
+            include_disbanded=args.include_disbanded)
     if args.json:
         print(json.dumps(page, indent=2, sort_keys=True))
         return 0
@@ -208,7 +346,14 @@ def _cmd_disband(args: argparse.Namespace) -> int:
     from gateway.hosted_rooms import (
         disband_room, local_authority_gateway_id, room_state)
 
-    db_path = _db_path(args)
+    reply = _forward(args, "groups.disband", {
+        "room_id": args.room_id, "cancel_id": "cli-disband"})
+    if reply is not None:
+        tombstone = reply.get("tombstone") or {}
+        return _ok(
+            f"disbanded hosted room {args.room_id!r} at {tombstone.get('disbanded_at')}",
+            payload={"tombstone": tombstone}, as_json=args.json)
+    db_path = _db_path(args) if getattr(args, "db", None) else _room_db(args.room_id)
     state = room_state(db_path, room_id=args.room_id, include_disbanded=True)
     gateway_id = local_authority_gateway_id()
     if str(state.get("authority_gateway_id")) != gateway_id:
@@ -239,12 +384,18 @@ def cmd_groups(args: argparse.Namespace) -> int:
         return 2
     from gateway.hosted_room_discussion import DiscussionValidationError
     from gateway.hosted_rooms import HostedRoomError
+    from hermes_cli.gateway_client import GatewayClientError, GatewayRPCError
 
     try:
         return handler(args)
-    except (HostedRoomError, DiscussionValidationError, ValueError) as exc:
+    except (HostedRoomError, DiscussionValidationError, GatewayClientError, ValueError) as exc:
         room_id = getattr(args, "room_id", None)
-        return _fail(f"{room_id}: {exc}" if room_id else str(exc), as_json=getattr(args, "json", False))
+        detail = str(exc)
+        data = getattr(exc, "data", None)
+        if isinstance(exc, GatewayRPCError) and isinstance(data, dict) and data.get("detail"):
+            detail = f"{detail}: {data['detail']}"
+        return _fail(f"{room_id}: {detail}" if room_id else detail,
+                     as_json=getattr(args, "json", False))
     except BrokenPipeError:
         return 0
 
@@ -254,10 +405,13 @@ def build_groups_parser(subparsers) -> None:
     parser = subparsers.add_parser(
         "groups",
         help="Hosted Group Chat rooms (create/send/list/state/log/disband) without Desktop",
-        description="Operate a hosted Group Chat room directly on this install's room store "
-                    "(the ROOT shared-state.db). The room is driven by the GATEWAY's hosted-room "
-                    "worker, so it keeps running with no Desktop, TUI or dashboard attached. "
-                    "This verb starts no worker of its own and needs no dashboard credential.",
+        description="Operate a hosted Group Chat room directly on this install's room store. A "
+                    "ready gateway is asked first (the same host-scoped path native Desktop uses), "
+                    "so the room is owned and driven by the process that serves it; with no gateway "
+                    "running the verb operates the standalone store and the gateway imports the "
+                    "room on its next start. Either way the room keeps running with no Desktop, "
+                    "TUI or dashboard attached: this verb starts no worker of its own and needs no "
+                    "dashboard credential.",
         epilog=(
             "Examples:\n"
             "  hermes groups create --name 'Platform Team' "
