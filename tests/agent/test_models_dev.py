@@ -99,6 +99,11 @@ class TestProviderMapping:
         assert PROVIDER_TO_MODELS_DEV["xai"] == "xai"
         assert PROVIDER_TO_MODELS_DEV["xai-oauth"] == "xai"
 
+    def test_google_ai_ultra_uses_google_catalog(self):
+        assert PROVIDER_TO_MODELS_DEV["gemini"] == "google"
+        assert PROVIDER_TO_MODELS_DEV["google"] == "google"
+        assert PROVIDER_TO_MODELS_DEV["google-ai-ultra"] == "google"
+
 
 
 
