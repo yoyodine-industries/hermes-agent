@@ -152,6 +152,12 @@ async def keyed_turn(table, key, *, queued=None):
 
 
 class SessionAuthority:
+    @property
+    def db(self):
+        """SQLite holder for paths that still speak the legacy SessionDB connection API
+        (admission frontier / cadence watcher): the persistence handle's own bound store."""
+        return self.persistence._bound_store().holder()
+
     def __init__(self, runner, *, profile_id, instance_id, epoch, persistence):
         self.runner = runner
         self.profile_id = profile_id

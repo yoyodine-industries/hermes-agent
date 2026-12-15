@@ -34,7 +34,16 @@ from gateway.systemd_scope import (
 
 from agent.completion_notices.rendering import (
     format_process_notification, heartbeat_output_tail, is_child_process_notification, should_surface_notification)
-THEIRS
+from terminal_backends.process_registry_checkpoint import ProcessCheckpointMixin
+from terminal_backends.process_registry_env_scope import ProcessEnvScopeMixin
+from terminal_backends.process_registry_output_log import ProcessOutputLogMixin, open_output_log, record_exit_command, worker_output_log
+from terminal_backends.process_registry_ownership import ProcessOwnershipMixin
+from terminal_backends.process_registry_termination import ProcessTerminationMixin
+from terminal_backends.process_registry_results import load_completed_results, output_tail, save_completed_result
+from terminal_backends.process_registry_env_log import fallback_exit_code, log_delta_command, parse_log_delta_reply
+from terminal_backends.process_registry_wsl import _is_wsl_launcher_command
+from terminal_backends.process_registry_wait import max_wait_timeout
+
 logger = logging.getLogger(__name__)
 
 def _checkpoint_path() -> Path:
@@ -86,7 +95,22 @@ WATCH_GLOBAL_WINDOW_SECONDS = 10
 WATCH_GLOBAL_COOLDOWN_SECONDS = 30
 
 
-THEIRSdef _completion_output(session: "ProcessSession") -> dict:
+def format_uptime_short(seconds: int) -> str:
+    s = max(0, int(seconds))
+    if s < 60:
+        return f"{s}s"
+    mins, secs = divmod(s, 60)
+    if mins < 60:
+        return f"{mins}m {secs}s"
+    hours, mins = divmod(mins, 60)
+    return f"{hours}h {mins}m"
+
+
+def _not_found(session_id: str) -> dict:
+    return {"status": "not_found", "error": f"No process with ID {session_id}"}
+
+
+def _completion_output(session: "ProcessSession") -> dict:
     """``output`` sized by the session's ``completion_output_chars`` plus ``output_cut`` when trimmed.
 
     Shared by the completion notification AND the wait/poll/kill snapshots: a bot in an api_server

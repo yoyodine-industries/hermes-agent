@@ -601,8 +601,7 @@ class InProcessCronScheduler(CronScheduler):
         """Tick every profile's store, each scoped via ``_profile_cron_scope``. ``profile_gate(name,
         home)``, when given, is consulted every cycle; a rejected profile is neither ticked nor
         heartbeated."""
-        from cron.scheduler import tick as cron_tick
-from cron.scheduler import CronSubstrateDenied, CronTickYielded, _is_fd_exhaustion
+        from cron.scheduler import CronSubstrateDenied, CronTickYielded, _is_fd_exhaustion
         from cron.jobs import clear_ticker_error, record_ticker_error, record_ticker_heartbeat
         from cron.scheduler_ownership import register_ticked_homes
         from cron.dispatch_hold import note_dispatching, note_held_profiles

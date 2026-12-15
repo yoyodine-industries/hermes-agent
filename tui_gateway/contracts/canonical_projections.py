@@ -75,33 +75,6 @@ class CanonicalBotDeliverParams(Params):
     notification_category: str | None = None
 
 
-class CanonicalBotDeliverResult(Result):
-    """A delivery's receipt. It names its admission, unless ``refused``: the FIFO refused the
-    delivery before anything was committed (``gateway/session_bot.py``), a terminal ``failed``
-    receipt with no admission that the relay settles as the sender's answer."""
-
-    status: str
-    delivery_id: str
-    profile_home: str
-    session_id: str
-    admission_id: str | None = None
-    admitted_at: str | None = None
-    refused: Literal[True] | None = None
-    message: str
-    reply: str | None = None
-    retry_admission_id: str | None = None
-    error: str | None = None
-    reason: str | None = None
-    # The target Bot Chat's live state at answer time (``gateway/session_bot_state.py``); never stored.
-    target_state: Literal['idle', 'working', 'waiting_approval', 'waiting_clarify', 'paused'] | None = None
-
-    @model_validator(mode='after')
-    def _admitted_or_refused(self):
-        if (self.admission_id is None) != (self.refused is True) or (self.refused and self.status != 'failed'):
-            raise ValueError('a deliver result names its admission, or is a refused failed receipt without one')
-        return self
-
-
 class CanonicalBotCancelParams(Params):
     profile: str | None = None
     id: str
