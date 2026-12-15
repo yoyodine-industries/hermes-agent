@@ -75,6 +75,11 @@ class CanonicalBotDeliverParams(Params):
     notification_category: str | None = None
 
 
+# Compatibility name used by #372 callers/tests: the canonical bot delivery result is now the
+# shared BotRelayDeliverResult (which carries the optional admitted_at contract).
+CanonicalBotDeliverResult = BotRelayDeliverResult
+
+
 class CanonicalBotCancelParams(Params):
     profile: str | None = None
     id: str

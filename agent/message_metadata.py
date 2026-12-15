@@ -8,7 +8,7 @@ from typing import Any, List, Mapping, MutableMapping, Optional, TypeVar
 from agent.conversation_compression_archive import MERGED_DURABLE_ROWS, RETIRED_DURABLE_ROWS, UNNAMED_DURABLE_ROWS
 from session_rules.turns import (
     INFLIGHT_TASK_RESTATEMENT, _display_metadata_str, index_tool_call_uids, message_uid_or_none, mint_uid, resolve_tool_call_uid,
-    withheld_prompt_text,
+    uid_list, withheld_prompt_text,
 )
 
 
