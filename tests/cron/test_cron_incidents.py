@@ -56,7 +56,7 @@ def _tick_failing(job, tmp_path, deliveries, error="boom unrelated", *, settle=F
     def fake_deliver(execution_id, jb, content, **kwargs):
         deliveries.append(content)
         if settle and kwargs.get("for_failure"):
-            sched._mark_incident_alerted(jb.get("_failure_incident_id"))
+            sched._mark_incident_alerted(jb.get("_failure_incident_id"), jb)
         return {"status": "pending"}
 
     with cron_jobs.use_cron_store(tmp_path), \

@@ -136,9 +136,13 @@ def _fallback_chain_phrase(job: Optional[dict] = None) -> str:
 
 
 def _failure_streak_nudge(job: dict) -> str:
-    """Review nudge when a recurring job keeps failing, else "". The failure message is delivered
-    BEFORE mark_job_run records this run, hence stored ``failure_streak`` + 1. Threshold:
-    ``cron.failure_nudge_threshold`` (default 3, 0 disables)."""
+    """What the system DID when a recurring job keeps failing: the incident act's statement.
+
+    No human instruction is the remedy (ruling t-5d13c2c10e): the act already filed the card and
+    parked the job, and the notice names the card, board, owner and resume condition; when the
+    act declined (below threshold) it states the threshold and when the act will fire.
+    ``cron.failure_nudge_threshold`` (default 3, 0 disables) is the transient-class threshold.
+    """
     schedule_kind = (job.get("schedule") or {}).get("kind")
     if schedule_kind not in {"cron", "interval"}:
         return ""
@@ -153,15 +157,9 @@ def _failure_streak_nudge(job: dict) -> str:
         threshold = 3
     if threshold <= 0:
         return ""
-    streak = int(job.get("failure_streak") or 0) + 1  # +1 = this run
-    if streak < threshold:
-        return ""
-    job_ref = job.get("name") or job.get("id") or "this job"
-    return (
-        f"\nThis job has failed {streak} runs in a row — worth a review. "
-        f"Fix its prompt/config, or pause it with `hermes cron pause {job_ref}` "
-        "(resume/remove also available) to stop the noise."
-    )
+    from cron.incident_act import notice_text
+
+    return notice_text(job, job.get("_incident_act"), job.get("_failure_incident_id"))
 
 
 def _detect_gateway_code_skew() -> tuple[str, str] | None:
@@ -400,19 +398,18 @@ def _upsert_incident_for_failure(
     already went out) -> suppress the per-run ping. Store errors log at debug; the caller delivers
     as if none existed."""
     try:
-        from cron.incidents import UNREACHABLE_PATH, get_incident, upsert_incident
+        from cron.incidents import get_incident, upsert_incident
 
-        incident_id, is_new = upsert_incident(
+        incident_id, _is_new = upsert_incident(
             job["id"], str(error or ""), job_name=job.get("name"), output_file=output_file)
         incident = get_incident(incident_id)
         state = incident.get("state") if incident else None
         withheld = state == "closed" or (state == "alerted" and _repeat_alert_withheld(incident))
-        # A failure whose incident is NEW (first sighting, or a recurrence after a resolved one)
-        # ACTS: the classes that cannot run file one card routed to the lane that owns the fix.
-        # A repeat tick of a signature already open does not - the card is already there, and a
-        # comment per tick would bury it.
-        if is_new and (incident or {}).get("failure_type") == UNREACHABLE_PATH:
-            _act_on_unreachable_path_failure(job, error, incident_id=incident_id)
+        # Every recorded failure reaches the ONE deterministic act (``cron.incident_act``): the
+        # act itself decides by failure type whether to file now (N=1 classes) or at the
+        # transient threshold, files ONE card per incident id and parks the job.  A repeat tick
+        # of an incident that already names its card declines without a second card.
+        _act_on_incident(job, incident, incident_id)
         return withheld, incident_id
     except Exception as exc:
         logger.debug(
@@ -421,31 +418,33 @@ def _upsert_incident_for_failure(
         return False, None
 
 
-def _act_on_unreachable_path_failure(
-    job: dict, error: str, *, incident_id: Optional[str] = None
+def _act_on_incident(
+    job: dict, incident: Optional[dict], incident_id: Optional[str]
 ) -> None:
-    """Best-effort: the ``unreachable_path`` class files its ONE card (``cron/unreachable_path``).
+    """Best-effort: the unified incident act (``cron/incident_act``) for one failure.
 
-    The act is the terminal failure node for a job that CANNOT run: it routes the card to the
-    lane that owns the missing path and closes it on the job's next success. Every failure in
-    here is already recorded on the incident row by the act itself, so nothing is swallowed;
-    the scheduler's own delivery must not depend on the board being reachable.
+    The act records its own outcome on the incident row (card id / board / error), so nothing
+    is swallowed; the scheduler's delivery must not depend on the board being reachable.
+    The result is kept on the job as a plain dict (the delivery queue serializes the job) so
+    the notice and the alerted gate read what the act did.
     """
+    if not incident_id or not incident:
+        return
     try:
-        from cron.unreachable_path import act_on_failure
+        from dataclasses import asdict
 
-        act_on_failure(
-            job["id"], str(error or ""), job_name=job.get("name"), incident_id=incident_id)
+        from cron.incident_act import act_on_incident
+
+        result = act_on_incident(incident, job, None)
+        job["_failure_incident_id"] = incident_id
+        job["_incident_act"] = asdict(result)
     except Exception as exc:
-        logger.debug("unreachable_path act failed for job %s: %s", job["id"], exc)
+        logger.debug("incident act failed for job %s: %s", job.get("id"), exc)
 
 
 def _resolve_incidents_for_recovered_job(job: dict) -> None:
     """Best-effort: a successful run marks the job's open incidents ``resolved`` (never touches an
     operator ``closed`` ack). Store errors log at debug; delivery is unaffected."""
-    # Close the cards first, while the rows still point at them: the close clears each row's card
-    # stamp, so the incident resolution that follows cannot cost a stale board read.
-    _close_unreachable_path_cards(job)
     try:
         from cron.incidents import close_incidents_for_recovered_job
 
@@ -454,19 +453,15 @@ def _resolve_incidents_for_recovered_job(job: dict) -> None:
         logger.debug("Incident store unavailable for job %s (delivery unaffected): %s", job["id"], exc)
 
 
-def _close_unreachable_path_cards(job: dict) -> None:
-    """Best-effort: the job ran OK, so the cards its unreachable-path failures filed are done."""
-    try:
-        from cron.unreachable_path import close_cards_for_recovered_job
+def _mark_incident_alerted(incident_id: Optional[str], job: Optional[dict] = None) -> None:
+    """Best-effort: mark incident ``alerted`` (no-op for closed; never resurrects an acked one).
 
-        close_cards_for_recovered_job(job["id"])
-    except Exception as exc:
-        logger.debug("unreachable_path recovery failed for job %s: %s", job["id"], exc)
-
-
-def _mark_incident_alerted(incident_id: Optional[str]) -> None:
-    """Best-effort: mark incident ``alerted`` (no-op for closed; never resurrects an acked one)."""
+    Only when the incident ACT ran for this failure (``job['_incident_act']`` is set): the
+    alerted state says an owner was reached, and the act is what reaches one.
+    """
     if not incident_id:
+        return
+    if job is not None and not job.get("_incident_act"):
         return
     try:
         from cron.incidents import set_incident_state
@@ -1448,7 +1443,7 @@ def drain_delivery_queue(adapters, loop) -> int:
         # (warning notifications suppressed) is a durable disposition, not an alert.
         if (not error and queued_for_failure
                 and not queued_job.get("_notification_all_targets_suppressed")):
-            _mark_incident_alerted(queued_job.get("_failure_incident_id"))
+            _mark_incident_alerted(queued_job.get("_failure_incident_id"), queued_job)
         return error
 
     return drain(send)
@@ -3292,7 +3287,7 @@ def _deliver_crash_failure(
         delivery_queued=job.get("last_delivery_queued"),
         notification_suppressed=bool(job.get("_notification_all_targets_suppressed")))
     if delivery_outcome in ("delivered", "not_configured"):
-        _mark_incident_alerted(failure_incident_id)
+        _mark_incident_alerted(failure_incident_id, job)
     return delivery_error, delivery_outcome
 
 

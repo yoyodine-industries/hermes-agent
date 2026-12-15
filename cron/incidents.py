@@ -124,6 +124,11 @@ def _initialize_schema(conn: sqlite3.Connection) -> None:
                           "unreachable_card_board TEXT")
     add_column_if_missing(conn, "cron_incidents", "unreachable_card_error",
                           "unreachable_card_error TEXT")
+    # The unified incident ACT (``cron/incident_act.py``) parks the job with its resume condition
+    # and stamps the parking on the row, so a parked job is explained where the failure is read.
+    add_column_if_missing(conn, "cron_incidents", "parked_at", "parked_at TEXT")
+    add_column_if_missing(conn, "cron_incidents", "resume_condition",
+                          "resume_condition TEXT")
     conn.execute(
         "CREATE INDEX IF NOT EXISTS idx_cron_incidents_job "
         "ON cron_incidents(job_id)"
@@ -398,6 +403,47 @@ def record_unreachable_card_closed(incident_id: Optional[str], card_id: Optional
             (str(incident_id), str(card_id)),
         )
         return bool(cursor.rowcount)
+
+
+def record_incident_parked(incident_id: str, resume_condition: str) -> bool:
+    """Stamp the park on the incident: when it parked and the condition that resumes the job."""
+    if not incident_id:
+        return False
+    now = _hermes_now().isoformat()
+    with _transaction() as conn:
+        cursor = conn.execute(
+            """UPDATE cron_incidents SET parked_at=?, resume_condition=? WHERE id=?""",
+            (now, str(resume_condition or ""), str(incident_id)),
+        )
+        return bool(cursor.rowcount)
+
+
+def unacted_incidents(*, older_than_minutes: float = 60.0, limit: int = 20) -> list[dict[str, Any]]:
+    """Incidents still in ``detected``/``alerted`` with NO card id, oldest first, age-bounded.
+
+    This is the backlog sweep's read: rows the per-failure hook never consumed (a
+    ``detected`` row was a terminal resting state before ``cron.incident_act``) and rows whose
+    filing failed.  ``last_seen_at`` carries a DST-varying offset, so age is compared by
+    instant (``julianday``), never by text.
+    """
+    from datetime import timedelta
+
+    cutoff = (_hermes_now() - timedelta(minutes=float(older_than_minutes))).isoformat()
+    try:
+        limit = max(1, int(limit))
+    except (TypeError, ValueError):
+        limit = 20
+    with _transaction() as conn:
+        rows = conn.execute(
+            """SELECT * FROM cron_incidents
+               WHERE state IN ('detected', 'alerted')
+                 AND (unreachable_card_id IS NULL OR unreachable_card_id = '')
+                 AND julianday(last_seen_at) <= julianday(?)
+               ORDER BY julianday(last_seen_at) ASC, last_seen_at ASC, id ASC
+               LIMIT ?""",
+            (cutoff, limit),
+        ).fetchall()
+    return [dict(row) for row in rows]
 
 
 def open_unreachable_cards(job_id: str) -> list[dict[str, Any]]:

@@ -311,6 +311,15 @@ def _tick_admitted(
             return 0
 
         _pre_dispatch_housekeeping(_sched, headless)
+        # Incident upkeep (ruling t-5d13c2c10e): evaluate incident-park resume conditions, then
+        # dispatch the unacted backlog (detected/alerted rows with no card id, oldest first,
+        # bounded). Best-effort - a board or ledger problem never holds the tick.
+        try:
+            from cron.incident_act import tick_maintenance
+
+            tick_maintenance()
+        except Exception as _inc_exc:
+            _sched.logger.debug("Incident act tick maintenance failed: %s", _inc_exc)
         # Periodic worktree GC (6h, threaded) — the only sweep gateway-only boxes get.
         try:
             _sched._maybe_run_worktree_maintenance()
