@@ -121,6 +121,7 @@ PROVIDER_TO_MODELS_DEV: dict[str, str] = {
     "opencode-go": "opencode-go",
     "kilocode": "kilo", "fireworks": "fireworks-ai",
     "huggingface": "huggingface", "gemini": "google", "google": "google",
+    "google-ai-ultra": "google",  # OAuth transport for the same Google Gemini catalog
     "xai": "xai",
     "xai-oauth": "xai",  # OAuth is a transport path for the same xAI catalog
     "xiaomi": "xiaomi", "nvidia": "nvidia",
