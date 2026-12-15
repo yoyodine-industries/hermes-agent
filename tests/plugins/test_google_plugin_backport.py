@@ -29,13 +29,15 @@ def test_bundled_gemini_and_solstice_providers_are_removed():
     assert not (REPO / "plugins" / "model-providers" / "solstice").exists()
 
 
-def test_backported_capability_floor_admits_google_but_not_a_newer_spec(monkeypatch):
+def test_requires_hermes_is_measured_literally_without_a_backport_floor(monkeypatch):
     from hermes_cli import plugins_manifest as pm
 
     monkeypatch.setattr(pm, "running_hermes_version", lambda: "0.23.2")
+    assert pm.requires_hermes_error({"name": "google", "requires_hermes": ">=0.23.6"}) is not None
+    monkeypatch.setattr(pm, "running_hermes_version", lambda: "0.23.6")
     assert pm.requires_hermes_error({"name": "google", "requires_hermes": ">=0.23.6"}) is None
     assert pm.requires_hermes_error({"name": "google", "requires_hermes": ">=0.99"}) is not None
-    assert pm.requires_hermes_error({"name": "other", "requires_hermes": ">=0.23.6"}) is not None
+    assert pm.requires_hermes_error({"name": "other", "requires_hermes": ">=0.23.6"}) is None
 
 
 def _plugin_src() -> Path:

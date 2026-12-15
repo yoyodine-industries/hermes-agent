@@ -8,7 +8,7 @@ from types import SimpleNamespace
 import pytest
 
 
-def _pin_version(monkeypatch, version="0.23.2"):
+def _pin_version(monkeypatch, version="0.23.6"):
     from hermes_cli import plugins_manifest as pm
 
     monkeypatch.setattr(pm, "running_hermes_version", lambda: version)
@@ -21,7 +21,9 @@ def test_catalog_hermes_error_sees_the_plugin_name_for_the_google_floor(monkeypa
     google = SimpleNamespace(name="google", requires_hermes=">=0.23.6")
     assert catalog_hermes_error(google) is None
     other = SimpleNamespace(name="hermes-mobile-app-connector", requires_hermes=">=0.23.6")
-    assert catalog_hermes_error(other) is not None
+    assert catalog_hermes_error(other) is None
+    _pin_version(monkeypatch, "0.23.2")
+    assert catalog_hermes_error(google) is not None
 
 
 def test_held_for_newer_hermes_sees_the_plugin_name_for_the_google_floor(monkeypatch):
@@ -31,7 +33,9 @@ def test_held_for_newer_hermes_sees_the_plugin_name_for_the_google_floor(monkeyp
     google = CheckResult(name="google", klass="git", min_hermes=">=0.23.6")
     assert held_for_newer_hermes(google) is None
     other = CheckResult(name="hermes-mobile-app-connector", klass="git", min_hermes=">=0.23.6")
-    assert held_for_newer_hermes(other) is not None
+    assert held_for_newer_hermes(other) is None
+    _pin_version(monkeypatch, "0.23.2")
+    assert held_for_newer_hermes(google) is not None
 
 
 def _plugin_dir(tmp_path: Path, name: str, requires: str) -> Path:
@@ -46,19 +50,21 @@ def _plugin_dir(tmp_path: Path, name: str, requires: str) -> Path:
 def test_admitted_existing_misfit_sits_out_without_raising(monkeypatch, tmp_path):
     from pm.publication import _admitted
 
-    _pin_version(monkeypatch)
+    _pin_version(monkeypatch, "0.23.2")
     plugin = _plugin_dir(tmp_path, "hermes-mobile-app-connector", ">=0.23.6")
     assert _admitted(plugin, new=False) is False
     with pytest.raises(ValueError):
         _admitted(plugin, new=True)
 
 
-def test_admitted_existing_google_uses_the_backported_floor(monkeypatch, tmp_path):
+def test_admitted_existing_google_uses_the_measured_version(monkeypatch, tmp_path):
     from pm.publication import _admitted
 
     _pin_version(monkeypatch)
     plugin = _plugin_dir(tmp_path, "google", ">=0.23.6")
     assert _admitted(plugin, new=False) is True
+    _pin_version(monkeypatch, "0.23.2")
+    assert _admitted(plugin, new=False) is False
 
 
 def test_admitted_existing_schema_misfit_still_raises(monkeypatch, tmp_path):
