@@ -34,7 +34,7 @@ from hermes_cli import consent_surface_guard as g
 from hermes_cli import kanban_db as kb
 from hermes_cli import kanban_db_connect as kbc
 from tools import approval, file_operations, file_tools, file_tools_write_guards as fw
-from tools.environments.local import LocalEnvironment
+from terminal_backends.local import LocalEnvironment
 
 
 # --- fixtures ---------------------------------------------------------------
@@ -410,7 +410,7 @@ def ops(tmp_path, monkeypatch):
     """A real local shell backend; the hermes ``bin`` look-up is stubbed because it probes
     the REAL install (the test harness forbids that I/O, and the clause under test reads no
     bin directory)."""
-    from tools.environments import local as local_env
+    from terminal_backends import local as local_env
 
     monkeypatch.setattr(local_env, "_resolve_hermes_bin_dir", lambda: None)
     return file_operations.ShellFileOperations(LocalEnvironment(cwd=str(tmp_path)), cwd=str(tmp_path))

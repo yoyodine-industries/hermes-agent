@@ -4,17 +4,26 @@ The job's output becomes one message in the room's log, labelled with the job's 
 only for the members it @mentions (``@all`` addresses everyone); without a mention it is only a message in
 the room, so a feed of scheduled results never makes every Bot answer it. Failure notices never start a
 round. The post is appended to the hosting gateway's room store directly; the room worker picks it up on
-its next poll, so delivery does not need the Desktop open.
+its next poll, so delivery does not need the Desktop open. A room store is a home and a placement: the home's
+``state.db`` (``'profile'``) or its install's ``shared-state.db`` (``'shared'``), reached through a storage
+handle on that home; the probes create and migrate nothing.
 """
 
 from __future__ import annotations
 
 import logging
 import re
-import sqlite3
 import uuid
+from collections.abc import Iterator
+from contextlib import contextmanager
 from pathlib import Path
-from typing import Optional
+from typing import TYPE_CHECKING, Optional
+
+if TYPE_CHECKING:
+    from persistence_assembly import Persistence
+
+# A room store: the home whose storage handle reaches it, and the placement that names its file.
+RoomStore = tuple[Path, str]
 
 logger = logging.getLogger(__name__)
 
@@ -46,6 +55,12 @@ def _room_stores(profile: Optional[str]) -> list[Path]:
     from gateway.hosted_room_stores import room_stores
     return list(room_stores(profile))
 
+@contextmanager
+def _handle(store: RoomStore) -> Iterator[Persistence]:
+    """A storage handle on the store's home, closed on exit."""
+    from persistence_assembly import open_persistence, profile_scope
+    with open_persistence(profile_scope(home=store[0])) as handle:
+        yield handle
 
 def _find_room_store(room_id: str, profile: Optional[str]) -> Optional[Path]:
     """The store whose worker serves ``room_id`` — ``gateway.hosted_room_stores.find_room_store``.
@@ -62,6 +77,7 @@ def deliver_to_room(job: dict, content: str, address: str, *, for_failure: bool 
     from cron.scheduler_delivery import _redact_cron_payload
     from gateway.hosted_room_context import post_scheduled_message
     from gateway.hosted_rooms import AuthorityConflictError
+    from persistence import PersistenceError
 
     target = f"room:{address}"
     match = _ROOM_TOKEN_RE.fullmatch(address)
@@ -78,16 +94,17 @@ def deliver_to_room(job: dict, content: str, address: str, *, for_failure: bool 
         job_id = str(job.get("id") or "job")
         # The durable execution id makes a re-delivered run idempotent; direct helper calls get a fresh key.
         run_key = str(job.get("execution_id") or job.setdefault("_room_run_key", uuid.uuid4().hex))
-        event = post_scheduled_message(
-            store, room_id=room_id, job_id=job_id,
-            job_name=_redact_cron_payload(str(job.get("name") or job_id), "job name"),
-            run_key=run_key, text=_redact_cron_payload(content, "room payload"), notice=for_failure)
+        with _handle(store) as handle:
+            event = post_scheduled_message(
+                handle, placement=store[1], room_id=room_id, job_id=job_id,
+                job_name=_redact_cron_payload(str(job.get("name") or job_id), "job name"),
+                run_key=run_key, text=_redact_cron_payload(content, "room payload"), notice=for_failure)
         logger.info("Job '%s': %s Group Chat %s (seq %s)", job_id,
                     "already posted this run to" if event.get("idempotent") else "posted to", room_id, event.get("seq"))
         return None
     except AuthorityConflictError as exc:
         return f"{target} delivery failed: {exc} {_profile_hint(room_id, profile)}"
-    except (ValueError, OSError, sqlite3.Error) as exc:  # room/validation errors are ValueErrors
+    except (ValueError, OSError, PersistenceError) as exc:  # room/validation errors are ValueErrors
         return f"{target} delivery failed: {exc}"
 
 

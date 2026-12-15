@@ -75,7 +75,6 @@ def test_access_denied_cancels_neutrally_preserves_existing_accounts_and_never_l
     browser_opens: list[str] = []
     callback_html: list[str] = []
     token_calls: list[dict[str, str]] = []
-    browser_hits: list[threading.Thread] = []
 
     def browser_clicks_cancel(url: str) -> bool:
         browser_opens.append(url)
@@ -87,9 +86,7 @@ def test_access_denied_cancels_neutrally_preserves_existing_accounts_and_never_l
                 assert resp.status == 200
                 callback_html.append(resp.read().decode("utf-8"))
 
-        hit = threading.Thread(target=_hit, daemon=True)
-        browser_hits.append(hit)
-        hit.start()
+        threading.Thread(target=_hit, daemon=True).start()
         return True
 
     monkeypatch.setattr(pkce.webbrowser, "open", browser_clicks_cancel)
@@ -137,10 +134,6 @@ def test_access_denied_cancels_neutrally_preserves_existing_accounts_and_never_l
     # 2. /token was NEVER contacted.
     assert token_calls == []
     # 3. Neutral cancellation page rendered and neutral message printed.
-    # The handler returns once the server has the callback; the browser
-    # thread reads the page after that, so wait for it before checking.
-    for hit in browser_hits:
-        hit.join(timeout=10)
     assert callback_html and "canceled" in callback_html[0].lower()
     out = capsys.readouterr().out
     assert "canceled" in out.lower()

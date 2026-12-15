@@ -1,13 +1,13 @@
 """Canonical projections with demonstrated differences from standalone wire."""
 from typing import Literal
 
-from pydantic import model_validator
-
 from .base import JsonValue, Params, Result
 from .common import ProfileParams
 from .canonical_sessions import CanonicalSessionParams
 from .config_free_tier_control import ConfigGetParams, ConfigGetResult, ConfigSetResult
-from .groups_bot_relay import GroupsApproveResult, GroupsCreateResult, GroupsRetryResult, RoomMemberInput, RoomParams
+from .groups_bot_relay import (
+    BotRelayDeliverResult, GroupsApproveResult, GroupsCreateResult, GroupsRetryResult, RoomMemberInput, RoomParams,
+)
 from .prompt_voice import AttachedImageResult, ImageAttachBytesParams
 from .profiles_vault_complete_foreign_subagents import ProfileCanonicalSession, ProfileRow, ProfilesListResult
 from .registry import canonical_method
@@ -126,10 +126,10 @@ for _name, _params, _result in (
     ('groups.retry', CanonicalRoomAttemptParams, GroupsRetryResult),
     ('groups.create', CanonicalRoomCreateParams, GroupsCreateResult),
     ('groups.approve', CanonicalRoomApproveParams, GroupsApproveResult),
-    ('bot_relay.deliver', CanonicalBotDeliverParams, CanonicalBotDeliverResult),
+    ('bot_relay.deliver', CanonicalBotDeliverParams, BotRelayDeliverResult),
     # The sender's finalize of a refusal marked ``admitted: false``: the same identity, answered
     # with the id's terminal not-sent receipt or its existing admission (``gateway/session_bot.py``).
-    ('bot_relay.settle', CanonicalBotDeliverParams, CanonicalBotDeliverResult),
+    ('bot_relay.settle', CanonicalBotDeliverParams, BotRelayDeliverResult),
     # The sender's own cancel by delivery id, decided on the owner beside its one retry.
     ('bot_relay.cancel', CanonicalBotCancelParams, CanonicalBotCancelResult),
 ):
