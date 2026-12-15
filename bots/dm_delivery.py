@@ -58,7 +58,7 @@ def _default_home() -> str:
     return str(get_process_hermes_home())
 
 
-HEADdef _resolve_local_name(target: str, roster: list[str], root: Path | None = None) -> Optional[str]:
+def _resolve_local_name(target: str, roster: list[str], root: Path | None = None) -> Optional[str]:
     """Map a target to a local profile FOLDER id: 'hermes' → 'default' unless a real 'hermes'
     profile holds that handle (``_profile_for_handle``); an exact folder id
     (case-insensitive); else — when ``root`` is given — a friendly name or its Desktop @-slug
