@@ -85,6 +85,7 @@ class CanonicalBotDeliverResult(Result):
     profile_home: str
     session_id: str
     admission_id: str | None = None
+    admitted_at: str | None = None
     refused: Literal[True] | None = None
     message: str
     reply: str | None = None

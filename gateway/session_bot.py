@@ -4,6 +4,7 @@ The mailbox is a delivery receipt, not an execution queue. A committed canonical
 admission is the only consumer; unknown execution is never retried as inference.
 """
 import asyncio
+from datetime import datetime, timezone
 from functools import partial
 import logging
 from pathlib import Path
@@ -507,7 +508,8 @@ def _result(authority, record):
             error, reason = record.get('error') or 'Bot Chat delivery failed', record.get('reason') or UNKNOWN
     return {k: v for k, v in dict(status=status, delivery_id=record['delivery_id'],
         profile_home=record['profile_home'], session_id=record['session_id'],
-        admission_id=record['admission_id'], message=record['message'], reply=reply,
+        admission_id=record['admission_id'], admitted_at=record.get('admitted_at'),
+        message=record['message'], reply=reply,
         retry_admission_id=retry_id, error=error, reason=reason).items() if v is not None}
 
 
@@ -991,7 +993,8 @@ async def _admit(authority, actor, home, root, key, message, ref, live, entry, a
             logging.getLogger(__name__).info('Bot Chat delivery %s refused (%s)', key, exc.reason)
             await refuse_pin(home, key)
         raise
-    record.update(status='canonical', admission_id=receipt.admission_id)
+    record.update(status='canonical', admission_id=receipt.admission_id,
+                  admitted_at=datetime.now(timezone.utc).isoformat())
     record.update(_result(authority, record))
     if record['status'] in {'queued', 'claimed'}:
         _watch_reply(authority, home, key, receipt.admission_id)
