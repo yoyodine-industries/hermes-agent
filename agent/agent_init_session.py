@@ -38,7 +38,8 @@ def stand_in_interface(session_db):
     agent is built, so the caller keeps that SessionDB open for the agent's life: its close() releases the handle, and
     its reopen after close() gives the agent no new one."""
     stand_in = sys.modules.get("hermes_state")
-    if stand_in is None or not isinstance(session_db, stand_in._SessionDB) or session_db.read_only:
+    stand_in_cls = getattr(stand_in, "_SessionDB", None)
+    if stand_in_cls is None or not isinstance(session_db, stand_in_cls) or session_db.read_only:
         return None
     return session_db._store
 

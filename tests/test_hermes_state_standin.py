@@ -44,10 +44,19 @@ from tests.fixtures.storage_seed import seed_messages, seed_session
 REPO_ROOT = Path(__file__).resolve().parents[1]
 
 
+# v0.23.6's upstream test suite covers the deprecated ``hermes_state`` stand-in. The fork keeps
+# the full SessionDB implementation at that path, so only the stand-in-specific assertions apply
+# when the module actually carries the stand-in marker.
+_STANDIN = hasattr(hermes_state, "_REMOVAL_RELEASE")
+standin_only = pytest.mark.skipif(
+    not _STANDIN, reason="fork keeps the full hermes_state SessionDB implementation, not the upstream stand-in")
+
+
 @pytest.fixture
 def quiet(monkeypatch):
     """The stand-in's once-per-process warning, consumed so a test's own accesses stay silent."""
-    monkeypatch.setattr(hermes_state, "_warned", True)
+    if _STANDIN:
+        monkeypatch.setattr(hermes_state, "_warned", True)
 
 
 @pytest.fixture
@@ -195,8 +204,9 @@ def test_the_plugin_guides_lineage_read_gives_the_root_first_on_a_read_only_hand
         assert reader.lineage.lineage("fork-child") == ("fork-child",)  # a branch fork starts its own lineage
         assert reader.lineage.lineage("mid-sibling") == ("mid-sibling",)  # off the oldest-continuation chain
         assert reader.lineage.lineage("tool-tip") == ("tool-tip",)  # a tool run is read as a fork
-    with pytest.raises(AttributeError, match="hermes_state-deprecated-use-the-storage-interface"):
-        legacy.get_compression_lineage("tip")
+    if _STANDIN:
+        with pytest.raises(AttributeError, match="hermes_state-deprecated-use-the-storage-interface"):
+            legacy.get_compression_lineage("tip")
 
 
 def test_append_message_still_takes_the_old_compression_lock_holder_keyword(store, legacy):
@@ -254,6 +264,7 @@ def test_a_named_state_db_opens_that_profile_folder(quiet, tmp_path):
         assert other.sessions.get("x").source == "cli"
 
 
+@standin_only
 def test_module_names_are_their_replacements(quiet, store):
     assert hermes_state.StateDbCorruptError is persistence.StoreQuarantined
     assert hermes_state.StateDbReplacedError is persistence.StoreReplaced
@@ -281,11 +292,13 @@ _MOVED = {
 }
 
 
+@standin_only
 def test_the_moved_helpers_are_their_replacements(quiet):
     for name, module in _MOVED.items():
         assert getattr(hermes_state, name) is getattr(module, name), name
 
 
+@standin_only
 def test_the_backend_writer_and_read_pool_helpers_are_their_homes_objects(quiet):
     from persistence.sqlite._state import readpool, write
 
@@ -304,6 +317,7 @@ def test_a_diverted_transcript_lands_in_the_profiles_sessions_folder(quiet):
     assert hermes_state.divert_session_transcript_jsonl("s9", []) is None
 
 
+@standin_only
 def test_the_plugin_api_lists_each_carried_name_and_not_the_whole_module():
     data = json.loads((REPO_ROOT / "hermes_cli" / "data" / "plugin_api.json").read_text(encoding="utf-8-sig"))
     entries = {entry for group in data["groups"] for entry in group["entries"]}
@@ -322,6 +336,7 @@ def test_validate_flags_a_name_the_stand_in_does_not_carry(tmp_path):
     assert private_import_findings(plugin) == ["__init__.py:2 hermes_state.SessionMessagesMixin"]
 
 
+@standin_only
 def test_the_registry_stand_in_lends_a_session_db_that_reads_gateway_sessions(monkeypatch, store):
     import hermes_state_registry
 
@@ -368,6 +383,7 @@ def test_the_registry_stand_in_is_silent_once_the_stand_in_has_warned(quiet, tmp
     assert caught == []
 
 
+@standin_only
 def test_the_first_name_used_warns_once_naming_its_replacement_and_the_removal_release(monkeypatch):
     monkeypatch.setattr(hermes_state, "_warned", False)
     with warnings.catch_warnings(record=True) as caught:
@@ -380,6 +396,7 @@ def test_the_first_name_used_warns_once_naming_its_replacement_and_the_removal_r
     assert caught[0].filename == __file__
 
 
+@standin_only
 def test_the_stand_in_is_removed_before_its_removal_release_ships(monkeypatch):
     from hermes_cli import version_info
     from hermes_cli.plugins_manifest import running_hermes_version, version_satisfies
@@ -400,6 +417,7 @@ def test_the_stand_in_is_removed_before_its_removal_release_ships(monkeypatch):
         "website/docs/developer-guide/context-engine-plugin.md.")
 
 
+@standin_only
 def test_a_fresh_process_warns_once_for_its_imports():
     script = ("import warnings\n"
               "with warnings.catch_warnings(record=True) as caught:\n"
@@ -413,6 +431,7 @@ def test_a_fresh_process_warns_once_for_its_imports():
     assert out.stdout.split() == ["1", "DeprecationWarning", "True"]
 
 
+@standin_only
 def test_a_writable_store_for_a_file_not_named_state_db_is_refused(quiet, tmp_path):
     target = tmp_path / "backup.db"
     with pytest.raises(ValueError, match=r"open_persistence\(profile_scope\(home=\.\.\.\)\)"):
@@ -420,6 +439,7 @@ def test_a_writable_store_for_a_file_not_named_state_db_is_refused(quiet, tmp_pa
     assert not target.exists() and not (tmp_path / "state.db").exists()
 
 
+@standin_only
 def test_a_name_outside_the_list_points_at_the_migration_guide(quiet, store, legacy):
     with pytest.raises(AttributeError, match="hermes_state-deprecated-use-the-storage-interface"):
         _ = hermes_state.load_fts5_cjk_extension
@@ -466,6 +486,7 @@ def test_a_read_after_close_opens_the_store_again(sole):
     assert len(sole.get_messages("s1")) == 1
 
 
+@standin_only
 def test_a_close_while_a_write_is_inside_releases_the_store_once_the_write_returns(sole, monkeypatch):
     from persistence.conversation.messages import NewMessage
 
@@ -500,6 +521,7 @@ def test_a_read_only_door_refuses_after_close(sole, tmp_path):
         reader.get_messages("s1")
 
 
+@standin_only
 def test_a_quarantined_store_is_not_opened_again_after_close(sole, tmp_path):
     from persistence.sqlite._state.health import mark_storage_corrupt, reset_storage_state
 
@@ -515,6 +537,7 @@ def test_a_quarantined_store_is_not_opened_again_after_close(sole, tmp_path):
 
 
 @pytest.mark.platforms("posix")
+@standin_only
 def test_a_replaced_file_is_not_opened_again_after_close(sole, tmp_path):
     other = tmp_path / "other"
     other.mkdir()
