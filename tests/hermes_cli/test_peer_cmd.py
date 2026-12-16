@@ -770,6 +770,32 @@ def test_peer_add_from_a_profile_writes_the_root_registry(farm, monkeypatch):
     assert not (profile / "config.yaml").exists(), "the registry was forked into a profile copy"
 
 
+def test_a_no_peer_refusal_names_the_registry_path_it_read(profile_farm, monkeypatch):
+    """DoD (b): a refusal names the peer, the path it tried and the reason -- an ignored
+    registry must not be indistinguishable from an empty one."""
+    root, profile = profile_farm
+    monkeypatch.setattr(peer_cmd, "_load_peers", dict)
+
+    with pytest.raises(LookupError) as excinfo:
+        peer_cmd._resolve_peer_target("yoyodine")
+
+    message = str(excinfo.value)
+    assert "No peer named 'yoyodine'" in message
+    assert str(root / "config.yaml") in message
+    assert str(profile / "config.yaml") in message
+
+
+def test_peer_list_with_an_empty_registry_names_the_config_it_read(profile_farm, capsys):
+    """An empty listing must say WHICH config it read and why it carries no peers."""
+    root, _profile = profile_farm
+
+    assert peer_cmd.cmd_peer(SimpleNamespace(peer_action="list")) == 0
+
+    out = capsys.readouterr().out
+    assert "No peers registered" in out
+    assert str(root / "config.yaml") in out
+
+
 # ── a REFUSAL must land where a human reads it ────────────────────────────────
 #
 # Measured cost: a fleet-wide DM outage reached only callers' stderr and nobody noticed until

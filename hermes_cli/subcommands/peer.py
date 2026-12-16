@@ -33,8 +33,7 @@ import urllib.parse
 import urllib.request
 import uuid
 from pathlib import Path
-from tools.ansi_strip import sanitize_display_text
-from utils.text import sanitize_display_text as sanitize_text_upstream
+from utils.text import sanitize_display_text
 BOT_CHAT_TITLE = "Bot Chat"
 _PEER_NAME_RE = re.compile(r"^[a-z0-9][a-z0-9_-]{0,63}$")
 _PROFILE_RE = re.compile(r"^[a-zA-Z0-9][a-zA-Z0-9_-]{0,63}$")
@@ -174,6 +173,54 @@ def _registry_home() -> Path:
     if _declares_registry(home):
         return home
     return _hermes_root(home)
+
+
+def _registry_paths_tried() -> list[Path]:
+    """The config paths a registry resolution tried, in order.
+
+    The session home's own config is read first; only when it declares no ``bot_peers``
+    mapping does the root home's config get read. Naming BOTH in a refusal is what makes an
+    ignored registry (a profile home read instead of the root) distinguishable from an empty
+    one (DoD (b), card t-014b4542f8).
+    """
+    from hermes_constants import get_hermes_home
+
+    home = get_hermes_home()
+    owner = _registry_home()
+    paths = [home / "config.yaml"]
+    if owner != home:
+        paths.append(owner / "config.yaml")
+    return paths
+
+
+def _registry_source_note() -> str:
+    """One sentence naming the registry config actually read and why it yielded nothing.
+
+    Printed on a refusal and on an empty listing: ``registry config: <path>`` plus, when a
+    different home was tried first, that path and the fact it declares no ``bot_peers``.
+    """
+    paths = _registry_paths_tried()
+    read = paths[-1]
+    if not read.is_file():
+        why = "file absent"
+    else:
+        try:
+            import hermes_yaml as yaml
+
+            raw = yaml.safe_load(read.read_text(encoding="utf-8-sig", errors="replace"))
+        except Exception:
+            raw = None
+        block = raw.get("bot_peers") if isinstance(raw, dict) else None
+        if not isinstance(block, dict):
+            why = "no `bot_peers` mapping"
+        elif not block:
+            why = "empty `bot_peers` mapping"
+        else:
+            why = "peer not registered"
+    tried = ""
+    if len(paths) > 1:
+        tried = f" ({paths[0]} was read first and declares no `bot_peers`)"
+    return f"registry config: {read} - {why}{tried}"
 
 
 @contextlib.contextmanager
@@ -443,6 +490,7 @@ def _no_peer_message(peer_name: str, registered: list[str]) -> str:
     wrong place, so the raise (and the caller's exit 1) is unchanged.
     """
     message = f"No peer named '{peer_name}'. Run: hermes peer list"
+    note = _registry_source_note()
     try:
         from hermes_cli.profiles import normalize_profile_name
         token = normalize_profile_name(peer_name)
@@ -452,15 +500,15 @@ def _no_peer_message(peer_name: str, registered: list[str]) -> str:
         if not registered:
             return (message + f"\n'{peer_name}' is a local PROFILE, not a peer: the target is "
                     "'<peer>/<profile>' - the registry name is the HOST and the profile follows "
-                    "a slash - and no peer is registered here to name.")
+                    f"a slash - and no peer is registered here to name.\n{note}")
         forms = [f"{name}/{token}" for name in registered]
         if len(forms) == 1:
             return (message + f"\nDid you mean '{forms[0]}'? The registry name is the HOST; "
-                    "the profile follows a slash.")
-        return message + "\nDid you mean one of: " + ", ".join(forms) + "?"
+                    f"the profile follows a slash.\n{note}")
+        return message + "\nDid you mean one of: " + ", ".join(forms) + f"?\n{note}"
     if registered:
-        return message + "\nRegistered peers: " + ", ".join(registered) + "."
-    return message
+        return message + "\nRegistered peers: " + ", ".join(registered) + f".\n{note}"
+    return message + f"\n{note}"
 
 
 def _resolve_peer_target(target: str) -> tuple[str, str | None, dict, str]:
@@ -1408,7 +1456,7 @@ def _peer_remove(args) -> int:
 def _peer_list(args) -> int:
     peers = _load_peers()
     if not peers:
-        print("No peers registered. Add one: hermes peer add <name> --url http://host:port --key <API_SERVER_KEY>")
+        print(f"No peers registered ({_registry_source_note()}). Add one: hermes peer add <name> --url http://host:port --key <API_SERVER_KEY>")
         return 0
     for name in sorted(peers):
         entry = peers[name] if isinstance(peers[name], dict) else {}
