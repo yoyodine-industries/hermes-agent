@@ -457,6 +457,24 @@ def _capacity_retry_after(exc: object) -> float | None:
     return float(value) if isinstance(value, (int, float)) and value > 0 else ADMISSION_RETRY_AFTER_SECONDS
 
 
+def _capacity_refusal_message(data: object) -> str:
+    """The sender-facing sentence for a queue-cap refusal.
+
+    A refusal at the GLOBAL cap names the depth ("32/32 queued"); one at a CLASS cap names only
+    its class (``field='automation_fifo'`` / ``'interactive_fifo'``) because the runtime refuses
+    before it counts that FIFO. Read ``detail`` first -- it says more -- then the class, so a real
+    refusal never reads as "no queued slot", which named no cause at all.
+    """
+    frame = data if isinstance(data, dict) else {}
+    detail = frame.get("detail")
+    if detail:
+        return f"the lane's queue is full ({detail})"
+    field = frame.get("field")
+    if isinstance(field, str) and field:
+        return f"the lane's queue is full ({field} at its cap)"
+    return "the lane's queue is full (no queued slot)"
+
+
 def _describe(exc: object) -> str:
     """A failure's name for a human message: never an empty cause (a bare refusal used to read
     "Live admission outcome unknown: . Do not resend", which names neither the cause nor the rule)."""
@@ -684,9 +702,8 @@ def _admit_live_dm(profile_home: Path | None, dm_file: str, author: Optional[dic
             if retry_after is not None:
                 # Refused at the lane's queue cap, before admit() reserved its idempotency row:
                 # nothing was admitted anywhere, so this refusal is retryable and says when.
-                detail = exc.data.get("detail") if isinstance(exc.data, dict) else None
                 raise LiveTargetBusyError(
-                    f"the lane's queue is full ({detail or 'no queued slot'})",
+                    _capacity_refusal_message(exc.data),
                     retry_after=retry_after) from exc
             if str(exc) != HELD_NOT_SENT or exc.data.get("admitted") is not False:
                 raise
