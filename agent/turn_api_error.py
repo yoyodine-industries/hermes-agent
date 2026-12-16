@@ -319,7 +319,15 @@ def settle_unrecovered_error(
         or (
             not classified.retryable
             and not classified.should_compress
-            and (classified.reason not in RETRYABLE_CLIENT_REASONS or _hook_declines_fallback)
+            and (
+                classified.reason not in RETRYABLE_CLIENT_REASONS
+                or _hook_declines_fallback
+                # A classification the provider pins non-retryable that still asks for fallback is
+                # asking for the client-error path: walk the chain from here (below) rather than
+                # back off into retries the provider already refused (e.g. a quota/allowance
+                # exhaustion the profile hook marks rate_limit + retryable=False + fallback).
+                or classified.should_fallback
+            )
         )
     ) and not is_context_length_error
 

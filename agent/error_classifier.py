@@ -941,6 +941,17 @@ def _profile_verdict(c: _Ctx) -> Optional[Verdict]:
     if not isinstance(reason, FailoverReason):
         return None
     hints = {k: bool(result[k]) for k in _HINT_FLAGS if k in result}
+    # The fallback chain is the operator's configured recovery ACROSS providers. The built-in
+    # pipeline already treats an account-level refusal as fallback-bearing (_V_BILLING and
+    # _V_RATE_LIMIT both set should_fallback=True), and another provider can serve a turn this one
+    # refuses. A provider profile hook adds this provider's own retry/rotation detail; it cannot
+    # veto the cascade for a billing refusal or for a rate limit the hook itself pins non-retryable
+    # (a quota/allowance exhaustion no in-provider retry lifts). Rotation stays as the hook set it.
+    if not hints.get("should_fallback") and (
+        reason is FailoverReason.billing
+        or (reason is FailoverReason.rate_limit and hints.get("retryable") is False)
+    ):
+        hints["should_fallback"] = True
     # turn_api_error walks the fallback chain only for non-retryable verdicts outside
     # RETRYABLE_CLIENT_REASONS; the built-in terminal verdicts (billing, auth, model_not_found …) pin
     # retryable=False, the rate-limit family stays retryable and reaches fallback after backoff. Give
