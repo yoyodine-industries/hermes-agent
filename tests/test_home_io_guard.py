@@ -103,7 +103,7 @@ def test_the_path_entry_exemption_stays_metadata_only(tmp_path, monkeypatch):
 
 def test_the_spawn_path_resolves_the_hermes_bin_dir_to_the_temp_shim(hermetic_hermes_bin_dir):
     """Hermeticity: the bin dir the spawn path prepends is the temp shim, never the host install."""
-    from tools.environments import local
+    from terminal_backends import local
 
     resolved = Path(local._resolve_hermes_bin_dir())
     assert resolved == Path(hermetic_hermes_bin_dir)
@@ -116,7 +116,7 @@ def test_the_spawn_path_resolves_the_hermes_bin_dir_to_the_temp_shim(hermetic_he
 
 def test_a_spawned_environment_gets_the_temp_shim_on_path(hermetic_hermes_bin_dir, monkeypatch):
     """The env a local environment is spawned with carries the temp shim, so children run this checkout."""
-    from tools.environments import local
+    from terminal_backends import local
 
     monkeypatch.setenv("PATH", "/usr/bin:/bin")
     path = local._make_run_env({})["PATH"].split(os.pathsep)
