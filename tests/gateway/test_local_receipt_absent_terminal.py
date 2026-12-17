@@ -84,7 +84,7 @@ async def test_a_missing_receipt_ends_the_recovery_after_one_attempt(tmp_path, m
     """Absence is terminal at once: one refusal line naming the session, the ``state_meta`` key and
     the store, a terminal record, and no further log line from the retries that follow."""
     from gateway import session_local_recovery as recovery
-    from hermes_state_runtime import RuntimeStoreError
+    from persistence.core.errors import AuthorityRefusal
 
     authority, connection = await _owner(tmp_path, monkeypatch, 'terminal')
     try:
@@ -94,7 +94,7 @@ async def test_a_missing_receipt_ends_the_recovery_after_one_attempt(tmp_path, m
         caplog.set_level('WARNING', logger='gateway.session_local_recovery')
 
         for attempt in range(1, 4):  # a client retrying every 2-6 s: each one hits the terminal record
-            with pytest.raises(RuntimeStoreError) as refused:
+            with pytest.raises(AuthorityRefusal) as refused:
                 recovery.restore_local_session(authority, sid)
             assert refused.value.reason == 'not_found'
             if attempt > 1:
@@ -105,7 +105,8 @@ async def test_a_missing_receipt_ends_the_recovery_after_one_attempt(tmp_path, m
         assert record['attempts'] == 1, 'a terminal session must not spend more attempts'
         assert record['key'] == 'gateway.local_policy.v1:' + sid
         assert record['store'] == str(authority.db.db_path)
-        assert 'not_found at local_receipt' in record['detail']
+        assert 'not_found[receipt]: no state_meta row gateway.local_policy.v1:' in record['detail']
+        assert 'at local_receipt' in record['detail']
 
         lines = _refusals(caplog)
         assert len(lines) == 1, [r.getMessage() for r in lines]
@@ -123,26 +124,26 @@ async def test_an_intermittently_failing_store_retries_and_the_count_is_in_the_r
     """A store that cannot serve still retries, with exponential backoff, and gives up at the bound —
     the attempt count in the failure record, the store untouched once the budget is spent."""
     from gateway import session_local_recovery as recovery
-    from hermes_state_runtime import RuntimeStoreError
+    from persistence.core.errors import AuthorityRefusal
 
     authority, connection = await _owner(tmp_path, monkeypatch, 'transient')
     try:
         ref = _new_session(authority, connection)
         sid = ref.session_id
         calls = []
-        real = recovery.local_receipt
+        real = recovery._stored_receipt
 
         def flaky(db, session_id):
             calls.append(session_id)
-            raise RuntimeStoreError('storage_unavailable', field='db', detail='disk i/o error')
-        monkeypatch.setattr(recovery, 'local_receipt', flaky)
+            raise AuthorityRefusal('storage_unavailable', field='db', detail='disk i/o error')
+        monkeypatch.setattr(recovery, '_stored_receipt', flaky)
         clock = {'now': 1000.0}
         monkeypatch.setattr(recovery, '_monotonic', lambda: clock['now'])
         caplog.set_level('WARNING', logger='gateway.session_local_recovery')
 
         seen = []
         for step in range(recovery.RECOVERY_MAX_ATTEMPTS):
-            with pytest.raises(RuntimeStoreError) as refused:
+            with pytest.raises(AuthorityRefusal) as refused:
                 recovery.restore_local_session(authority, sid)
             seen.append(recovery.local_recovery_record(authority, sid))
             assert refused.value.reason == 'storage_unavailable'
@@ -151,19 +152,19 @@ async def test_an_intermittently_failing_store_retries_and_the_count_is_in_the_r
         assert [r['attempts'] for r in seen] == [1, 2, 3, 4, 5]
         assert [r['terminal'] for r in seen] == [False, False, False, False, True]
         assert seen[-1]['reason'] == 'storage_unavailable'
-        assert 'storage_unavailable at flaky' in seen[-1]['detail']
+        assert 'storage_unavailable[db]: disk i/o error at flaky' in seen[-1]['detail']
         assert len(calls) == recovery.RECOVERY_MAX_ATTEMPTS
         assert len(_refusals(caplog)) == recovery.RECOVERY_MAX_ATTEMPTS
 
         # Budget spent: the next restore is refused from the record, without reading the store.
-        with pytest.raises(RuntimeStoreError) as spent:
+        with pytest.raises(AuthorityRefusal) as spent:
             recovery.restore_local_session(authority, sid)
         assert spent.value.field == 'recovery_terminal'
         assert len(calls) == recovery.RECOVERY_MAX_ATTEMPTS, 'a given-up session must not touch the store'
         assert len(_refusals(caplog)) == recovery.RECOVERY_MAX_ATTEMPTS
 
         # Inside the backoff window the refusal is silent too: no store read, no log line.
-        monkeypatch.setattr(recovery, 'local_receipt', real)
+        monkeypatch.setattr(recovery, '_stored_receipt', real)
     finally:
         await connection.close()
         authority.db.close()
@@ -174,26 +175,26 @@ async def test_an_intermittent_store_that_heals_keeps_retrying_then_drops_its_re
     """A store that fails twice and then serves is recovered on the third attempt: the backoff is a
     delay, not a death sentence, and a healed session carries no failure state."""
     from gateway import session_local_recovery as recovery
-    from hermes_state_runtime import RuntimeStoreError
+    from persistence.core.errors import AuthorityRefusal
 
     authority, connection = await _owner(tmp_path, monkeypatch, 'heals')
     try:
         ref = _new_session(authority, connection)
         sid = ref.session_id
-        real = recovery.local_receipt
+        real = recovery._stored_receipt
         failures = {'left': 2}
 
         def intermittent(db, session_id):
             if failures['left']:
                 failures['left'] -= 1
-                raise RuntimeStoreError('storage_unavailable', field='db', detail='disk busy')
+                raise AuthorityRefusal('storage_unavailable', field='db', detail='disk busy')
             return real(db, session_id)
-        monkeypatch.setattr(recovery, 'local_receipt', intermittent)
+        monkeypatch.setattr(recovery, '_stored_receipt', intermittent)
         clock = {'now': 1000.0}
         monkeypatch.setattr(recovery, '_monotonic', lambda: clock['now'])
 
         for _ in range(2):
-            with pytest.raises(RuntimeStoreError):
+            with pytest.raises(AuthorityRefusal):
                 recovery.restore_local_session(authority, sid)
             assert recovery.local_recovery_record(authority, sid)['attempts'] in (1, 2)
             if _ == 0:
@@ -201,15 +202,15 @@ async def test_an_intermittent_store_that_heals_keeps_retrying_then_drops_its_re
             clock['now'] += 120  # past the backoff window
 
         # Inside a backoff window the restore is refused without touching the store.
-        monkeypatch.setattr(recovery, 'local_receipt', lambda db, session_id: (_ for _ in ()).throw(
+        monkeypatch.setattr(recovery, '_stored_receipt', lambda db, session_id: (_ for _ in ()).throw(
             AssertionError('the backoff window must not read the store')))
-        with pytest.raises(RuntimeStoreError) as backed_off:
+        with pytest.raises(AuthorityRefusal) as backed_off:
             recovery.restore_local_session(authority, sid)
         assert backed_off.value.field == 'recovery_backoff'
 
         clock['now'] += 120
-        monkeypatch.setattr(recovery, 'local_receipt', intermittent)
-        with pytest.raises(RuntimeStoreError):
+        monkeypatch.setattr(recovery, '_stored_receipt', intermittent)
+        with pytest.raises(AuthorityRefusal):
             recovery.restore_local_session(authority, sid)  # attempt 2: the store fails again
         assert recovery.local_recovery_record(authority, sid)['attempts'] == 2
 
@@ -227,7 +228,7 @@ async def test_a_second_recovery_pass_does_not_reschedule_a_given_up_session(tmp
     """The boot sweep skips a session the retry budget already spent: no store read, no new line, and
     no ``_schedule`` for it — the give-up is final for this owner."""
     from gateway import session_local_recovery as recovery
-    from hermes_state_runtime import RuntimeStoreError
+    from persistence.core.errors import AuthorityRefusal
 
     authority, connection = await _owner(tmp_path, monkeypatch, 'sweep')
     try:
@@ -235,13 +236,13 @@ async def test_a_second_recovery_pass_does_not_reschedule_a_given_up_session(tmp
         sid = ref.session_id
 
         def broken(db, session_id):
-            raise RuntimeStoreError('storage_unavailable', field='db', detail='disk i/o error')
-        monkeypatch.setattr(recovery, 'local_receipt', broken)
+            raise AuthorityRefusal('storage_unavailable', field='db', detail='disk i/o error')
+        monkeypatch.setattr(recovery, '_stored_receipt', broken)
         clock = {'now': 1000.0}
         monkeypatch.setattr(recovery, '_monotonic', lambda: clock['now'])
         caplog.set_level('WARNING', logger='gateway.session_local_recovery')
         for _ in range(recovery.RECOVERY_MAX_ATTEMPTS):
-            with pytest.raises(RuntimeStoreError):
+            with pytest.raises(AuthorityRefusal):
                 recovery.restore_local_session(authority, sid)
             clock['now'] += 120
         before = len(_refusals(caplog))
