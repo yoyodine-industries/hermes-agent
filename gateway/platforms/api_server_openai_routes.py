@@ -6,6 +6,8 @@ api_server-internal helpers are imported lazily inside each method: the origin i
 module (top-level import = cycle), and lazy lookup keeps ``patch("...api_server.X")`` effective.
 """
 
+from __future__ import annotations
+
 import asyncio
 import copy
 import json
@@ -17,6 +19,7 @@ from contextlib import suppress
 from typing import Any, Dict, List, Optional
 
 from agent.i18n import t
+from hermes_message_bounds import cap_text as _cap_text, cap_tool_payloads
 
 try:
     from aiohttp import web
@@ -174,48 +177,16 @@ def _message_item(text: Any) -> dict[str, Any]:
             "content": [{"type": "output_text", "text": text}]}
 
 
-def _cap_text(text: str, keep: int) -> str:
-    """Head of ``text`` plus a marker saying how much was cut (the Responses truncation rule)."""
-    return text[:keep] + "...[" + str(len(text) - keep) + " more chars]"
-
-
 def _cap_history_tool_outputs(history: list[dict[str, Any]], max_chars: int) -> list[dict[str, Any]]:
     """Copy of ``history`` with tool outputs and string tool-call arguments longer than
     ``max_chars`` cut down. Only tool rows and ``tool_calls`` blobs change; user/assistant text
     is left alone, and the agent's own transcript rows are never mutated (rows are copied).
     Opt-in via gateway.api_server.history_tool_output_max_chars: a single stored snapshot
     embeds the full cumulative history, so a few large tool outputs pushed one
-    response_store.db write to ~677 KB (#82513)."""
-    if max_chars <= 0:
-        return history
-    out: list[dict[str, Any]] = []
-    for msg in history:
-        if not isinstance(msg, dict):
-            out.append(msg)
-            continue
-        content = msg.get("content")
-        if msg.get("role") == "tool" and isinstance(content, str) and len(content) > max_chars:
-            msg = {**msg, "content": _cap_text(content, max_chars)}
-        tool_calls = msg.get("tool_calls")
-        if msg.get("role") == "assistant" and isinstance(tool_calls, list):
-            capped_calls = []
-            for call in tool_calls:
-                fn = call.get("function") if isinstance(call, dict) else None
-                raw = fn.get("arguments") if isinstance(fn, dict) else None
-                if isinstance(raw, str) and len(raw) > max_chars:
-                    try:
-                        args = json.loads(raw)
-                    except ValueError:
-                        args = None
-                    if isinstance(args, dict):
-                        for k, v in args.items():
-                            if isinstance(v, str) and len(v) > max_chars:
-                                args[k] = _cap_text(v, max_chars)
-                        call = {**call, "function": {**fn, "arguments": json.dumps(args)}}
-                capped_calls.append(call)
-            msg = {**msg, "tool_calls": capped_calls}
-        out.append(msg)
-    return out
+    response_store.db write to ~677 KB (#82513).  The rule itself lives in
+    ``hermes_message_bounds`` so the settlement result cache bounds a row the same way.
+    """
+    return cap_tool_payloads(history, max_chars)
 
 
 def _reasoning_item(text: str) -> dict[str, Any]:
@@ -886,9 +857,9 @@ class OpenAICompatRoutesMixin:
         from gateway.platforms.api_server import (
             ThreadSafeAsyncQueue, _api_request_profile, _chat_usage_payload, _coerce_request_bool,
             _content_has_visible_payload, _derive_chat_session_id, _error_response, _invalid_request,
-            _openai_error, _redact_api_error_text, _resolve_media_to_data_urls)
+            _openai_error, _redact_api_error_text, _request_route_label, _resolve_media_to_data_urls)
         # Bound total in-flight agent runs (configurable; #7483).
-        limited = self._concurrency_limited_response()
+        limited = self._concurrency_limited_response(route=_request_route_label(request))
         if limited is not None:
             return limited
         try:
@@ -934,8 +905,8 @@ class OpenAICompatRoutesMixin:
                 return _invalid_request("Session ID too long")
             session_id = provided_session_id
             try:
-                db = await self._ensure_session_db_async()
-                if db is not None:
+                store = self._store_beside(await self._ensure_store_async())
+                if store is not None:
                     # #98619/#13437: a client-addressed id from before a compression rotation
                     # must adopt the live continuation tip — history loads from it, the turn and
                     # the wake target bind it, and a detached delegation delivery row persisted
@@ -943,7 +914,7 @@ class OpenAICompatRoutesMixin:
                     # the delivery writer (gateway/wake.py) and /v1/runs use; fails open.
                     from gateway.platforms.api_server_runs import _resolve_live_session_id
                     session_id = await _resolve_live_session_id(self, provided_session_id)
-                    history = await asyncio.to_thread(db.get_messages_as_conversation, session_id)
+                    history = [m.as_openai_message() for m in await store.aio.messages.read_conversation(session_id)]
             except Exception as e:
                 logger.warning("Failed to load session history for %s: %s", session_id, e)
                 history = []
@@ -1114,11 +1085,11 @@ class OpenAICompatRoutesMixin:
         if authority is None:
             return session_id, None  # admission refuses the unserved profile with its own verdict
         import sqlite3
-        from hermes_state_runtime import RuntimeStoreError
+        from persistence import STORE_FAILURES, AuthorityRefusal
         try:
-            return await asyncio.to_thread(implicit_api_session, authority.db, session_id,
+            return await asyncio.to_thread(implicit_api_session, authority.persistence, session_id,
                                            self._chat_request_id(request)), None
-        except (RuntimeStoreError, sqlite3.Error, OSError) as exc:
+        except (AuthorityRefusal, sqlite3.Error, OSError, *STORE_FAILURES) as exc:
             from gateway.platforms.api_server import _openai_error
             from gateway.platforms.api_server_authority_runs import store_error_response
             return session_id, store_error_response(_openai_error, exc)
@@ -1141,7 +1112,7 @@ class OpenAICompatRoutesMixin:
         route), folded into the key because the store keeps the fingerprint only as the slot's value.
         """
         from gateway.platforms.api_server import _error_response, _idem_cache, _make_request_fingerprint
-        from hermes_state_runtime import RuntimeStoreError
+        from persistence import AuthorityRefusal
         idempotency_key = request.headers.get("Idempotency-Key")
         try:
             # Durable /v1/runs admissions own idempotency under session authority; the in-memory
@@ -1154,7 +1125,7 @@ class OpenAICompatRoutesMixin:
             else:
                 result, usage = await compute()
             return (result, usage), None
-        except RuntimeStoreError as exc:
+        except AuthorityRefusal as exc:
             from gateway.platforms.api_server import _openai_error
             from gateway.platforms.api_server_authority_runs import store_error_response
             return None, store_error_response(_openai_error, exc)
@@ -1397,9 +1368,9 @@ class OpenAICompatRoutesMixin:
         from gateway.platforms.api_server import (
             ThreadSafeAsyncQueue, _coerce_request_bool,
             _error_response, _invalid_request, _redact_api_error_text,
-            _resolve_media_to_data_urls, _responses_usage_payload)
+            _request_route_label, _resolve_media_to_data_urls, _responses_usage_payload)
         # Bound total in-flight agent runs (configurable; #7483).
-        limited = self._concurrency_limited_response()
+        limited = self._concurrency_limited_response(route=_request_route_label(request))
         if limited is not None:
             return limited
         gateway_session_key, key_err = self._parse_session_key_header(request)
@@ -1424,11 +1395,11 @@ class OpenAICompatRoutesMixin:
         if replayed is not None:
             return replayed
         from gateway.platforms.api_server_response_admissions import prepare_context
-        from hermes_state_runtime import RuntimeStoreError
+        from persistence import AuthorityRefusal
         try:
             context, error = await prepare_context(
                 self, request, body, gateway_session_key, durable_key, idempotency_scope, idempotency_key)
-        except RuntimeStoreError as exc:
+        except AuthorityRefusal as exc:
             from gateway.platforms.api_server import _openai_error
             from gateway.platforms.api_server_authority_runs import store_error_response
             return store_error_response(_openai_error, exc)

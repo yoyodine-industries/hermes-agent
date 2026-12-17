@@ -42,7 +42,7 @@ from cron.jobs_normalize import (
 )
 from cron import jobs_time
 from cron.scheduler_ownership import _claim_owner_is_dead
-from cron import extra_fire, jobs_error_text, store_health
+from cron import dispatch_ledger, extra_fire, jobs_error_text, store_health
 from typing import Optional, Dict, List, Any, Callable, Set, Tuple, Union, Collection
 
 logger = logging.getLogger(__name__)
@@ -2829,6 +2829,7 @@ def mark_job_run(
     expected_fire_owner: Optional[str] = None,
     execution_id: Optional[str] = None,
     model_unreachable: bool = False,
+    storage_busy: bool = False,
     ladder_rung: bool = False,
     quota_hold_seconds: Optional[float] = None,
     recover_consumed_fire: bool = False,
@@ -2842,12 +2843,12 @@ def mark_job_run(
     explicit ``status`` (e.g. "blocked_config") overrides the derived value. False when the fence
     can't be taken, the job is missing, or ``expected_fire_owner`` no longer holds the fire claim.
 
-    ``model_unreachable``: this failed run never reached the model (transient network/DNS error,
-    zero API calls). Recurring jobs then get a bounded automatic re-run — ``next_run_at`` is pulled
-    earlier per ``cron.unreachable_retry.RETRY_DELAYS_SECONDS`` — instead of waiting a full period
-    (Cowork-style; see cron/unreachable_retry.py). ``ladder_rung``: this run IS one of those
-    re-runs (``is_retry_run``); its occurrence already counted, so ``repeat.completed`` is not
-    bumped again.
+    ``model_unreachable`` / ``storage_busy``: this failed run is proven pre-tool (the model was
+    never reached, or session storage stayed locked before any tool ran). Recurring jobs then
+    get a bounded automatic re-run — ``next_run_at`` is pulled earlier per the cause's ladder in
+    cron/unreachable_retry.py — instead of waiting a full period. ``ladder_rung``: this run IS
+    one of those re-runs (``is_retry_run``); its occurrence already counted, so
+    ``repeat.completed`` is not bumped again.
 
     ``quota_hold_seconds``: the provider said it stays closed for this long (a quota 429 with
     ``retry after <N>s``). Recurring jobs are parked through the window instead of re-firing into
@@ -2880,10 +2881,10 @@ def mark_job_run(
         from cron import quota_hold
         from cron.unreachable_retry import clear_state, plan_retry
 
-        if not success and model_unreachable and not is_terminal_job(job):
-            plan_retry(job)
+        if not success and (model_unreachable or storage_busy) and not is_terminal_job(job):
+            plan_retry(job, cause="storage_busy" if storage_busy else "model_unreachable")
         else:
-            # Any run that reached the model (either outcome) resets the re-run ladder.
+            # Any run past the transient gate (either outcome) resets the re-run ladder.
             clear_state(job)
         if not success and quota_hold_seconds and not is_terminal_job(job):
             quota_hold.plan_hold(job, quota_hold_seconds, recover_consumed_fire=recover_consumed_fire)
@@ -3063,7 +3064,7 @@ def _machine_id() -> str:
 
 def claim_job_for_fire(
     job_id: str, *, claim_ttl_seconds: int = FIRE_CLAIM_TTL_SECONDS, force: bool = False,
-    manual: bool = False, return_job: bool = False,
+    manual: bool = False, return_job: bool = False, occurrence: Optional[str] = None,
 ) -> bool | dict[str, Any]:
     """Atomically claim a job for one external 'fire' (multi-machine at-most-once); True iff THIS
     caller won (``CronScheduler.fire_due``: exactly one of N replicas runs a job). Under the
@@ -3073,7 +3074,7 @@ def claim_job_for_fire(
     resume: no occurrence stamp, so the still-pending ``next_run_at`` slot is not skipped. Lose if a claim younger than
     ``claim_ttl_seconds`` exists (the TTL lets another fire reclaim after a crash; mark_job_run
     clears the claim). Otherwise stamp ``fire_claim`` and, for recurring jobs, advance
-    ``next_run_at`` so a stale re-delivery cannot re-fire."""
+    ``next_run_at``; a re-delivery naming a slot a run already took (``occurrence``) loses too."""
     def apply(jobs, _i, job):
         if is_terminal_job(job) and not _is_recoverable_error_job(job):
             return False
@@ -3084,28 +3085,25 @@ def claim_job_for_fire(
         now = _hermes_now()
         if _claim_is_live(job.get("fire_claim"), now, claim_ttl_seconds):
             return False  # someone holds a fresh claim
-        from cron.occurrences import completed_occurrence, scheduled_instant
+        from cron.occurrences import completed_occurrence, redelivered_occurrence_taken, scheduled_instant
 
         # ``manual`` (an off-tick run-now) must NOT stamp an occurrence identity: outside a
         # scheduler tick ``next_run_at`` is the NEXT occurrence, not the one being run, so
         # stamping it would make completed_occurrence() skip that slot when it arrives.
         manual_fire = force or manual or job.get("manual_run_at") == job.get("next_run_at")
         instant = None if manual_fire else scheduled_instant(job.get("next_run_at"))
-        # A scheduled tick only ever fires when now >= next_run_at
-        # (_evaluate_due_job returns False while the stored occurrence is still
-        # in the future), so a claim arriving BEFORE the stored next occurrence
-        # cannot be the tick that owns it — it is a manual / dashboard / webhook
-        # fire and must stay occurrence-free. Binding it would make run_one_job
-        # stamp that FUTURE instant completed in the ledger: later manual fires
-        # are then refused ("Job is already being fired by the scheduler") and
-        # the scheduled tick dedupe-skips its real delivery (2026-09-08 live:
-        # a manual run at 19:53 consumed the next day's 19:00 occurrence).
-        # A claim within FIRE_CLAIM_SKEW_SECONDS of the slot is the fire for that slot
-        # (provider clock skew); dropping its identity would leave the slot unrecorded, so
-        # mark_job_run recomputes the same cron slot and the misfire backstop runs it twice.
+        # A tick only fires when now >= next_run_at (_evaluate_due_job), so a claim BEFORE the stored
+        # occurrence is a manual / dashboard / webhook fire and stays occurrence-free. Binding it would
+        # make run_one_job stamp that FUTURE instant completed: later manual fires are refused ("Job is
+        # already being fired by the scheduler") and the tick dedupe-skips its real delivery (2026-09-08
+        # live: a manual run at 19:53 consumed the next day's 19:00 occurrence). A claim within
+        # FIRE_CLAIM_SKEW_SECONDS of the slot is the fire for that slot (provider clock skew); dropping
+        # its identity leaves the slot unrecorded and the misfire backstop runs it twice.
         if (instant is not None
                 and datetime.fromisoformat(instant) - now >= timedelta(seconds=FIRE_CLAIM_SKEW_SECONDS)):
             instant = None
+        if not manual_fire and redelivered_occurrence_taken(job, occurrence, instant):
+            return False
         if instant and completed_occurrence(job, instant):
             if job.get("schedule", {}).get("kind") in {"cron", "interval"}:
                 nxt = compute_next_run(
@@ -3515,7 +3513,96 @@ def _restore_unclaimed_slot(job: dict[str, Any], scan: _DueScan) -> Optional[str
     return slot
 
 
-def _evaluate_due_job(job: dict[str, Any], scan: _DueScan, run_claim_ttl: float) -> bool:
+# --------------------------------------------------------------------------- #
+# THE CRON SEAM OF THE FLEET HOLD (card t_2f60a701)
+#
+# ``agent.estop.work_admitted`` is the ONE predicate for "may new work start in this lane", and
+# the kanban dispatch seam already gates on it. CRON DID NOT, and that gap is why a maintenance
+# window could not produce a lull: every job in every home kept firing straight through the
+# window's own hold, so a gate that parked the fleet and then measured for quiet only ever
+# measured its own cadence. (Measured 2026-11-03: fourteen consecutive departures died at
+# ``drain_gate`` classified ``cadence``.)
+#
+# The rule is deliberately stronger than "do not dispatch": a slot that elapses under a hold is
+# COLLAPSED to the next live slot -- never fired late, never replayed on release. A hold lifted
+# after nine jobs missed an occurrence must not fire those nine at one instant.
+# --------------------------------------------------------------------------- #
+
+_HOLD_LOG_INTERVAL_S = 600.0
+_hold_logged: Dict[Tuple[str, str], float] = {}
+
+
+def cron_store_lane(store: "_CronStorePaths | None" = None) -> str:
+    """The lane a cron store belongs to: ``default`` at a hermes home, else ``profiles/<lane>``.
+
+    Read from the STORE'S OWN PATH -- the same rule the fleet's hold scoping uses -- so a job is
+    attributed to the home it lives in and never to whichever profile happens to be scheduling.
+    """
+    try:
+        home = Path((store or _current_cron_store()).cron_dir).parent
+    except Exception:
+        return ""
+    if home.parent.name == "profiles":
+        return home.name
+    return "default"
+
+
+def hold_admission():
+    """``(work_admitted, state, lane)`` while a hold is live for this home, else ``None``.
+
+    Read ONCE per scan so a single tick can never see two different modes. FAIL-OPEN on purpose:
+    a scheduler that stops because the estop helper could not be read is a fleet-wide silent stop
+    with no owner, which is worse than one late job. An unreadable hold therefore changes nothing.
+    """
+    try:
+        from agent import estop
+
+        state = estop.read_state()
+    except Exception:  # noqa: BLE001 - see fail-open above
+        logger.debug("cron: estop state unreadable; no hold applied", exc_info=True)
+        return None
+    if not getattr(state, "engaged", False):
+        return None
+    lane = cron_store_lane()
+    if not lane:
+        return None
+    return (estop.work_admitted, state, lane)
+
+
+def _defer_under_hold(d: "_DueJob", recurring: bool, admission) -> bool:
+    """True when this job's slot must be COLLAPSED instead of dispatched: its lane is held."""
+    if admission is None:
+        return False
+    admitted, state, lane = admission
+    try:
+        if admitted(lane, state=state):
+            return False
+    except Exception:  # noqa: BLE001 - fail open, exactly as hold_admission() does
+        return False
+    key = (lane, str(d.job.get("id") or ""))
+    now_mono = time.monotonic()
+    last = _hold_logged.get(key)
+    if last is None or now_mono - last >= _HOLD_LOG_INTERVAL_S:
+        if len(_hold_logged) > 512:
+            _hold_logged.clear()
+        _hold_logged[key] = now_mono
+        logger.info(
+            "cron: job '%s' is due but lane '%s' is HELD by an estop hold - slot %s is "
+            "collapsed to the next live slot, never fired late",
+            d.label, lane, d.next_run)
+    if recurring:
+        new_next = d.recompute_next()
+        if new_next:
+            d.scan.persist(d.job["id"], next_run_at=new_next)
+    else:
+        # A one-shot is an INTENT, not a cadence: it keeps its place, slid forward to now so the
+        # ordinary grace gate cannot retire it while the hold is up, and fires once on release.
+        d.scan.persist(d.job["id"], next_run_at=d.scan.now.isoformat())
+    return True
+
+
+def _evaluate_due_job(job: dict[str, Any], scan: _DueScan, run_claim_ttl: float,
+                      admission=None) -> bool:
     """Decide whether one enabled, non-terminal job fires this tick, persisting any repairs.
     Ordering matters: recover missing next_run_at, repair timezone shifts, re-arm stale-error
     recurring jobs; then once due: re-anchor stale cron instants, fast-forward missed recurring
@@ -3566,6 +3653,12 @@ def _evaluate_due_job(job: dict[str, Any], scan: _DueScan, run_claim_ttl: float)
     if _instant_after(d.next_run_dt, now):
         return False
 
+    # THE HOLD GATE (card t_2f60a701). A due job whose lane is held never dispatches, and its slot
+    # collapses: the maintenance window parks the fleet BEFORE it measures, so the lull it waits
+    # for is one it can actually reach. A manual trigger is a direct operator act and is not held.
+    if not manual_run and _defer_under_hold(d, recurring, admission):
+        return False
+
     # Only the dispatch snapshot carries this field; never infer it from a later stamp.
     job["_scheduled_instant"] = None if manual_run else scheduled_instant(job.get("next_run_at"))
 
@@ -3589,9 +3682,8 @@ def _evaluate_due_job(job: dict[str, Any], scan: _DueScan, run_claim_ttl: float)
         job["run_claim"] = claim
         scan.persist(job["id"], run_claim=claim)
 
-    # Missed-run visibility: persist scheduled-vs-actual timing so separate CLI processes can show a
-    # late catch-up. Recurring only — expired one-shots were retired above; manual triggers aren't
-    # late.
+    # Missed-run visibility: persist scheduled-vs-actual timing so separate CLI processes can show
+    # a late catch-up. Recurring only — expired one-shots were retired above; manual runs aren't late.
     if not manual_run and recurring:
         lateness = max(0.0, _elapsed_seconds(now, d.next_run_dt))
         # See #99879.
@@ -3609,6 +3701,7 @@ def _evaluate_due_job(job: dict[str, Any], scan: _DueScan, run_claim_ttl: float)
         scan.persist(
             job["id"], last_dispatch=dispatch_stamp,
             pending_slot=pending_slot_stamp(next_run, now))
+    dispatch_ledger.record_dispatched(job, next_run, d.next_run_dt, now, grace, manual=manual_run)
     return True
 
 
@@ -3620,6 +3713,9 @@ def _get_due_jobs_locked() -> list[dict[str, Any]]:
     jobs = [_apply_skill_fields(j) for j in copy.deepcopy(raw_jobs)]
     # One-shot run-claim TTL, resolved once per scan (see _oneshot_run_claim_ttl_seconds).
     run_claim_ttl = _oneshot_run_claim_ttl_seconds()
+    # THE FLEET HOLD, read ONCE for the whole tick (card t_2f60a701): every job in this store is
+    # judged against the same state, so one tick can never see two different modes.
+    admission = hold_admission()
 
     # Retention sweep: completed one-shots are kept for inspection but must not accumulate forever.
     if _sweep_completed_oneshots(raw_jobs, scan.now, removed_ids=scan.removed):
@@ -3639,7 +3735,7 @@ def _get_due_jobs_locked() -> list[dict[str, Any]]:
             if _has_pause_marker(job):
                 _self_disable_half_paused(job, scan)
                 continue
-            if _evaluate_due_job(job, scan, run_claim_ttl):
+            if _evaluate_due_job(job, scan, run_claim_ttl, admission):
                 due.append(job)
         except Exception:
             logger.exception(
