@@ -44,7 +44,7 @@ def _no_bin_dir_probe(monkeypatch):
     suite's real-home I/O guard refuses when the checkout under test is not the installed
     tree. Nothing here depends on that answer, so resolve it to "absent" for the module.
     """
-    from tools.environments import local
+    from terminal_backends import local
 
     monkeypatch.setattr(local, "_HERMES_BIN_DIR", None)
 
@@ -68,7 +68,7 @@ def fire():
 
 def test_terminal_child_env_carries_the_fire_identity(monkeypatch, fire):
     """The terminal backend's child env (what the live probe ran inside) must carry all four."""
-    from tools.environments.local import _make_run_env
+    from terminal_backends.local import _make_run_env
 
     for name in _FOUR:  # a stale inherited value must not be what makes this pass
         monkeypatch.delenv(name, raising=False)
@@ -84,7 +84,7 @@ def test_terminal_child_env_carries_the_fire_identity(monkeypatch, fire):
 
 def test_every_spawn_surface_carries_it(monkeypatch, fire):
     """``build_subprocess_env`` and ``hermes_subprocess_env`` are the other two factories."""
-    from tools.environments.local import build_subprocess_env, hermes_subprocess_env
+    from terminal_backends.local import build_subprocess_env, hermes_subprocess_env
 
     for name in _FOUR:
         monkeypatch.delenv(name, raising=False)
@@ -100,7 +100,7 @@ def test_every_spawn_surface_carries_it(monkeypatch, fire):
 
 def test_no_fire_leaves_the_child_env_alone(monkeypatch):
     """Outside a fire the builder must not invent an identity, nor blank an inherited one."""
-    from tools.environments.local import _make_run_env
+    from terminal_backends.local import _make_run_env
 
     for name in _FOUR:
         monkeypatch.delenv(name, raising=False)
@@ -112,7 +112,7 @@ def test_no_fire_leaves_the_child_env_alone(monkeypatch):
 def test_off_schedule_fire_omits_the_occurrence(monkeypatch):
     """A manual fire has no occurrence: the key is ABSENT, never present-and-empty."""
     from cron.execution_identity import enter_cron_execution, exit_cron_execution
-    from tools.environments.local import _make_run_env
+    from terminal_backends.local import _make_run_env
 
     for name in _FOUR:
         monkeypatch.delenv(name, raising=False)
@@ -134,7 +134,7 @@ def test_off_schedule_fire_omits_the_occurrence(monkeypatch):
 def test_delegated_child_is_not_the_occurrence(monkeypatch, fire):
     """A subagent is not the fire: the identity belongs to the worker that owns the occurrence."""
     from agent.delegation_context import delegated_child_context
-    from tools.environments.local import _make_run_env
+    from terminal_backends.local import _make_run_env
 
     for name in _FOUR:
         monkeypatch.delenv(name, raising=False)

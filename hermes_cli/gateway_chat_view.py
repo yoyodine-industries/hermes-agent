@@ -3,6 +3,7 @@ import asyncio
 from contextlib import suppress
 import logging
 import sys
+from typing import Any, Callable
 import uuid
 
 from hermes_cli.gateway_client import GatewayClientError
@@ -17,7 +18,7 @@ def _pending_preview(text):
     """One terminal-safe line of a pending admission's prompt: escape sequences removed, every
     other non-printable (C0/C1, bidi and zero-width format chars, newlines) folded to a space,
     capped at ``_PREVIEW_CHARS``. Empty when the row carries no text."""
-    from tools.ansi_strip import strip_ansi
+    from utils.text import strip_ansi
     if not isinstance(text, str):
         return ""
     line = " ".join("".join(ch if ch.isprintable() else " " for ch in strip_ansi(text)).split())
@@ -41,6 +42,12 @@ _BLOCKING_CONTROL_EVENTS = frozenset({
     "approval.request", "approval.settled", "clarify.request", "clarify.settled",
     "session.info",
 })
+
+# A one-shot whose socket died mid-turn dials again at most this many times, then polls the
+# admission's receipt: the turn is the OWNER's, so a resume names its outcome without resending the
+# work (which may already have run). A gateway that answers neither keeps the honest unknown copy.
+_RECONNECT_ATTEMPTS = 2
+_RECEIPT_POLL_SECONDS = 2.0
 
 
 def pending_lines(pending, *, interactive=True):
@@ -89,7 +96,11 @@ def lost_admission(snapshot, admission_id):
 
 
 class GatewayChatView:
-    def __init__(self, client, snapshot, *, quiet=False, emitter=None, usage_file=None):
+    def __init__(self, client, snapshot, *, quiet=False, emitter=None, usage_file=None, resumed=False,
+                 program_resume=False, resume_flags=()):
+        self.program_resume_enabled = program_resume  # gateway_chat.program_resume_enabled for this launch
+        self._resume_flags = resume_flags  # the bypass flag: this launch sets no env opt-in for it
+        self._resume_store = None  # opened on the first saved-row check, reused until the row is found
         self.usage_file = usage_file
         self.client = client
         self.session_id = snapshot["stored_session_id"]
@@ -113,6 +124,11 @@ class GatewayChatView:
         self.cut, self.mine, self.gaps, self._attaching = {}, {}, 0, asyncio.Lock()
         self.changed = asyncio.Event()
         self.failure = None
+        # A socket factory for a redial after the transport dies mid-turn (``run_gateway_chat``
+        # passes ``connect_gateway``); None when this view has no way to dial again.
+        self.dial: Callable[[], Any] | None = None
+        self._dialled = []  # the extra sockets a recovery opened; ``run`` closes them
+        self.reconnects = 0
         # Set once with ``failure``: the interactive composer races its line read against it so a
         # dead owner ends the REPL immediately instead of on the next keypress.
         self.failed = asyncio.Event()
@@ -123,6 +139,11 @@ class GatewayChatView:
         self._composer = None
         # `/undo` puts the removed message back in the composer for the next prompt.
         self.prefill = ""
+        # Resumed or carrying history: the row exists. Otherwise the session store answers (_resume_session_id).
+        self._session_durable = bool(resumed or snapshot.get("messages"))
+        from hermes_cli.program_resume import ProgramResumeReporter
+        from hermes_cli.terminal_notify import write_tty
+        self._program_resume = ProgramResumeReporter(write_tty)
 
     def unknown_admissions(self):
         return [row["admission_id"] for row in self.pending if row["status"] == "unknown"]
@@ -226,6 +247,79 @@ class GatewayChatView:
             self.changed.set()
         elif verdict is None and self.finite:  # unreadable: fails as before (interactive: the next gap retries)
             self._fail(GatewayClientError("session_replay_gap"))
+
+    @staticmethod
+    def _transport_lost(error):
+        """The failure that says the socket is gone, not that the owner refused something."""
+        if isinstance(error, GatewayClientError):
+            return str(error).startswith(("Gateway disconnected", "Gateway connection", "Gateway did not answer"))
+        return True  # a transport exception the client never wrapped
+
+    async def _survive_disconnect(self, admission):
+        """The socket died mid-turn: the turn is the OWNER's, so redial, resume this session and read
+        ``admission``'s receipt — the turn's own outcome — instead of reporting an unknown one. The
+        prompt is never resubmitted: its work may already have run."""
+        if not self.finite or self.dial is None or admission is None:
+            return False
+        if not self._transport_lost(self.failure) or self.reconnects >= _RECONNECT_ATTEMPTS:
+            return False
+        self.reconnects += 1
+        sid = self.session_id
+        try:
+            manager = self.dial()
+            client = await manager.__aenter__()
+        except Exception as exc:  # health: allow BLE001 -- no redial means no readable outcome
+            logger.debug("redial after a gateway disconnect failed: %s", exc)
+            return False
+        self._dialled.append(manager)
+        try:
+            snapshot = await client.rpc("session.resume", session_id=sid)
+        except Exception as exc:  # health: allow BLE001 -- the resumed socket may die too (bounded)
+            logger.debug("resume after a gateway disconnect failed: %s", exc)
+            return False
+        if self.session_id != sid:
+            return False  # /new or /branch moved this view meanwhile
+        self.client = client
+        self.session_id = snapshot.get("stored_session_id") or sid
+        self.generation = snapshot.get("execution_generation", self.generation)
+        self.pending = snapshot.get("pending", [])
+        self.failure = None
+        self.failed.clear()
+        self.reconnects = 0  # a later disconnect gets its own budget
+        await self._settle_by_receipt(admission)
+        return True
+
+    async def _settle_by_receipt(self, admission):
+        """Poll the admission's receipt until the owner settles it: a redialled viewer sees no events
+        for a turn that ended while its socket was gone, so the receipt is its only account."""
+        while admission not in self.completions:
+            try:
+                receipt = await self.client.rpc("prompt.receipt", session_id=self.session_id,
+                                                 admission_id=admission, include_result=True)
+            except Exception as exc:  # health: allow BLE001 -- an unreadable receipt is not an outcome
+                logger.debug("receipt for %s unreadable after a redial: %s", admission, exc)
+                return
+            status = receipt.get("status")
+            if status in ("terminal", "unknown"):
+                result = receipt.get("result")
+                outcome = receipt.get("outcome") or ("completed" if isinstance(result, dict) else "unknown")
+                if status == "unknown":
+                    outcome = "unknown"
+                text = (result or {}).get("final_response") if isinstance(result, dict) else ""
+                if not text:
+                    text = _UNKNOWN_OUTCOME if outcome == "unknown" else ""
+                self._complete(admission, {"outcome": {"interrupted": "cancelled"}.get(outcome, outcome),
+                                           "_receipt": receipt, "text": text})
+                self.changed.set()
+                return
+            await asyncio.sleep(_RECEIPT_POLL_SECONDS)
+
+    async def _close_dialled(self):
+        """Close every socket a recovery dialled; the owner is told nothing by the close."""
+        while self._dialled:
+            manager = self._dialled.pop()
+            with suppress(Exception):
+                await manager.__aexit__(None, None, None)
 
     async def _read_line(self, prompt, symbol):
         """The next composer line, or ``""`` once the event stream failed first (``self.failure``
@@ -361,6 +455,7 @@ class GatewayChatView:
                 async with self._attaching:
                     if admission not in self.cut and not self.failure:
                         await self._recover(admission, sid)
+        self._sync_program_resume()
         return receipt
 
     async def command(self, text):
@@ -428,18 +523,66 @@ class GatewayChatView:
             return True
         return await gateway_chat_commands.run_command(self, command, rest)
 
+    def _sync_program_resume(self, *, force: bool = False) -> None:
+        if (self.finite or self.emitter is not None or not self.program_resume_enabled or not sys.stdout.isatty()
+                or not self._program_resume.active):
+            return
+        from hermes_cli.program_resume import resume_argv
+
+        self._program_resume.sync(resume_argv(self._resume_session_id(), "cli", *self._resume_flags), force=force)
+
+    def _resync_program_resume_on_sigcont(self) -> None:
+        """Report again after a stop (Ctrl+Z, ``kill -STOP``): OSC 7577 asks a program that gets the terminal
+        back to report, since another program may have replaced the record meanwhile. POSIX only."""
+        import signal
+
+        if not self.program_resume_enabled or not hasattr(signal, "SIGCONT"):
+            return
+        def _report() -> None:
+            self._sync_program_resume(force=True)
+
+        try:
+            asyncio.get_running_loop().add_signal_handler(signal.SIGCONT, _report)  # windows-footgun: ok
+        except (NotImplementedError, RuntimeError, ValueError):  # no loop signal support / not the main thread
+            pass
+
+    def _close_resume_store(self):
+        if self._resume_store is not None:
+            self._resume_store.close_reader()
+
+    def _resume_session_id(self) -> str | None:
+        if not self.session_id:
+            return None
+        if not self._session_durable:
+            from hermes_cli.gateway_session_store import session_store
+            from hermes_cli.program_resume import session_saved
+
+            try:
+                self._resume_store = self._resume_store or session_store()
+            except Exception:
+                logger.debug("program resume: session store unavailable", exc_info=True)
+                return None
+            self._session_durable = session_saved(self._resume_store, self.session_id)
+        return self.session_id if self._session_durable else None
+
+    def _clear_program_resume(self) -> None:
+        self._program_resume.clear()
+
     async def adopt(self, snapshot):
         """Attach this view to another session's snapshot (a branch, /new)."""
         self.session_id = snapshot['stored_session_id']
         self.generation = snapshot['execution_generation']
         self.prompts = {p['prompt_id']: p for p in snapshot.get('prompts', [])}
         self.pending = snapshot.get('pending', [])
-        self.model = str((snapshot.get('info') or {}).get('model') or self.model).split('/')[-1]
+        info = snapshot.get('info') or {}
+        self.model = str(info.get('model') or self.model).split('/')[-1]
+        self._session_durable = bool(snapshot.get('messages'))
         if not self.finite:
             # Bare `hermes -c` in this terminal continues the session it is now on, as the
             # in-process CLI re-wrote its breadcrumb on every session switch.
             from hermes_cli.terminal_breadcrumbs import write_breadcrumb
             await asyncio.to_thread(write_breadcrumb, self.session_id)
+            self._sync_program_resume()
 
     async def _confirm_model_switch(self, refusal):
         """The owner refused a guarded model target (cost / data policy / large context): ask as
@@ -560,6 +703,10 @@ class GatewayChatView:
                 while admission not in self.completions:
                     self.changed.clear()
                     if self.failure:
+                        # A dead socket does not make the turn anonymous: the owner still has it and
+                        # its receipt names the outcome, so recover before reporting anything.
+                        if await self._survive_disconnect(admission):
+                            continue
                         raise self.failure
                     blocked = self._finite_block(admission)
                     if blocked:
@@ -600,12 +747,14 @@ class GatewayChatView:
             welcome = "Welcome to Hermes Agent! Type your message or /help for commands."
             print(get_active_skin().get_branding("welcome", welcome), flush=True)
             # The classic status bar's leading segments: model, then the attached session.
-            prompt = PromptSession(erase_when_done=True,
+            prompt = PromptSession(erase_when_done=True, key_bindings=_quit_on_ctrl_d(),
                                    bottom_toolbar=lambda: f" \u2624 {self.model} \u2502 {self.session_id} ")
             prompt_symbol = get_active_prompt_symbol("❯ ")
             self._composer = prompt if sys.stdin.isatty() else None
+            self._resync_program_resume_on_sigcont()
             with patch_stdout():
                 while not self.failure:
+                    self._sync_program_resume()  # a finished turn may have saved the session
                     try:
                         # Empty when the stream failed first: the loop guard then raises it.
                         text = (await self._read_line(prompt, prompt_symbol)).strip()
@@ -613,6 +762,7 @@ class GatewayChatView:
                             continue
                         if text.startswith("/"):
                             if not await self.command(text):
+                                self._clear_program_resume()
                                 return 0
                         else:
                             # Same scrollback shape as the in-process CLI: the typed prompt line is
@@ -621,7 +771,8 @@ class GatewayChatView:
                             await self.submit(text)
                     except KeyboardInterrupt:
                         print("Use /stop to interrupt execution, /quit to detach.")
-                    except EOFError:
+                    except EOFError:  # the input went away (Ctrl+D is /quit): keep the resume record
+                        self._program_resume.keep()
                         return 0
                     except GatewayClientError as exc:
                         print(f"Error: {exc}", file=sys.stderr)
@@ -630,6 +781,7 @@ class GatewayChatView:
             renderer.cancel()
             with suppress(asyncio.CancelledError):
                 await renderer
+            await self._close_dialled()
 
 
 def _oneshot_admission(receipt):
