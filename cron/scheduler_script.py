@@ -510,7 +510,7 @@ def _run_job_script(
     record whose own ``script_timeout_seconds`` bounds THIS run; omitted/None falls back to the
     profile-wide chain.
     """
-    from tools.hosted_tool_policy import host_feature_refusal
+    from tools.context import host_feature_refusal
     if refusal := host_feature_refusal("cron_scripts", "A cron script"):
         return False, refusal
     path, err = _resolve_script_path(script_path)
@@ -524,7 +524,7 @@ def _run_job_script(
         argv, env_overlay, err = _script_argv(path, interpreter)
         if argv is None:
             return False, err
-        from tools.environments.local import build_subprocess_env
+        from terminal_backends.local import build_subprocess_env
         # The decode pin lives at the READER (the Popen call below), NOT in ``**popen_kwargs``:
         # a splat is invisible to the AST decode guard, and a second ``encoding=`` in the dict
         # would collide with the call's own keyword on win32 (TypeError: multiple values).

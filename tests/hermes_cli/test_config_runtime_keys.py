@@ -5,8 +5,11 @@ an ACTIVE plugin declares through ``config_keys``.
 Declarations never weaken the schema's typo notices."""
 
 import argparse
+import ast
 import json
 import os
+import re
+from pathlib import Path
 from unittest.mock import patch
 
 import pytest
@@ -211,3 +214,88 @@ def test_enabled_project_plugin_declares_its_config_keys(hermes_home, tmp_path, 
     assert _set_notice("display.widget.size", "3", capsys)  # project plugins are opt-in
     monkeypatch.setenv("HERMES_ENABLE_PROJECT_PLUGINS", "1")
     assert not _set_notice("display.widget.size", "4", capsys)
+
+
+# --- agent.* keys the runtime reads -----------------------------------------------------------------------
+# ``agent.reasoning_effort`` was refused with a bogus ``agent.reasoning_echo`` did-you-mean while
+# ``hermes_constants.resolve_reasoning_config`` read it for every session, so every correctly wired model
+# lane wrote ``key_known: false`` - a false warning that teaches seats to ignore the warning.
+
+_REPO_ROOT = Path(__file__).resolve().parents[2]
+# Every module that pulls sub-keys out of the ``agent`` mapping of a loaded config, plus the two the
+# effort path runs THROUGH: ``cli_init_mixin`` resolves it and ``gateway_agent`` applies the resolved
+# config per gateway session, so neither carries a key literal of its own - listed here so the scan
+# covers them as the card named them, and so a literal introduced there is caught like any other.
+_AGENT_READER_MODULES = (
+    "hermes_constants.py",
+    "hermes_cli/cli_config_load.py",
+    "hermes_cli/cli_commands_mixin.py",
+    "hermes_cli/setup.py",
+    "hermes_cli/cli_init_mixin.py",
+    "hermes_cli/gateway_agent.py",
+    "gateway/run_config_loaders.py",
+)
+_AGENT_CFG_NAME = re.compile(r"agent_(?:cfg|conf|config|settings)$")
+
+
+def _literal(node):
+    return node.value if isinstance(node, ast.Constant) and isinstance(node.value, str) else None
+
+
+def _agent_cfg_reads(module: str) -> set[str]:
+    """Sub-keys of the ``agent`` mapping ``module`` reads as a string literal (AST, so a comment or a
+    docstring mentioning a key is not mistaken for a read)."""
+    tree = ast.parse((_REPO_ROOT / module).read_text(encoding="utf-8"))
+    keys: set[str] = set()
+    for node in ast.walk(tree):
+        if not isinstance(node, ast.Call) or not node.args:
+            continue
+        func = node.func
+        if isinstance(func, ast.Name) and func.id == "cfg_get" and len(node.args) >= 3:
+            if _literal(node.args[1]) == "agent":
+                key = _literal(node.args[2])  # ``cfg_get(config, "agent", "<key>")``
+                if key is not None:
+                    keys.add(key)
+            continue
+        first = _literal(node.args[0])
+        if first is None:
+            continue
+        if isinstance(func, ast.Attribute) and func.attr == "get":
+            owner = func.value
+            if isinstance(owner, ast.Name) and _AGENT_CFG_NAME.match(owner.id):
+                keys.add(first)  # ``agent_cfg.get("<key>")``
+            elif (
+                isinstance(owner, ast.Call)
+                and isinstance(owner.func, ast.Attribute)
+                and owner.func.attr == "get"
+                and owner.args
+                and _literal(owner.args[0]) == "agent"
+            ):
+                keys.add(first)  # ``config.get("agent", {}).get("<key>")``
+    return keys
+
+
+def test_every_agent_key_the_runtime_reads_is_a_known_config_key():
+    """A key the runtime reads is not a typo: the registry must vouch for every one of them, or the
+    admin writer reports the runtime's own key as unrecognized on a correctly configured seat."""
+    from hermes_cli.config import _validate_config_key
+
+    read = {key for module in _AGENT_READER_MODULES for key in _agent_cfg_reads(module)}
+    # Guard the scan itself: extraction that silently matched nothing would pass for the wrong reason.
+    assert {"reasoning_effort", "prefill_messages_file", "system_prompt"} <= read
+    refused = {key: _validate_config_key(f"agent.{key}") for key in sorted(read)}
+    assert {key: verdict for key, verdict in refused.items() if verdict != (True, None)} == {}
+
+
+@pytest.mark.parametrize("key,value", [
+    ("agent.reasoning_effort", "high"),          # hermes_constants.resolve_reasoning_config
+    ("agent.prefill_messages_file", "p.messages.json"),  # hermes_cli/cli_config_load.py
+    ("agent.system_prompt", "be terse"),         # hermes_cli/cli_commands_mixin.py /personality reset
+])
+def test_agent_runtime_read_key_set_is_silent(key, value, hermes_home, capsys):
+    assert not _set_notice(key, value, capsys)
+
+
+@pytest.mark.parametrize("typo", ["agent.reasoning_effor", "agent.prefill_messages_fil", "agent.system_promp"])
+def test_agent_neighbour_typos_still_notice(typo, hermes_home, capsys):
+    assert _set_notice(typo, "x", capsys)

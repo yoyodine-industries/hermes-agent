@@ -1,6 +1,6 @@
 """Tests for ``hermes approvals test`` — dry-run approval verdict CLI.
 
-The tester must compose the REAL runtime evaluators from ``tools.approval``
+The tester must compose the REAL runtime evaluators from ``approval.gate``
 (detect_hardline_command, _match_user_deny_rule, detect_dangerous_command,
 the container-skip gate, and the same ``_command_detection_variants``
 normalization/de-obfuscation path) — never reimplement them. It is strictly
