@@ -8,6 +8,7 @@ them over the ids ``prune_sessions`` and ``prune_empty_ghost_sessions`` return."
 from __future__ import annotations
 
 import hashlib
+import logging
 import os
 import time
 from dataclasses import asdict
@@ -26,6 +27,8 @@ from persistence.housekeeping.maintenance import (
 from .._backend import SQLiteStore, register_repository, translated
 from .._schema_ddl import SESSIONS_LIST_REVISION_KEY, SESSIONS_LIST_REVISION_TRIGGERS
 from ..conversation._store.core import _delete_unreferenced_system_prompts
+from ..conversation._store.messages import _active_transcript_counts
+from ..conversation._store.messages_sql import _SET_COUNTERS_SQL
 from ..conversation._store.retirement import retire_prunable
 from ..conversation._store.sessions import _cwd_prefix_clause, _set_lineage_column_in_transaction
 from .._schema_ddl import _non_continuation_child_sql
@@ -35,6 +38,8 @@ from ._portability import SessionPortability
 from ._retirement import prune_retired_tombstones
 
 __all__ = ["SQLiteSessionMaintenance"]
+
+logger = logging.getLogger("hermes_state")
 
 # The prune and archive selection SQL.
 _LAST_ACTIVE_SQL = _sql_session_last_active("s")
@@ -56,6 +61,22 @@ def _id_chunks(ids, size: int = _SQL_IN_CHUNK):
 def _placeholders(items) -> str:
     """``?,?,?`` for one bound parameter per element of *items* (a sequence or an int count)."""
     return ",".join("?" for _ in range(items if isinstance(items, int) else len(items)))
+
+
+# Rows per DELETE chunk in :meth:`SQLiteSessionMaintenance.cap_session_messages` (card
+# t_441fb640): the same 2,000-row chunk the legacy store's maintenance mixin uses, each its own
+# write transaction with a duty-cycle yield between them so a live writer commits in between.
+_CAP_CHUNK_ROWS = 2000
+_CAP_MIN_PAUSE_S = 0.2
+_CAP_DUTY_FACTOR = 4.0
+
+# The rows the cap may NOT delete (ruling t_cd34976b §Q1): summaries, tool-effect audit rows
+# and failed-turn records — the same preservation predicate the legacy pass applies.
+_PRESERVED_MESSAGE_SQL = (
+    "COALESCE(m._compressed_summary, 0) = 0 "
+    "AND COALESCE(m.effect_disposition, '') = '' "
+    "AND COALESCE(m.display_kind, '') <> 'failed_turn'"
+)
 
 
 def _escape_like(text: str) -> str:
@@ -328,6 +349,107 @@ class SQLiteSessionMaintenance(SessionPortability):
             holder = self._store.holder()
             removed_ids = holder._execute_write(_do) or []
         return tuple(SessionId(sid) for sid in removed_ids)
+
+    def cap_session_messages(self, cap: int = 5000, chunk_rows: int = _CAP_CHUNK_ROWS) -> dict:
+        """Apply the per-session ceiling ``sessions.message_cap`` to stored message ROWS.
+
+        The SQLite-backend counterpart of ``hermes_state_maintenance.SessionMaintenanceMixin
+        .cap_session_messages`` (card t_441fb640, ruling t_cd34976b §Q2), so the gateway's
+        persistence-backed housekeeping pass honours the same knob the CLI pass does: oldest-first,
+        the newest ``cap`` rows never candidates, preserved evidence rows kept, sessions under a
+        live turn lease / compression lock skipped, 2,000-row chunks with a duty-cycle yield
+        between them, counters recomputed when active rows go. Returns
+        ``{"capped_messages", "capped_active_rows", "sessions_capped", "skipped_guarded",
+        "max_lock_hold_ms"}``.
+        """
+        from hermes_startup_watchdog import report_startup_progress
+        result = {"capped_messages": 0, "capped_active_rows": 0, "sessions_capped": 0,
+                  "skipped_guarded": 0, "max_lock_hold_ms": 0.0}
+        if cap is None or int(cap) <= 0:
+            return result
+        cap = int(cap)
+        holder = self._store.holder()
+        try:
+            candidates = [str(row[0]) for row in holder._read_all(
+                "SELECT session_id FROM messages GROUP BY session_id HAVING COUNT(*) > ? "
+                "ORDER BY COUNT(*) DESC", (cap,))]
+        except Exception as exc:  # health: allow BLE001 -- candidate scan is best-effort
+            logger.debug("state.db message cap: candidate scan failed: %s", exc)
+            return result
+
+        def _chunk(conn, sid: str, active_only: bool):
+            if _write_guards_reject(holder, conn, sid):
+                return None
+            total = int(conn.execute(
+                "SELECT COUNT(*) FROM messages WHERE session_id = ?", (sid,)).fetchone()[0])
+            if total <= cap:
+                return [], 0
+            if active_only:
+                held = int(conn.execute(
+                    "SELECT COUNT(*) FROM messages WHERE session_id = ? AND active = 1",
+                    (sid,)).fetchone()[0])
+                excess = held - cap
+                scope, scope_params = "m.session_id = ? AND m.active = 1", (sid,)
+            else:
+                excess = total - cap
+                boundary_row = conn.execute(
+                    "SELECT id FROM messages WHERE session_id = ? ORDER BY id DESC LIMIT 1 OFFSET ?",
+                    (sid, cap - 1)).fetchone()
+                if boundary_row is None:
+                    return [], 0
+                scope, scope_params = "m.session_id = ? AND m.id < ?", (sid, boundary_row[0])
+            if excess <= 0:
+                return [], 0
+            rows = conn.execute(
+                f"SELECT m.id, m.active FROM messages m WHERE {scope} AND {_PRESERVED_MESSAGE_SQL} "
+                "ORDER BY m.id ASC LIMIT ?",
+                (*scope_params, min(int(chunk_rows), int(excess)))).fetchall()
+            if not rows:
+                return [], 0
+            ids = [row[0] for row in rows]
+            active_deleted = sum(1 for row in rows if row[1])
+            conn.execute(f"DELETE FROM messages WHERE id IN ({_placeholders(ids)})", ids)
+            if active_deleted:
+                message_count, tool_call_count = _active_transcript_counts(conn, sid)
+                conn.execute(f"{_SET_COUNTERS_SQL} WHERE id = ?",
+                             (message_count, tool_call_count, sid))
+            return ids, active_deleted
+
+        max_hold_ms = 0.0
+        for sid in candidates:
+            deleted_rows, deleted_active, skipped = 0, 0, False
+            for active_only in (False, True):
+                while True:
+                    report_startup_progress(900.0, phase="state_db_auto_cap")
+                    started = time.monotonic()
+                    with translated():
+                        chunk = holder._execute_write(
+                            lambda conn, _sid=sid, _active=active_only: _chunk(conn, _sid, _active))
+                    hold_ms = (time.monotonic() - started) * 1000.0
+                    if chunk is None:  # live turn lease / compression lock
+                        skipped = True
+                        break
+                    ids, active_deleted = chunk
+                    if not ids:
+                        break
+                    max_hold_ms = max(max_hold_ms, hold_ms)
+                    deleted_rows += len(ids)
+                    deleted_active += active_deleted
+                    time.sleep(max(_CAP_MIN_PAUSE_S, (hold_ms / 1000.0) * _CAP_DUTY_FACTOR))
+                if skipped:
+                    break
+            if skipped:
+                result["skipped_guarded"] += 1
+                continue
+            if deleted_rows:
+                result["sessions_capped"] += 1
+                result["capped_messages"] += deleted_rows
+                result["capped_active_rows"] += deleted_active
+                logger.info(
+                    "state.db message cap: session %s trimmed %d row(s) (%d active) to the "
+                    "%d-row ceiling", sid, deleted_rows, deleted_active, cap)
+        result["max_lock_hold_ms"] = round(max_hold_ms, 3)
+        return result
 
     def sweep_orphaned_sessions(
         self, *, max_idle_seconds: float, sources: tuple[str, ...] = ("tui", "desktop", "subagent"),
