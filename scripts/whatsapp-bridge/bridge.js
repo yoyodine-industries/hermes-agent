@@ -19,7 +19,7 @@
  *   node bridge.js --port 3000 --session ~/.hermes/whatsapp/session
  */
 
-import { makeWASocket, useMultiFileAuthState, DisconnectReason, fetchLatestBaileysVersion, downloadMediaMessage, getAggregateVotesInPollMessage, decryptPollVote, getKeyAuthor, jidNormalizedUser } from '@whiskeysockets/baileys';
+import { makeWASocket, useMultiFileAuthState, DisconnectReason, DEFAULT_CONNECTION_CONFIG, fetchLatestBaileysVersion, fetchLatestWaWebVersion, downloadMediaMessage, getAggregateVotesInPollMessage, decryptPollVote, getKeyAuthor, jidNormalizedUser } from '@whiskeysockets/baileys';
 import express from 'express';
 import { Boom } from '@hapi/boom';
 import pino from 'pino';
@@ -32,16 +32,18 @@ import { tmpdir } from 'os';
 import qrcode from 'qrcode-terminal';
 import { createInterface } from 'node:readline/promises';
 import { attachPasskeyFlow, loadPasskeySigner } from './passkey_socket.js';
-import { matchesAllowedSender, matchesAllowedUser, matchesInboundWhatsAppGroup, parseAllowedUsers } from './allowlist.js';
+import { matchesAllowedSender, matchesAllowedUser, matchesInboundWhatsAppGroup, parseAllowedUsers, isSelfChatIdentity } from './allowlist.js';
 import { createOutboundIdTracker } from './outbound_ids.js';
 import { classifyOwnerMessageGate } from './owner_message_gate.js';
 import { bridgeAuthProof, createBridgeAuthMiddleware } from './bridge_auth.js';
 import {
   addMentions,
   buildPollPayload,
+  createCloseBackoff,
   createReconnectScheduler,
-  createVersionResolver,
+  createVersionSelector,
   installConsoleStamps,
+  pairCloseFailure,
   buildLocationPayload,
   buildTextSendPayload,
   createBoundedMessageStore,
@@ -53,6 +55,7 @@ import {
   inferMediaType,
   mediaPayloadForFile,
   normalizeWhatsAppId,
+  parseWaVersionOverride,
   pollCreationMessageFromPayload,
   pollUpdateForAggregation,
   writeJsonLine,
@@ -132,6 +135,14 @@ const PAIR_ONLY = args.includes('--pair-only');
 const PASSKEY_REQUIRED_EXIT = 78;
 const PAIR_JSON = args.includes('--pair-json');
 const PASSKEY_BROWSER = getArg('passkey-browser', '');
+let WA_VERSION_OVERRIDE = null;
+try {
+  WA_VERSION_OVERRIDE = parseWaVersionOverride(process.env.WHATSAPP_WEB_VERSION);
+} catch (error) {
+  emitPairEvent({ event: 'error', error: error.message });
+  if (!PAIR_JSON) console.error(error.message);
+  process.exit(1);
+}
 let passkeySigner;
 try {
   passkeySigner = await loadPasskeySigner(PASSKEY_BROWSER, {
@@ -417,6 +428,24 @@ function enqueueDeliveryStatus(args) {
 let sock = null;
 let connectionState = 'disconnected';
 
+// After a WhatsApp number change, the "Message yourself" self-chat can stay
+// bound to the PREVIOUS number's LID, so matching only sock.user.id/lid
+// silently drops the user's own inbound messages. The account's own identities
+// are sock.user plus the operator's declaration in WHATSAPP_ALLOWED_USERS
+// (self-chat onboarding seeds it with the paired number, so an operator who
+// changed numbers keeps the previous one there). The session's
+// lid-mapping-*.json files are NOT a source of "self": they map every known
+// contact, so matching them here would accept any stranger's DM and reopen the
+// #8389 pairing-code reply.
+function isSelfChatId(id) {
+  return isSelfChatIdentity(id, {
+    accountId: sock?.user?.id,
+    accountLid: sock?.user?.lid,
+    selfIdentifiers: ALLOWED_USERS,
+    sessionDir: SESSION_DIR,
+  });
+}
+
 function emitPairEvent(event) {
   if (!PAIR_JSON) return;
   try {
@@ -425,7 +454,16 @@ function emitPairEvent(event) {
 }
 
 const scheduleReconnect = createReconnectScheduler(() => startSocket());
-const getWAVersion = createVersionResolver(fetchLatestBaileysVersion);
+const selectWAVersion = createVersionSelector({
+  override: WA_VERSION_OVERRIDE,
+  fetchers: [fetchLatestBaileysVersion, fetchLatestWaWebVersion],
+  fallback: DEFAULT_CONNECTION_CONFIG.version,
+});
+const closeBackoff = createCloseBackoff();
+// What the current socket presented, for close messages and /health.
+let waVersion = { version: null, source: 'not connected yet' };
+let versionRefusals = 0;
+const describeWaVersion = () => `WhatsApp Web ${waVersion.version ? waVersion.version.join('.') : 'unknown'} (${waVersion.source})`;
 
 async function confirmPasskeyCode(code, signal) {
   const terminal = createInterface({ input: process.stdin, output: process.stdout });
@@ -439,7 +477,9 @@ async function confirmPasskeyCode(code, signal) {
 
 async function startSocket() {
   const { state, saveCreds } = await useMultiFileAuthState(SESSION_DIR);
-  const version = await getWAVersion();
+  waVersion = await selectWAVersion();
+  const { version } = waVersion;
+  if (!PAIR_JSON) console.log(`Connecting with ${describeWaVersion()}.`);
 
   sock = makeWASocket({
     ...(version ? { version } : {}),
@@ -506,20 +546,38 @@ async function startSocket() {
           console.log('❌ Logged out. Delete session and restart to re-authenticate.');
         }
         process.exit(1);
+      } else if (PAIR_ONLY && pairCloseFailure(reason)) {
+        const error = `${pairCloseFailure(reason, lastDisconnect?.error?.message)} Tried ${describeWaVersion()}.`;
+        emitPairEvent({ event: 'error', error, reason });
+        if (!PAIR_JSON) console.log(`❌ ${error}`);
+        process.exit(1);
       } else {
         // 515 = restart requested (common after pairing). Always reconnect.
         emitPairEvent({ event: 'disconnected', reason });
+        const { delayMs, refused, hint } = closeBackoff.onClose(reason);
+        versionRefusals = refused;
         if (!PAIR_JSON) {
           if (reason === 515) {
             console.log('↻ WhatsApp requested restart (code 515). Reconnecting...');
+          } else if (reason === 405) {
+            // A refused build, not a logout: the session stays as it is.
+            console.log(`⚠️  WhatsApp refused ${describeWaVersion()} (405, ${refused} in a row). `
+              + `Reconnecting in ${Math.round(delayMs / 1000)}s...`);
+            if (hint) {
+              console.log('   The session is kept: a 405 is not a logout, so do not re-pair. ' + (WA_VERSION_OVERRIDE
+                ? 'This build is pinned by whatsapp.web_version in config.yaml: update or remove the pin, then restart the gateway.'
+                : 'Run `hermes update`, or pin a current build with whatsapp.web_version in config.yaml and restart the gateway.'));
+            }
           } else {
-            console.log(`⚠️  Connection closed (reason: ${reason}). Reconnecting in 3s...`);
+            console.log(`⚠️  Connection closed (reason: ${reason}). Reconnecting in ${Math.round(delayMs / 1000)}s...`);
           }
         }
-        scheduleReconnect(reason === 515 ? 1000 : 3000);
+        scheduleReconnect(delayMs);
       }
     } else if (connection === 'open') {
       connectionState = 'connected';
+      closeBackoff.onOpen();
+      versionRefusals = 0;
       const connectedUser = sock?.user
         ? {
             id: sock.user.id || null,
@@ -679,10 +737,9 @@ async function startSocket() {
           // WhatsApp now uses LID (Linked Identity Device) format: 67427329167522@lid
           // AND classic format: 34652029134@s.whatsapp.net
           // sock.user has both: { id: "number:10@s.whatsapp.net", lid: "lid_number:10@lid" }
-          const myNumber = (sock.user?.id || '').replace(/:.*@/, '@').replace(/@.*/, '');
-          const myLid = (sock.user?.lid || '').replace(/:.*@/, '@').replace(/@.*/, '');
-          const chatNumber = chatId.replace(/@.*/, '');
-          const isSelfChat = (myNumber && chatNumber === myNumber) || (myLid && chatNumber === myLid);
+          // isSelfChatId also recognizes a self-chat bound to a PREVIOUS
+          // number/LID after a number change (see helper above).
+          const isSelfChat = isSelfChatId(chatId);
           emitDebugEvent({
             stage: 'self_chat_check',
             matched: !!isSelfChat,
@@ -709,17 +766,24 @@ async function startSocket() {
       // to arbitrary incoming messages (#8389).
       if (!msg.key.fromMe) {
         if (WHATSAPP_MODE === 'self-chat') {
-          try {
-            writeJsonLine({
-              event: 'ignored',
-              reason: 'self_chat_mode_rejects_non_self',
-              // Every other chat on the owner's own account lands here: full ids would turn
-              // bridge.log into a contact and group list (#149860).
-              chatId: redactWhatsAppId(chatId),
-              senderId: redactWhatsAppId(senderId),
-            });
-          } catch {}
-          continue;
+          // After a number change, the user's own messages arrive as !fromMe
+          // under the migrated LID; accept the identities the account owns
+          // (sock.user plus the operator's declaration in the allowlist) but
+          // keep rejecting genuine strangers, whose chatId AND senderId are
+          // both unknown to the account.
+          if (!isSelfChatId(senderId) && !isSelfChatId(chatId)) {
+            try {
+              writeJsonLine({
+                event: 'ignored',
+                reason: 'self_chat_mode_rejects_non_self',
+                // Every other chat on the owner's own account lands here: full ids would turn
+                // bridge.log into a contact and group list (#149860).
+                chatId: redactWhatsAppId(chatId),
+                senderId: redactWhatsAppId(senderId),
+              });
+            } catch {}
+            continue;
+          }
         }
         const intakeAllowed = isGroup
           ? matchesInboundWhatsAppGroup({
@@ -1227,6 +1291,9 @@ app.get('/health', (req, res) => {
     uptime: process.uptime(),
     scriptHash: SCRIPT_HASH,
     sendReadReceipts: SEND_READ_RECEIPTS,
+    waVersion: waVersion.version ? waVersion.version.join('.') : null,
+    waVersionSource: waVersion.source,
+    versionRefusals,
     // path.resolve, not realpath: the adapter compares against os.path.abspath, which keeps symlinks.
     session: path.resolve(SESSION_DIR),
     capabilities: { outboundMentions: true },
