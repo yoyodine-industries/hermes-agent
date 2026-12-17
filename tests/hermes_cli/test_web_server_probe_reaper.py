@@ -95,3 +95,9 @@ def test_backend_lifespan_starts_the_reaper():
     source = Path(reaper.__file__).with_name("web_server_app.py").read_text()
     assert "_header_probe_reaper_loop" in source
     assert "probe_reaper_task.cancel()" in source
+
+
+def test_web_server_reexports_the_reaper_loop():
+    """Wiring guard: web_server_app imports the loop from hermes_cli.web_server."""
+    from hermes_cli.web_server import _header_probe_reaper_loop
+    assert _header_probe_reaper_loop is reaper._header_probe_reaper_loop

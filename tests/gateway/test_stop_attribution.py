@@ -70,9 +70,13 @@ def test_today_sequence_writes_four_rows_with_one_stop_id(home: Path) -> None:
 
     rows = _by_tag(home)
     assert set(rows) == {"gateway.stop_requested", "gateway.stop_seen",
-                         "gateway.forced_exit", "gateway.previous_exit"}
+                         "gateway.forced_exit", "gateway.previous_exit",
+                         "gateway.previous_watchdog_exit"}
     assert all(len(v) == 1 for v in rows.values()), rows
-    assert {v[0]["stop_id"] for v in rows.values()} == {stop_id}, "the four rows must share one stop_id"
+    four = {tag: rows[tag][0] for tag in ("gateway.stop_requested", "gateway.stop_seen",
+                                          "gateway.forced_exit", "gateway.previous_exit")}
+    assert {record["stop_id"] for record in four.values()} == {stop_id}, \
+        "the four rows must share one stop_id"
 
     requested = rows["gateway.stop_requested"][0]
     assert requested["target"]["pid"] == os.getpid()
