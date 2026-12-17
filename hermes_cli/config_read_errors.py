@@ -13,7 +13,6 @@ import sys
 from pathlib import Path
 from typing import Any, Optional
 
-from utils import file_signature
 
 logger = logging.getLogger(__name__)
 
@@ -54,12 +53,35 @@ def _yaml_error_details(exc: Exception) -> str:
     return " ".join(text.split())
 
 
+def _is_yaml_engine_unavailable(exc: BaseException) -> bool:
+    """True when a config parse failed because the YAML engine itself is missing from this
+    interpreter (``ruamel.yaml`` not installed / ``YamlEngineUnavailable``), NOT because the
+    file is malformed. Told apart so the fallback copy never calls an intact file corrupt."""
+    if type(exc).__name__ == "YamlEngineUnavailable":
+        return True
+    return isinstance(exc, ImportError)
+
+
+def _yaml_engine_message(config_path: Path, exc: Exception) -> str:
+    """Accurate diagnostic for a missing YAML engine: names the engine and interpreter."""
+    return (
+        f"Your settings file ({config_path}) could NOT be read because the YAML engine "
+        f"(ruamel.yaml) is not installed for this Python interpreter ({sys.executable}). "
+        f"This is a missing runtime dependency, NOT a YAML problem: {config_path} is NOT "
+        f"known to be malformed. Run Hermes with the Python that has its dependencies (its venv "
+        f"interpreter), or install ruamel.yaml for this one."
+    )
+
+
 def format_config_parse_failure(config_path: Path, exc: Exception, *, fallback: str = "defaults") -> str:
     """User copy for an unparseable config.yaml: what happened, what Hermes is doing, how to fix.
     Only the problem line/column is printed; the raw PyYAML text goes to a ``Details:`` line."""
     where = _yaml_error_location(exc)
     at = f" at {where}" if where else ""
     fallback_msg = _PARSE_FAILURE_FALLBACK_MSG.get(fallback, _PARSE_FAILURE_DEFAULTS_MSG)
+    if _is_yaml_engine_unavailable(exc):
+        # The file never reached a parser: naming a formatting error here is a false alarm.
+        return _yaml_engine_message(config_path, exc)
     if isinstance(exc, OSError):  # the file is intact; EMFILE/EIO/sharing violation, not a YAML problem
         return f"Your settings file ({config_path}) could not be read. {fallback_msg} {_read_error_fix(exc)}"
     repair = _PARSE_FAILURE_REPAIR_MSG.format(where=where or "the problem")
@@ -76,18 +98,19 @@ def _warn_config_parse_failure(
     in ``hermes_cli.config._load_config_impl``).
     """
     try:
-        st = config_path.stat()
-        sig = file_signature(st)
+        from hermes_cli.config_backend import config_version
+        sig = config_version(config_path)
         key = (str(config_path), *sig)
-        _CONFIG_PARSE_FAILURES[str(config_path)] = (*sig, str(exc))
+        _CONFIG_PARSE_FAILURES[str(config_path)] = (*_failure_version(config_path), str(exc))
     except OSError:
         key = (str(config_path), 0, 0, 0, 0)
     if key in _CONFIG_PARSE_WARNED:
         return
     _CONFIG_PARSE_WARNED.add(key)
     from hermes_cli.config_backups import backup_config
-    # A read error leaves an intact file behind: no "corrupt" copy of a good file.
-    backup_path = None if isinstance(exc, OSError) else backup_config(config_path, "corrupt")
+    # A read error (and a missing YAML engine) leaves an intact file behind: never a "corrupt" copy.
+    no_backup = isinstance(exc, OSError) or _is_yaml_engine_unavailable(exc)
+    backup_path = None if no_backup else backup_config(config_path, "corrupt")
     msg = format_config_parse_failure(config_path, exc, fallback=fallback)
     if backup_path is not None:
         msg += f" A copy of the broken file was saved to {backup_path}."
@@ -99,14 +122,26 @@ def _warn_config_parse_failure(
         pass
 
 
+def _failure_version(path: Path) -> tuple:
+    """What a parse-failure record is matched on: ``file_cache_version`` hashed even once settled,
+    because the record is compared long after it was taken and a same-tick same-size fix must clear
+    it. An unreadable file (the OSError failures) gets its stat signature and the error's name."""
+    from utils import file_cache_version
+    try:
+        return file_cache_version(path, always_digest=True)
+    except OSError:
+        from hermes_cli.config_backend import config_version
+        return (*config_version(path), None)
+
+
 def get_active_config_parse_failure() -> Optional[str]:
     """Return the recorded parse error while the ACTIVE config.yaml is still byte-identical
-    (mtime_ns + size + ino + ctime_ns) to the file that failed to parse; else None."""
+    (``file_cache_version`` with its content digest) to the file that failed to parse; else None."""
     from hermes_cli.config import get_config_path
     try:
         record = _CONFIG_PARSE_FAILURES[str(path := get_config_path())]
-        st = path.stat()
-        return record[4] if file_signature(st) == record[:4] else None
+        sig = _failure_version(path)
+        return record[len(sig)] if sig == record[:len(sig)] else None
     except Exception:
         return None
 
@@ -118,7 +153,7 @@ class FailedConfigRead(dict):
     after one transient EMFILE/EIO replaced the whole file with the fallback plus the caller's edit.
     A dict subclass so the refusal survives the load→mutate→save round trip at every call site."""
 
-    def __init__(self, data: Any = (), *, error: Exception):
+    def __init__(self, data: Any = (), *, error: BaseException):
         super().__init__(data)
         self.read_error = error
 
@@ -135,6 +170,8 @@ def _refuse_failed_read(config_path: Path, data: Any) -> None:
     exc = data.read_error
     if isinstance(exc, OSError):
         raise _refuse_overwrite(config_path, "could not be read", exc, _read_error_fix(exc))
+    if isinstance(exc, SystemExit):  # ConfigBackendUnavailable: the config backend could not serve it
+        raise RuntimeError(f"The config could not be read, so this change was not saved: {exc.code}")
     raise _refuse_overwrite(
         config_path, "has a formatting error", exc, _FIX_YAML.format(backups=_backups_dir_display()))
 

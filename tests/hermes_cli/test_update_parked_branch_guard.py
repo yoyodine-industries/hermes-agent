@@ -453,6 +453,89 @@ def test_update_skips_and_warns_on_dirty_parked_branch(
     assert stashes == ""
 
 
+def test_owed_branch_with_unmerged_commits_refuses_instead_of_switching(
+    repo_pair, monkeypatch, capsys, tmp_path
+):
+    """Card t_391ae86c requirement 2: the parked OVERRIDE SET is owed work.
+
+    ``overrides/live`` (the default ``updates.owed_branches`` entry) carries commits main does not
+    have. The update must NOT switch the checkout to main and carry on: it must exit non-zero,
+    leave the tree exactly where it was, and name every commit that is still unapplied. This is
+    the 2026-11-06 incident shape (289 fork commits stopped running, nothing refused).
+    """
+    import hermes_cli.config as hermes_config
+
+    monkeypatch.setattr(hermes_config, "load_config", dict)  # no config -> the code default
+    monkeypatch.setenv("HERMES_HOME", str(tmp_path / "home"))
+    _git(repo_pair, "branch", "-m", "old-feature", "overrides/live")
+    (repo_pair / "feature.txt").write_text("fork work\n", encoding="utf-8")
+    _git(repo_pair, "add", "feature.txt")
+    _git(repo_pair, "commit", "-qm", "fork override commit")
+    owed_sha = _git(repo_pair, "rev-parse", "HEAD").stdout.strip()
+    _patch_update_flow(monkeypatch, repo_pair)
+    args = SimpleNamespace(branch=None, yes=True, force=False, force_venv=False,
+                           switch_branch=False)
+
+    with pytest.raises(SystemExit) as exc_info:
+        hermes_main.cmd_update(args)
+
+    assert exc_info.value.code == 1
+    out = capsys.readouterr().out
+    assert "CODE UPDATE REFUSED" in out
+    assert "overrides/live" in out
+    assert "fork override commit" in out          # the unapplied commit is NAMED
+    assert "✓ Code updated!" not in out
+    # The checkout never moved off the owed branch, and nothing was stashed.
+    assert _git(repo_pair, "rev-parse", "--abbrev-ref", "HEAD").stdout.strip() == "overrides/live"
+    assert _git(repo_pair, "rev-parse", "HEAD").stdout.strip() == owed_sha
+    assert _git(repo_pair, "stash", "list").stdout.strip() == ""
+    # The full list is persisted somewhere an operator can read it back.
+    listing = tmp_path / "home" / "state" / "update-unapplied-commits.txt"
+    assert listing.is_file()
+    assert "fork override commit" in listing.read_text(encoding="utf-8")
+
+
+def test_owed_branch_switch_branch_flag_still_switches(repo_pair, monkeypatch, capsys):
+    """``hermes update --switch-branch`` is an explicit operator decision: it still switches."""
+    import hermes_cli.config as hermes_config
+
+    monkeypatch.setattr(hermes_config, "load_config", dict)
+    _git(repo_pair, "branch", "-m", "old-feature", "overrides/live")
+    (repo_pair / "feature.txt").write_text("fork work\n", encoding="utf-8")
+    _git(repo_pair, "add", "feature.txt")
+    _git(repo_pair, "commit", "-qm", "fork override commit")
+    _patch_update_flow(monkeypatch, repo_pair)
+
+    class _StopFlow(Exception):
+        pass
+
+    monkeypatch.setattr(
+        update_cmd, "_complete_source_update",
+        lambda *a, **k: (_ for _ in ()).throw(_StopFlow()),
+    )
+    args = SimpleNamespace(branch=None, yes=False, force=False, force_venv=False,
+                           switch_branch=True)
+
+    with pytest.raises(_StopFlow):
+        hermes_main.cmd_update(args)
+
+    out = capsys.readouterr().out
+    assert "CODE UPDATE REFUSED" not in out
+    assert _git(repo_pair, "rev-parse", "--abbrev-ref", "HEAD").stdout.strip() == "main"
+
+
+def test_owed_branches_default_and_opt_out():
+    """The default protects the override set; an explicit [] opts out; junk keeps the default."""
+    from hermes_cli.update_cmd_git import DEFAULT_OWED_BRANCHES, owed_branch
+
+    assert "overrides/live" in DEFAULT_OWED_BRANCHES
+    assert owed_branch("overrides/live", {}) is True
+    assert owed_branch("overrides/live", {"owed_branches": []}) is False
+    assert owed_branch("overrides/live", {"owed_branches": "garbage"}) is True
+    assert owed_branch("feature/x", {"owed_branches": ["feature/x"]}) is True
+    assert owed_branch("main", {}) is False
+
+
 def test_update_switches_unmerged_parked_branch_with_kept_notice(
     repo_pair, monkeypatch, capsys
 ):
@@ -544,6 +627,93 @@ def test_update_updates_unmerged_branch_in_place_when_configured(
     # ...and the branch's own commit survived it.
     assert (repo_pair / "feature.txt").read_text(encoding="utf-8-sig") == "unmerged work\n"
     assert "feature work" in _git(repo_pair, "log", "--oneline").stdout
+
+
+def _in_place_dirty_setup(repo_pair, monkeypatch, capsys):
+    """Shared arrange/act for the dirty-in-place tests (card t_81a8216c)."""
+    import hermes_cli.config as hermes_config
+
+    monkeypatch.setattr(
+        hermes_config,
+        "load_config",
+        lambda: {"updates": {"parked_branch_strategy": "update_in_place",
+                             "non_interactive_local_changes": "stash"}},
+    )
+    _patch_update_flow(monkeypatch, repo_pair)
+
+    class _StopFlow(Exception):
+        pass
+
+    monkeypatch.setattr(
+        update_cmd,
+        "_complete_source_update",
+        lambda *a, **k: (_ for _ in ()).throw(_StopFlow()),
+    )
+    args = SimpleNamespace(branch=None, yes=False, force=False, force_venv=False)
+    with pytest.raises(_StopFlow):
+        hermes_main.cmd_update(args)
+    return capsys.readouterr().out
+
+
+def test_update_dirty_branch_is_updated_in_place_when_configured(
+    repo_pair, monkeypatch, capsys
+):
+    """t_81a8216c: ``update_in_place`` + a DIRTY parked branch must UPDATE, not skip.
+
+    The dirty bail exists for one reason - uncommitted work must not ride an autostash across
+    branches. The in-place strategy never switches, so that hazard is absent and the dirt must
+    not stop the update. The live ``overrides/live`` line stopped 15 consecutive times on
+    exactly this shape (dirty tree + ``parked_branch_strategy: update_in_place``).
+
+    The dirt here is on a path upstream never touches, so it must round-trip cleanly.
+    """
+    (repo_pair / "keep.txt").write_text("keep v1\n", encoding="utf-8")
+    _git(repo_pair, "add", "keep.txt")
+    _git(repo_pair, "commit", "-qm", "keep file")
+    (repo_pair / "keep.txt").write_text("dirty edit\n", encoding="utf-8")
+
+    out = _in_place_dirty_setup(repo_pair, monkeypatch, capsys)
+
+    assert "CODE UPDATE SKIPPED" not in out
+    assert "with uncommitted changes" in out
+    # The checkout never moved off its branch.
+    assert (
+        _git(repo_pair, "rev-parse", "--abbrev-ref", "HEAD").stdout.strip()
+        == "old-feature"
+    )
+    # origin/main's code actually arrived...
+    assert (repo_pair / "b.txt").exists()
+    assert (repo_pair / "a.txt").read_text(encoding="utf-8-sig") == "two\n"
+    # ...and the uncommitted bytes came back, not stashed away and forgotten.
+    assert (repo_pair / "keep.txt").read_text(encoding="utf-8-sig") == "dirty edit\n"
+    # The branch's own commit survived the in-place merge.
+    assert "keep file" in _git(repo_pair, "log", "--oneline").stdout
+
+
+def test_dirty_in_place_conflict_keeps_the_stash_instead_of_losing_it(
+    repo_pair, monkeypatch, capsys
+):
+    """t_81a8216c: when the dirty path DOES conflict, the update must not lose the bytes.
+
+    The dirty file is one upstream also rewrites, so restoring the autostash conflicts. The one
+    acceptable outcome is that the update still ran and the work is still reachable - restored,
+    or kept in the stash the run records. Never silently discarded.
+    """
+    (repo_pair / "a.txt").write_text("local edit\n", encoding="utf-8")
+
+    out = _in_place_dirty_setup(repo_pair, monkeypatch, capsys)
+
+    assert "CODE UPDATE SKIPPED" not in out
+    assert (
+        _git(repo_pair, "rev-parse", "--abbrev-ref", "HEAD").stdout.strip()
+        == "old-feature"
+    )
+    restored = (repo_pair / "a.txt").read_text(encoding="utf-8-sig") == "local edit\n"
+    listed = _git(repo_pair, "stash", "list").stdout
+    assert restored or listed.strip(), (
+        "the dirty bytes were neither restored nor kept in a stash: "
+        f"a.txt={(repo_pair / 'a.txt').read_text(encoding='utf-8-sig')!r} stashes={listed!r}"
+    )
 
 
 def test_switch_branch_flag_overrides_in_place_strategy(

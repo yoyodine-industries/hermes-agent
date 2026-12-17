@@ -25,7 +25,8 @@ from aiohttp.test_utils import TestClient, TestServer
 
 from gateway.config import PlatformConfig
 from gateway.platforms.api_server import ESTOP_UNREADABLE_NOTICE, APIServerAdapter, _api_request_profile
-from hermes_state import SessionDB
+from persistence_assembly import open_persistence, profile_scope
+from tests.fixtures.storage_seed import seed_session
 
 SESSION_ID = "peer_dm_estop"
 DM = "estop window probe"
@@ -51,16 +52,20 @@ def _app(adapter: APIServerAdapter) -> web.Application:
 
 
 def _adapter(tmp_path) -> tuple[APIServerAdapter, str]:
-    db = SessionDB(tmp_path / "state.db")
-    sid = db.create_session(SESSION_ID, "api_server")
+    db = open_persistence(profile_scope(home=tmp_path))
+    sid = seed_session(db, SESSION_ID, "api_server")
     adapter = APIServerAdapter(PlatformConfig(enabled=True))
     adapter._session_db = db
     return adapter, sid
 
 
 def _identity(adapter: APIServerAdapter) -> tuple:
-    """The (principal, profile) pair the adapter's own middleware derives for a bare peer call."""
-    return (adapter._derive_browser_control_principal("default"), "default")
+    """The (principal, profile) pair the adapter derives for a bare peer call.
+
+    The live API server authenticates with a shared key and binds no per-user identity, so the
+    serving lane is the only authenticated identity a hold can allowlist.
+    """
+    return (None, "default")
 
 
 def _fake_agent(seen: list) -> MagicMock:
@@ -156,13 +161,13 @@ async def test_streamed_peer_dm_is_refused_while_paused(tmp_path, monkeypatch):
 
 @pytest.mark.asyncio
 async def test_allowlisted_principal_is_served_while_paused(tmp_path, monkeypatch):
-    """The identity the middleware derives from the presented API key is what an operator
-    allowlists — and then the same peer DM goes through with the fleet still paused."""
+    """The serving lane is what an operator allowlists — and then the same peer DM goes
+    through with the fleet still paused."""
     estop = _paused(tmp_path, monkeypatch)
     adapter, sid = _adapter(tmp_path)
     principal, profile = _identity(adapter)
     calls: list = []
-    _install_predicate(estop, monkeypatch, user_ids=(principal,), calls=calls)
+    _install_predicate(estop, monkeypatch, profiles=(profile,), calls=calls)
     seen: list = []
 
     with patch.object(adapter, "_create_agent", side_effect=lambda **_kw: [_fake_agent(seen)][0]):
@@ -170,7 +175,7 @@ async def test_allowlisted_principal_is_served_while_paused(tmp_path, monkeypatc
             resp = await cli.post(f"/api/sessions/{sid}/chat", json={"message": DM})
             body = await resp.json()
 
-    assert resp.status == 200, "an allowlisted identity keeps working through the pause"
+    assert resp.status == 200, f"an allowlisted identity keeps working through the pause: {body}"
     assert body["message"]["content"] == "pong"
     assert seen == [DM], "the allowlisted peer DM actually ran its turn"
     assert calls == [(principal, profile)]
@@ -210,8 +215,9 @@ async def test_relaxed_traffic_is_untouched_when_no_sentinel_is_armed(tmp_path, 
     with patch.object(adapter, "_create_agent", side_effect=lambda **_kw: [_fake_agent(seen)][0]):
         async with TestClient(TestServer(_app(adapter))) as cli:
             resp = await cli.post(f"/api/sessions/{sid}/chat", json={"message": DM})
+            body = await resp.json()
 
-    assert resp.status == 200
+    assert resp.status == 200, body
     assert seen == [DM]
     assert calls == [], "with no sentinel engaged the allowlist is not consulted at all"
 
@@ -320,8 +326,8 @@ async def test_allowlisted_identity_is_served_through_chat_completions(tmp_path,
     keeps its OpenAI-compatible turns while every other lane is refused."""
     estop = _paused(tmp_path, monkeypatch)
     adapter, _sid = _adapter(tmp_path)
-    principal, _profile = _identity(adapter)
-    _install_predicate(estop, monkeypatch, user_ids=(principal,))
+    _principal, profile = _identity(adapter)
+    _install_predicate(estop, monkeypatch, profiles=(profile,))
 
     async def _fake_run_agent(**kw):
         return _ok("pong"), {"input_tokens": 1, "output_tokens": 1, "total_tokens": 2}
@@ -332,7 +338,7 @@ async def test_allowlisted_identity_is_served_through_chat_completions(tmp_path,
                 "model": "hermes-agent", "messages": [{"role": "user", "content": DM}]})
             body = await resp.json()
 
-    assert resp.status == 200, "an allowlisted identity keeps working through the pause"
+    assert resp.status == 200, f"an allowlisted identity keeps working through the pause: {body}"
     assert body["choices"][0]["message"]["content"] == "pong"
     assert run_agent.call_count == 1, "the allowlisted turn actually ran"
 

@@ -77,6 +77,28 @@ def _incomparable_fingerprint() -> str:
     return "bootsession:TEST|179000000000|1234"                  # boot-witness/3, a different family
 
 
+def _witness_dead_fingerprint() -> str:
+    """A LIVING pid's recorded identity that this host's witness contradicts.
+
+    The recorded start is 50 s away from the real one WHILE the boot reference still holds, so the
+    mismatch is a difference and not a moved reference (the 2026-09-27 false dead read). The pid
+    itself is occupied -- ``_pid_liveness`` answers ALIVE -- so the death rests on the WITNESS
+    alone: exactly the class the mass-crash valve exists to count.
+    """
+    parts = kbd._fingerprint_parts(kbd._process_fingerprint(os.getpid()))
+    assert parts is not None, "this host's fingerprint carries no boot reference to contradict"
+    witness, start, reference = parts
+    assert reference is not None and start > 0
+    return f"{witness}|{reference}|{start - 5_000}"
+
+
+def _witness_dead_running(conn, *, claim_expires=None) -> str:
+    """A ``running`` row whose pid is ALIVE and whose recorded identity is a stranger's."""
+    return _claimed_running(
+        conn, pid=os.getpid(), started_at=_witness_dead_fingerprint(), claim_expires=claim_expires,
+    )
+
+
 def _claimed_running(conn, *, pid, started_at, claim_expires=None) -> str:
     """A ``running`` card claimed by a host-local worker whose pid/fingerprint we control."""
     tid = kb.create_task(conn, title="job", assignee="worker")
@@ -282,12 +304,29 @@ def test_the_three_circulating_shapes_are_distinguishable():
 
 def test_a_cross_generation_pair_is_incomparable():
     assert guard.shapes_comparable("boot-witness/2", "boot-witness/3") is False
-    assert guard.shapes_comparable("epoch-cs/2", "boot-witness/2") is False
+    assert guard.shapes_comparable("boot-witness/3", "boot-witness/2") is False
+    assert guard.shapes_comparable("epoch-cs/2", "boot-witness/3") is False
+    assert guard.shapes_comparable("boot-witness/3", "epoch-cs/2") is False
     assert guard.shapes_comparable("boot-witness/2", "boot-witness/2") is True
     # A row with no fingerprint, and the UNVERIFIED marker, keep the bare-existence rule.
     assert guard.shapes_comparable("boot-witness/2", "none") is True
     assert guard.shapes_comparable("boot-witness/2", "unverified") is True
     assert guard.shapes_comparable("epoch-cs/2", "legacy-int") is True
+
+
+def test_the_same_structure_under_two_different_probes_is_comparable():
+    """t_a9e8be6f's false positive: the SPELLING moved, the STRUCTURE did not.
+
+    ``boot-witness/3`` and ``composed/3`` are both ``<witness>|<reference_cs>|<start>``. Which
+    probe answered (a boot-session UUID, the boot-epoch fallback) is a value inside the record;
+    the value comparator answers UNKNOWN for mixed witness forms, so they are comparable.
+    """
+    assert guard.shapes_comparable("boot-witness/3", "composed/3") is True
+    assert guard.shapes_comparable("composed/3", "boot-witness/3") is True
+    # The field count is the structure: a different count is still a different generation.
+    assert guard.shapes_comparable("composed/2", "boot-witness/3") is False
+    assert guard.shapes_comparable("boot-witness/2", "composed/2") is True
+    assert guard.shapes_comparable("composed/4", "boot-witness/3") is False
 
 
 def test_a_row_from_another_generation_is_held_and_not_counted():
@@ -339,13 +378,82 @@ def test_losing_psutil_alerts(tmp_path):
     assert "psutil-lost" in tick.reasons
 
 
-def test_an_interpreter_minor_move_alerts_and_a_patch_bump_does_not(tmp_path):
+def test_an_interpreter_move_is_evidence_not_divergence(tmp_path):
+    """The card's false positive: 3.14 vs 3.11 with an IDENTICAL write shape must be silent.
+
+    The launchd entry venv (3.11) is a supported entry point that self-relaunches into the pinned
+    tool python and produces the same ``boot-witness/3``, psutil and witness symbols. The tick's
+    interpreter is RECORDED in the stamp as evidence, never compared.
+    """
     path = tmp_path / "stamp.json"
-    guard.check_deployed_generation(sample="|1", interpreter="3.11.16", path=path, now=1000)
-    patch = guard.check_deployed_generation(sample="|1", interpreter="3.11.9", path=path, now=2000)
-    assert patch.alerting is False
-    minor = guard.check_deployed_generation(sample="|1", interpreter="3.14.7", path=path, now=3000)
-    assert minor.reasons == ["interpreter-changed:3.11->3.14"]
+    guard.check_deployed_generation(
+        sample="bootsession:U|179160482300|5458133", interpreter="3.14.9", psutil=True,
+        witness_symbols=["_worker_liveness", "WORKER_ALIVE"], path=path, now=1000,
+    )
+    tick = guard.check_deployed_generation(
+        sample="bootsession:U|179160482300|5458133", interpreter="3.11.15", psutil=True,
+        witness_symbols=["_worker_liveness", "WORKER_ALIVE"], path=path, now=2000,
+    )
+    assert tick.reasons == []
+    assert tick.alerting is False
+    # It IS recorded -- evidence a reader of the stamp can use, not a reason to page a lane.
+    stamp = guard.read_generation_stamp(path)
+    assert stamp["interpreter_full"] == "3.11.15"
+    assert stamp["shape"] == "boot-witness/3"
+
+
+def test_a_witness_probe_change_with_the_same_structure_is_not_a_divergence(tmp_path):
+    """t_a9e8be6f: ``_darwin_boot_session_uuid`` hiccuped, the write shape did not change."""
+    path = tmp_path / "stamp.json"
+    guard.check_deployed_generation(sample="bootsession:U|179160482300|5458133", path=path, now=1000)
+    tick = guard.check_deployed_generation(
+        sample="boottime:179160482300|179160482300|5458133", path=path, now=2000,
+    )
+    assert tick.stamp["shape"] == "composed/3"
+    assert tick.reasons == []
+    assert tick.alerting is False
+    assert guard.read_generation_stamp(path)["shape"] == "composed/3"
+
+
+def test_a_field_count_change_still_alerts_under_the_same_family(tmp_path):
+    path = tmp_path / "stamp.json"
+    guard.check_deployed_generation(sample="bootsession:U|5458133", path=path, now=1000)
+    tick = guard.check_deployed_generation(sample="bootsession:U|179160482300|5458133", path=path, now=2000)
+    assert tick.reasons == ["identity-shape-changed:boot-witness/2->boot-witness/3"]
+
+
+def test_compare_generation_does_not_alert_on_the_probe_spelling_alone():
+    """t_a9e8be6f: boot-witness/3 -> composed/3 is the same three-field structure."""
+    recorded = {
+        "shape": "boot-witness/3", "interpreter": "3.14", "interpreter_full": "3.14.9",
+        "psutil": True, "witness_symbols": ["WORKER_ALIVE", "_worker_liveness"],
+        "sample": "bootsession:U|179160482300|5458133",
+    }
+    current = {
+        "shape": "composed/3", "interpreter": "3.14", "interpreter_full": "3.14.9",
+        "psutil": True, "witness_symbols": ["WORKER_ALIVE", "_worker_liveness"],
+        "sample": "boottime:179160482300|5458133",
+    }
+    assert guard.shapes_comparable(recorded["shape"], current["shape"]) is True
+    assert guard.compare_generation(recorded, current) == []
+
+
+def test_the_divergence_body_marks_the_sample_not_compared():
+    """The sample's last field is the process's own start: showing it side by side implies a
+    difference that is not one, so the row says so."""
+    recorded = {
+        "shape": "boot-witness/3", "interpreter": "3.14", "interpreter_full": "3.14.9",
+        "psutil": True, "witness_symbols": ["WORKER_ALIVE"], "tree": "/t",
+        "sample": "bootsession:U|179160482300|5458133", "recorded_at": 1000,
+    }
+    current = dict(recorded, shape="boot-witness/2", sample="bootsession:U|5458133", recorded_at=2000)
+    tick = guard.GenerationTick(
+        stamp=current, reasons=["identity-shape-changed:boot-witness/3->boot-witness/2"],
+        recorded=False, reference=recorded,
+    )
+    body = guard.divergence_body(tick, board="b", tree="/t")
+    assert "| sample (not compared) |" in body
+    assert "| interpreter | `3.14` | `3.14` |" in body
 
 
 def test_losing_a_witness_symbol_alerts_but_gaining_one_does_not(tmp_path):
@@ -394,9 +502,10 @@ def test_witness_symbol_presence_reads_the_executing_module():
 
 def test_a_synthetic_tick_that_would_close_three_runs_writes_nothing_and_alerts(board):
     conn = board
-    fingerprint = _comparable_fingerprint()
-    dead = _dead_pid()
-    ids = [_claimed_running(conn, pid=dead, started_at=fingerprint) for _ in range(3)]
+    # The deaths are WITNESS-derived (an occupied pid whose recorded identity is a stranger's):
+    # that is the class the valve exists for. A kernel-proven (ESRCH) death is the other class and
+    # is released spaced -- see the evidence-class section below.
+    ids = [_witness_dead_running(conn) for _ in range(3)]
     before = {tid: _run_rows(conn, tid) for tid in ids}
 
     crashed = kbd.detect_crashed_workers(conn)
@@ -406,7 +515,7 @@ def test_a_synthetic_tick_that_would_close_three_runs_writes_nothing_and_alerts(
     for tid in ids:
         row = _task_row(conn, tid)
         assert row["status"] == "running", f"{tid} was released by a refused sweep"
-        assert row["worker_pid"] == dead
+        assert row["worker_pid"] == os.getpid()
         assert row["claim_lock"] is not None
         assert _run_rows(conn, tid) == before[tid], f"{tid}'s run was ended by a refused sweep"
     assert kbd.detect_crashed_workers._last_auto_blocked == []
@@ -433,14 +542,35 @@ def test_a_synthetic_tick_that_would_close_three_runs_writes_nothing_and_alerts(
         assert _task_row(conn, tid)["status"] == "running"
 
 
-def test_the_alert_is_idempotent_inside_the_hour_bucket(board):
+def test_the_alert_is_idempotent_inside_the_hour_bucket(board, monkeypatch):
     conn = board
+    # The seam stamps the TICK's own clock, so the clock must MOVE between the two ticks: two
+    # ticks inside the same second mint the same `ended_at`, which makes a key built from the
+    # tick's signature accidentally stable -- a wiring regression (passing `verdict.signature`
+    # as the key again) would still file one card and this test would stay green. Advance one
+    # dispatcher tick (63 s), staying inside the same hour bucket, so only a tick-INVARIANT key
+    # can produce the one card the condition is entitled to.
+    clock = {"now": _TICK_INSTANT}
+    monkeypatch.setattr(time, "time", lambda: clock["now"])
+
     fingerprint = _comparable_fingerprint()
     dead = _dead_pid()
     for _ in range(3):
-        _claimed_running(conn, pid=dead, started_at=fingerprint)
+        _witness_dead_running(conn)
+
     kbd.detect_crashed_workers(conn)
+    first = kbd.detect_crashed_workers._last_crash_sweep_abort
+    clock["now"] = _TICK_INSTANT + _TICK_SECONDS
     kbd.detect_crashed_workers(conn)
+    later = kbd.detect_crashed_workers._last_crash_sweep_abort
+
+    # Two DIFFERENT instants, one hour bucket, one unchanged condition ...
+    assert first is not None and later is not None
+    assert first.ended_at != later.ended_at
+    assert first.ended_at // _HOUR_SECONDS == later.ended_at // _HOUR_SECONDS
+    assert first.count == later.count
+
+    # ... and the card must NOT multiply.
     rows = conn.execute(
         "SELECT COUNT(*) AS c FROM tasks WHERE idempotency_key LIKE 'mass-crash:%'",
     ).fetchone()
@@ -448,21 +578,23 @@ def test_the_alert_is_idempotent_inside_the_hour_bucket(board):
 
 
 # ---------------------------------------------------------------------------------------------
-# The acting card's dedupe key is the tick-INVARIANT SHAPE of the condition
+# The acting card's dedupe key is the CONDITION: `<prefix><board>`
 #
-# Measured in production 2026-10-30: the refusal actor re-filed on EVERY tick. The dispatcher
-# ticks every ~63 s and the signature it keyed on carried `ended_at`, so each tick minted a new
-# key, the "existing" lookup never hit, and a sustained refusal produced one card per tick rather
-# than one per hour. The first fix dropped `ended_at` but KEPT `count`, which re-minted the key the
-# moment the held count moved inside one episode (measured 2026-11-02: 14 cards in 13 minutes for a
-# single episode, each one spawning a platform-stl worker). These pin the key to the shape, and pin
-# the repeat trail to the one card the episode owns.
+# Three generations of this key carried a READING. #182's predecessor keyed on `ended_at` (the
+# dispatcher ticks every ~63 s, so every tick minted a key: one card per tick). #182 dropped
+# `ended_at` but kept `count`, which moves inside one episode (measured 2026-11-02: 14 cards in 13
+# minutes). 713e1e18 keyed on the episode's SHAPE inside an hour bucket, which restocks one card per
+# tick-HOUR for a condition that never changed (measured on the board, card t_e217fc62).
+#
+# The operator ruling (2026-11-01) is that a standing card is keyed on the CONDITION and everything
+# that varies per pass is the READING. So the key is the board alone, and the readings -- count,
+# shape, tick instant -- live in the body, the per-tick event payload and ONE thread line per
+# CHANGED reading. A card that finished is REOPENED, never duplicated and never silently swallowed.
 # ---------------------------------------------------------------------------------------------
 
-_TICK_INSTANT = 1791659000  # inside the hour bucket [1791658800, 1791662400)
+_TICK_INSTANT = 1791659000  # an arbitrary tick instant; the clock is not part of any key
 _TICK_SECONDS = 63  # the dispatcher's measured tick interval
-_HOUR_SECONDS = guard._ACTOR_WINDOW_SECONDS
-_BUCKET = _TICK_INSTANT // _HOUR_SECONDS * _HOUR_SECONDS
+_HOUR_SECONDS = 3600
 
 
 def _refused_sweep(conn, count, *, now):
@@ -494,26 +626,39 @@ def _repeat_payloads(conn, task_id):
     return [json.loads(row["payload"]) for row in rows]
 
 
+def _reading_lines(conn, task_id):
+    """The reading lines this guard threaded onto a card, in order (the marker, then the reading)."""
+    rows = conn.execute(
+        "SELECT body FROM task_comments WHERE task_id = ? ORDER BY created_at, id", (task_id,),
+    ).fetchall()
+    readings = []
+    for row in rows:
+        for line in str(row["body"] or "").splitlines():
+            if guard._READING_MARKER in line:
+                readings.append(line.split(guard._READING_MARKER, 1)[1].strip().split()[0])
+    return readings
+
+
 def test_one_episode_files_one_card_however_the_count_and_clock_move(board):
-    """11 -> 5 -> 3 inside one hour is ONE episode: one card, keyed on the shape alone."""
+    """11 -> 5 -> 3 across two hours is ONE condition: one card, keyed on the board alone."""
     conn = board
     first, first_id = _refused_sweep(conn, 11, now=_TICK_INSTANT)
     second, second_id = _refused_sweep(conn, 5, now=_TICK_INSTANT + _TICK_SECONDS)
-    third, third_id = _refused_sweep(conn, 3, now=_TICK_INSTANT + 2 * _TICK_SECONDS)
+    third, third_id = _refused_sweep(conn, 3, now=_TICK_INSTANT + _HOUR_SECONDS)
 
     # The ticks differ in both the clock and the count, so the recorded signatures all differ ...
     assert len({first.verdict.signature, second.verdict.signature, third.verdict.signature}) == 3
     assert first.verdict.ended_at != third.verdict.ended_at
     assert (first.verdict.count, second.verdict.count, third.verdict.count) == (11, 5, 3)
 
-    # ... and the card must NOT: one episode, one card, inside one hour bucket.
+    # ... and the card must NOT: one condition, one card, across the hour boundary too.
     assert {second_id, third_id} == {first_id}
     actors = _mass_crash_actors(conn)
-    assert len(actors) == 1, "a sustained refusal pages once per hour, not once per 63 s tick"
+    assert len(actors) == 1, "a sustained refusal is ONE card, not one per tick or per hour"
     key = actors[0]["idempotency_key"]
     assert "ended_at=" not in key, "the dedupe key must never carry the tick instant"
-    assert "count=" not in key, "the dedupe key must never carry a count that moves inside an episode"
-    assert key == f"mass-crash:mass-crash-sweep:default:{_BUCKET}"
+    assert "count=" not in key, "the dedupe key must never carry a count that moves inside a condition"
+    assert key == "mass-crash:refused:default", key
 
     # The first tick filed the card, so THAT is the tick the card's own words report.
     assert "REFUSED: >= 11 runs" in actors[0]["title"]
@@ -524,9 +669,13 @@ def test_one_episode_files_one_card_however_the_count_and_clock_move(board):
     repeats = _repeat_payloads(conn, first_id)
     assert [p["count"] for p in repeats] == [5, 3]
     assert [p["ended_at"] for p in repeats] == [
-        _TICK_INSTANT + _TICK_SECONDS, _TICK_INSTANT + 2 * _TICK_SECONDS,
+        _TICK_INSTANT + _TICK_SECONDS, _TICK_INSTANT + _HOUR_SECONDS,
     ]
     assert all("held" in p and "held_shapes" in p for p in repeats)
+
+    # And the THREAD carries the readings -- the one the card was filed on, then one line per
+    # CHANGED count, never per tick.
+    assert _reading_lines(conn, first_id) == ["count=11", "count=5", "count=3"]
 
 
 def test_a_repeat_leaves_the_existing_card_in_whatever_state_it_holds(board):
@@ -550,19 +699,30 @@ def test_a_repeat_leaves_the_existing_card_in_whatever_state_it_holds(board):
     assert [p["count"] for p in _repeat_payloads(conn, first_id)] == [5]
 
 
-def test_the_next_hour_bucket_files_a_second_card(board):
-    """The episode expires with its bucket: the next hour pages again, on a new key."""
+def test_the_next_hour_does_NOT_file_a_second_card(board):
+    """DELIBERATE INVERSION of the old hour-bucket rule (card t_e217fc62).
+
+    This test used to assert that a tick in the NEXT hour filed a second card, because the hour
+    bucket was part of the key. That rule is what restocked the board: one unchanged condition held
+    ``mass-crash:mass-crash-sweep:count=49:platform:1793509200`` and its neighbours for as long as
+    it lasted. The clock is not the condition, so the same refusal an hour later lands on the SAME
+    card, with nothing deduped into it (the reading did not move), and there is still exactly ONE
+    mass-crash card on the board.
+    """
     conn = board
     _, first_id = _refused_sweep(conn, 3, now=_TICK_INSTANT)
     _, next_hour_id = _refused_sweep(conn, 3, now=_TICK_INSTANT + _HOUR_SECONDS)
 
-    assert next_hour_id != first_id
+    assert next_hour_id == first_id, "the hour is a reading, never part of the key"
     actors = _mass_crash_actors(conn)
-    assert len(actors) == 2
-    assert actors[0]["idempotency_key"] != actors[1]["idempotency_key"]
-    # A card in a NEW bucket has no repeat trail of its own -- nothing was deduped into it.
-    assert _repeat_payloads(conn, next_hour_id) == []
-    assert _repeat_payloads(conn, first_id) == []
+    assert len(actors) == 1, "one condition, one card, however many hours it spans"
+    assert actors[0]["idempotency_key"] == "mass-crash:refused:default"
+    # The tick is still evidence: it lands in the event trail (payload.ended_at), not in a card.
+    assert [p["ended_at"] for p in _repeat_payloads(conn, first_id)] == [
+        _TICK_INSTANT + _HOUR_SECONDS,
+    ]
+    # An unchanged reading adds NO thread line: a sustained condition stays quiet.
+    assert _reading_lines(conn, first_id) == ["count=3"]
 
 
 def test_a_second_board_gets_its_own_card(board):
@@ -582,10 +742,54 @@ def test_a_second_board_gets_its_own_card(board):
 
     assert first_id and second_id and first_id != second_id
     keys = {row["idempotency_key"] for row in _mass_crash_actors(conn)}
-    assert keys == {
-        f"mass-crash:mass-crash-sweep:platform:{_BUCKET}",
-        f"mass-crash:mass-crash-sweep:other:{_BUCKET}",
-    }
+    assert keys == {"mass-crash:refused:platform", "mass-crash:refused:other"}
+
+
+def test_a_HOLD_and_a_REFUSAL_on_one_board_are_two_conditions(board):
+    """The key names the condition's KIND: a hold must not hide behind a refusal's card.
+
+    Both are crash-sweep escalations on the same board, but they ask for different work (a hold
+    says the liveness witness cannot be compared; a refusal says too many runs died at once). If
+    they shared a key, whichever filed first would own the only card and the other condition's
+    title, count and threshold would never reach the board.
+    """
+    conn = board
+    dead = _dead_pid()
+    _claimed_running(conn, pid=dead, started_at=_incomparable_fingerprint())
+    kbd.detect_crashed_workers(conn)                       # files the HOLD actor
+    _, refused_id = _refused_sweep(conn, 3, now=_TICK_INSTANT)
+
+    keys = {row["idempotency_key"] for row in _mass_crash_actors(conn)}
+    assert keys == {"mass-crash:held:default", "mass-crash:refused:default"}, keys
+    hold_id = conn.execute(
+        "SELECT id FROM tasks WHERE idempotency_key = 'mass-crash:held:default'",
+    ).fetchone()["id"]
+    assert hold_id != refused_id
+
+
+def test_a_DONE_actor_card_is_reopened_when_the_condition_recurs(board):
+    """A finished card still HOLDS its key, so a recurrence must re-arm it, not be swallowed.
+
+    The kernel's dedupe fence is ``status != 'archived'``: a `done` card answers the existing-card
+    lookup, so without this the condition pages ONCE in its life, a later escalation resolves to a
+    card nobody is working, and the board looks served (card t_e217fc62).
+    """
+    conn = board
+    _, actor_id = _refused_sweep(conn, 3, now=_TICK_INSTANT)
+    with kb.write_txn(conn):
+        conn.execute(
+            "UPDATE tasks SET status = 'done', completed_at = ? WHERE id = ?",
+            (_TICK_INSTANT, actor_id),
+        )
+
+    _, again_id = _refused_sweep(conn, 9, now=_TICK_INSTANT + _HOUR_SECONDS)
+
+    assert again_id == actor_id, "the SAME card carries the recurring condition"
+    row = conn.execute("SELECT status FROM tasks WHERE id = ?", (actor_id,)).fetchone()
+    assert str(row["status"]) not in guard._TERMINAL_ACTOR_STATUSES, row["status"]
+    assert len(_mass_crash_actors(conn)) == 1
+    # The new reading is on the thread, so the reader sees 3 -> 9 on the card that was reopened.
+    assert _reading_lines(conn, actor_id) == ["count=3", "count=9"]
 
 
 def test_the_actor_card_still_evidence_the_tick_it_came_from(board):
@@ -659,12 +863,12 @@ def test_a_held_sweep_alerts_without_claiming_a_refusal(board):
 def test_the_reclaim_reports_the_refusal_on_the_dispatch_result(board, monkeypatch):
     """The tick itself carries the refusal, so a caller never has to read the log."""
     conn = board
-    fingerprint = _comparable_fingerprint()
-    dead = _dead_pid()
+    # The refusal is a WITNESS verdict: the pids below are occupied, the recorded identities are
+    # strangers'. A kernel-proven (ESRCH) sweep is released spaced instead -- see the section below.
     # A claim that has NOT expired, so the sweep reaches the crash path instead of the TTL reclaim.
     future = int(time.time()) + 3600
     for _ in range(3):
-        _claimed_running(conn, pid=dead, started_at=fingerprint, claim_expires=future)
+        _witness_dead_running(conn, claim_expires=future)
     monkeypatch.setenv("HERMES_KANBAN_CRASH_GRACE_SECONDS", "0")
 
     result = kbd._dispatch_once_locked(conn, ttl_seconds=None, stale_timeout_seconds=0)
@@ -745,3 +949,141 @@ def test_the_tick_alerts_when_the_deployed_generation_moves(
     assert any(
         reason.startswith("witness-bytes-lost:") for reason in result.identity_generation_alerts
     )
+
+
+# ---------------------------------------------------------------------------------------------
+# The EVIDENCE CLASS (ruling t_b7a434a3): the valve bounds the WITNESS leg, not the backlog
+#
+# ``count`` was a backlog: every kernel-proven (ESRCH/zombie) death it counted stayed ``running``
+# because the refusal wrote nothing, so the next tick counted the same rows and the valve could
+# never reopen (measured: 36,307 ``crash_sweep_aborted`` events on board ``platform``). Only a
+# verdict a broken witness can INVENT is counted now; a death the process table proves is released
+# spaced at ``threshold - 1`` per tick, which is the only act that decays the count.
+# ---------------------------------------------------------------------------------------------
+
+
+def test_kernel_proven_closures_are_never_counted_and_release_at_threshold_minus_one():
+    closures = [_closure(f"k{i}", kind="unknown", kernel_absent=True) for i in range(4)]
+    assessment = guard.assess_sweep(closures, write_shape="epoch-cs/2", threshold=3, now=1)
+    assert assessment.verdict.count == 0, "the process table's verdict is not witness-derived"
+    assert assessment.verdict.abort is False
+    assert assessment.releasable == ("k0", "k1")
+    assert assessment.spaced_deferred == ("k2", "k3")
+
+
+def test_the_spaced_release_is_ordered_by_claim_expiry_then_task_id():
+    closures = [
+        _closure("b", kind="unknown", kernel_absent=True, claim_expires=200),
+        _closure("a", kind="unknown", kernel_absent=True, claim_expires=100),
+        _closure("c", kind="unknown", kernel_absent=True, claim_expires=100),
+        _closure("d", kind="unknown", kernel_absent=True, claim_expires=300),
+    ]
+    assessment = guard.assess_sweep(closures, write_shape="epoch-cs/2", threshold=3, now=1)
+    assert assessment.releasable == ("a", "c"), "oldest expiry first, then task_id"
+    assert assessment.spaced_deferred == ("b", "d")
+
+
+def test_a_disabled_threshold_names_no_spaced_release():
+    """``< 2`` keeps its meaning: everything writes, so there is nothing to space."""
+    closures = [_closure(f"k{i}", kind="unknown", kernel_absent=True) for i in range(4)]
+    assessment = guard.assess_sweep(closures, threshold=0, now=1)
+    assert assessment.verdict.abort is False
+    assert assessment.releasable == ()
+    assert assessment.spaced_deferred == ()
+
+
+def test_a_mixed_sweep_counts_only_the_witness_leg_and_still_releases_the_kernel():
+    kernel = [_closure(f"k{i}", kind="unknown", kernel_absent=True) for i in range(2)]
+    witness = [_closure(f"w{i}", kind="unknown") for i in range(3)]
+    assessment = guard.assess_sweep(kernel + witness, write_shape="epoch-cs/2", threshold=3, now=1)
+    assert assessment.verdict.abort is True
+    assert assessment.verdict.count == 3
+    assert assessment.verdict.task_ids == ("w0", "w1", "w2")
+    assert assessment.releasable == ("k0", "k1")
+
+
+def test_the_refusal_text_names_what_was_released_and_what_was_deferred():
+    kernel = [_closure(f"k{i}", kind="unknown", kernel_absent=True) for i in range(4)]
+    witness = [_closure(f"w{i}", kind="unknown") for i in range(3)]
+    assessment = guard.assess_sweep(kernel + witness, write_shape="epoch-cs/2", threshold=3, now=1)
+    text = "\n".join(guard.refusal_lines(assessment))
+    assert "released `k0`, `k1`" in text
+    assert "`k2`" in text and "`k3`" in text
+    assert "NOTHING was written" not in text, "the card must not deny a write it just made"
+
+
+def test_a_kernel_absent_row_is_still_held_on_an_incomparable_shape():
+    """R6 is untouched: the evidence class narrows the COUNT, never the identity hold."""
+    closure = _closure("k", kind="unknown", shape="boot-witness/4", kernel_absent=True)
+    assessment = guard.assess_sweep([closure], write_shape="epoch-cs/2", threshold=3, now=1)
+    assert assessment.held == ("k",)
+    assert assessment.releasable == ()
+    assert assessment.spaced_deferred == ()
+
+
+def test_four_kernel_proven_rows_drain_in_two_ticks(board):
+    conn = board
+    dead = _dead_pid()
+    fingerprint = _comparable_fingerprint()
+    ids = [_claimed_running(conn, pid=dead, started_at=fingerprint) for _ in range(4)]
+
+    first = kbd.detect_crashed_workers(conn)
+    assert len(first) == 2, "at most threshold - 1 kernel-proven rows per tick"
+    assert kbd.detect_crashed_workers._last_crash_sweep_abort is None, "no witness leg, no refusal"
+
+    second = kbd.detect_crashed_workers(conn)
+    assert len(second) == 2
+    assert kbd.detect_crashed_workers._last_crash_sweep_abort is None
+
+    for tid in ids:
+        row = _task_row(conn, tid)
+        assert row["status"] != "running", f"{tid} was left frozen by the valve"
+        assert row["worker_pid"] is None
+        assert row["claim_lock"] is None
+        assert _run_rows(conn, tid)[-1]["ended_at"] is not None
+
+
+def test_a_mixed_tick_refuses_the_witness_leg_and_releases_the_kernel_proven_rows(board):
+    conn = board
+    dead = _dead_pid()
+    fingerprint = _comparable_fingerprint()
+    kernel = [
+        _claimed_running(conn, pid=dead, started_at=fingerprint) for _ in range(2)
+    ]
+    witness = [_witness_dead_running(conn) for _ in range(3)]
+
+    crashed = kbd.detect_crashed_workers(conn)
+
+    abort = kbd.detect_crashed_workers._last_crash_sweep_abort
+    assert abort is not None, "the witness leg must still refuse the sweep"
+    assert abort.count == 3
+    assert sorted(abort.task_ids) == sorted(witness)
+    # ... and the kernel-proven rows were released by the SAME tick, exactly as a normal pass.
+    assert sorted(crashed) == sorted(kernel)
+    for tid in kernel:
+        assert _task_row(conn, tid)["status"] != "running"
+        assert _event_count(conn, tid, guard.MASS_CRASH_ABORT_EVENT) == 0
+    for tid in witness:
+        row = _task_row(conn, tid)
+        assert row["status"] == "running", "a witness-leg row is never written"
+        assert row["worker_pid"] == os.getpid()
+        assert _event_count(conn, tid, guard.MASS_CRASH_ABORT_EVENT) == 1
+
+
+def test_the_actor_card_names_the_released_rows_on_a_refusal(board):
+    conn = board
+    dead = _dead_pid()
+    fingerprint = _comparable_fingerprint()
+    kernel = [_claimed_running(conn, pid=dead, started_at=fingerprint) for _ in range(2)]
+    for _ in range(3):
+        _witness_dead_running(conn)
+
+    kbd.detect_crashed_workers(conn)
+
+    actor = conn.execute(
+        "SELECT body FROM tasks WHERE idempotency_key LIKE 'mass-crash%REFUSED%'",
+    ).fetchone()
+    assert actor is not None
+    for tid in kernel:
+        assert tid in actor["body"], "the card must name what the refusal DID release"
+

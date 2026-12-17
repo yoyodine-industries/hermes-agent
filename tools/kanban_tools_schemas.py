@@ -5,6 +5,9 @@ from typing import Any
 
 from hermes_cli.kanban_workflow import ARCHIVED, DEFAULT_WORKFLOW
 
+KANBAN_LIST_DEFAULT_LIMIT = 50
+KANBAN_LIST_MAX_LIMIT = 200
+
 _DESC_TASK_ID_DEFAULT = (
     "Task id. If omitted, defaults to HERMES_KANBAN_TASK from the env — the "
     "task the dispatcher spawned you to work on. That default only exists for "
@@ -48,9 +51,8 @@ def _schema(name: str, description: str, properties: dict[str, Any], required: l
 KANBAN_SHOW_SCHEMA = _schema(
     "kanban_show",
     (
-        "Read a task's full state — title, body, assignee, parent task "
-        "handoffs, your prior attempts on this task if any, comments, "
-        "and recent events. Use this to (re)orient yourself before "
+        "Read a task's full state: body, assignee, parent handoffs, attempts, comments. "
+        "It also carries the title and recent events. Use this to (re)orient yourself before "
         "starting work, especially on retries. The response includes a "
         "pre-formatted ``worker_context`` string suitable for inclusion "
         "verbatim in your reasoning. Outside a dispatcher-spawned worker "
@@ -66,11 +68,10 @@ KANBAN_SHOW_SCHEMA = _schema(
 KANBAN_LIST_SCHEMA = _schema(
     "kanban_list",
     (
-        "List Kanban task summaries so an orchestrator profile can discover "
-        "work to route. Supports the same core filters as the CLI: assignee, "
+        "List Kanban task summaries so an orchestrator can discover work to route. Supports the same core filters as the CLI: assignee, "
         "status, tenant, include_archived, and limit. Returns compact rows "
         "with ids, title, status, assignee, priority, parent/child ids, and "
-        "counts. Bounded to 50 rows by default, 200 max, with truncation "
+        "counts. Bounded, with truncation "
         "metadata. Also recomputes ready tasks before listing, matching the "
         "CLI. Orchestrator-only — dispatcher-spawned task workers never see "
         "this tool."
@@ -83,8 +84,9 @@ KANBAN_LIST_SCHEMA = _schema(
             "description": "Optional task status filter.",
         },
         "tenant": _prop("string", "Optional tenant/project namespace filter."),
-        "include_archived": _prop("boolean", "Include archived tasks. Defaults to false."),
-        "limit": _prop("integer", "Optional maximum rows to return (default 50, max 200)."),
+        "include_archived": {**_prop("boolean", "Include archived tasks."), "default": False},
+        "limit": {**_prop("integer", "Optional maximum rows to return."),
+                  "default": KANBAN_LIST_DEFAULT_LIMIT, "maximum": KANBAN_LIST_MAX_LIMIT},
     },
     [],
 )
@@ -92,8 +94,7 @@ KANBAN_LIST_SCHEMA = _schema(
 KANBAN_COMPLETE_SCHEMA = _schema(
     "kanban_complete",
     (
-        "Mark your current task done with a structured handoff for "
-        "downstream workers and humans. Prefer ``summary`` for a "
+        "Mark your current task done with a structured handoff for others. Prefer ``summary`` for a "
         "human-readable 1-3 sentence description of what you did; put "
         "machine-readable facts in ``metadata`` (changed_files, "
         "tests_run, decisions, findings, etc). At least one of "
@@ -245,7 +246,8 @@ KANBAN_SCHEDULE_SCHEMA = _schema(
         "of its own. With no due_at this is the HUMAN HOLD -- a card waiting on "
         "a person, which is never auto-released. Pass due_at to arm a clock "
         "fence instead, and the deployed maintenance-sweep releaser unblocks "
-        "the card once it passes."
+        "the card once it passes. Put any wake-up marker such as "
+        "``SCHEDULED_UNTIL=<ISO8601>`` in ``reason``."
     ),
     {
         "task_id": _prop("string", _DESC_TASK_ID_DEFAULT),
@@ -283,9 +285,7 @@ KANBAN_SCHEDULE_SCHEMA = _schema(
 KANBAN_REQUEST_REVIEW_SCHEMA = _schema(
     "kanban_request_review",
     (
-        "Hand the task off for review: implementation, self-review, and "
-        "verification are complete and you want a human (or reviewer) to "
-        "look before it is marked done. Moves the task to the 'review' "
+        "Hand a finished, self-verified task to a human or reviewer before it is done. Moves the task to the 'review' "
         "column and notifies the subscriber. Unlike ``kanban_block`` this is "
         "NOT a blocker — it never counts toward unblock-loop detection, so a "
         "task can cycle through review across follow-ups without ever being "
@@ -336,8 +336,7 @@ KANBAN_REQUEST_REVIEW_SCHEMA = _schema(
 KANBAN_REQUEST_CHANGES_SCHEMA = _schema(
     "kanban_request_changes",
     (
-        "Reviewer verdict: return the current review run to the original "
-        "implementer with concrete required changes. This closes the review "
+        "Reviewer verdict: send the task back to its implementer with required changes. This closes the review "
         "run, reapplies parent dependency gating, and requeues the task without "
         "using block-loop accounting. Only use from a task claimed from the "
         "review column; use kanban_block only for a genuine external blocker."
@@ -355,8 +354,7 @@ KANBAN_REQUEST_CHANGES_SCHEMA = _schema(
 KANBAN_HEARTBEAT_SCHEMA = _schema(
     "kanban_heartbeat",
     (
-        "Signal that you're still alive during a long operation "
-        "(training, encoding, large crawls). Call every few minutes so "
+        "Signal you're still alive during a long operation (training, encoding, crawls). Call every few minutes so "
         "humans see liveness separately from PID checks. Pure side "
         "effect — no work changes."
     ),
@@ -501,8 +499,7 @@ KANBAN_ATTACH_SCHEMA = _schema(
 KANBAN_ATTACH_URL_SCHEMA = _schema(
     "kanban_attach_url",
     (
-        "Attach a file to a task by URL — Hermes downloads it server-side "
-        "and stores it as a real attachment (capped at 25 MB). Use when "
+        "Attach a file to a task by URL (Hermes downloads it server-side, max 25 MB). Use when "
         "you have a link rather than the bytes. Only http/https URLs are "
         "accepted."
     ),
@@ -524,8 +521,8 @@ KANBAN_ATTACH_URL_SCHEMA = _schema(
 KANBAN_ATTACHMENTS_SCHEMA = _schema(
     "kanban_attachments",
     (
-        "List the files attached to a task: id, filename, content_type, "
-        "size, who uploaded it, and the absolute on-disk path you can read."
+        "List a task's attached files, with the absolute on-disk path you can read. "
+        "Rows carry id, filename, content_type, size and uploader."
     ),
     {
         "task_id": _prop("string", _DESC_TASK_ID_DEFAULT),
@@ -536,8 +533,7 @@ KANBAN_ATTACHMENTS_SCHEMA = _schema(
 KANBAN_CREATE_SCHEMA = _schema(
     "kanban_create",
     (
-        "Create a new kanban task, optionally as a child of the current "
-        "one (pass the current task id in ``parents``). Used by "
+        "Create a kanban task, optionally a child of the current one (via ``parents``). Used by "
         "orchestrator workers to fan out — decompose work into child "
         "tasks with specific assignees, link them into a pipeline, "
         "then complete your own task. The dispatcher picks up the new "
@@ -622,9 +618,10 @@ KANBAN_CREATE_SCHEMA = _schema(
             "description": (
                 "Initial card status. Use 'blocked' for tasks that "
                 "require immediate human ops (R3 gate) to skip the "
-                "brief running-to-blocked transition. Defaults to "
-                "'running', which preserves the usual dispatch path."
+                "brief running-to-blocked transition. 'running' "
+                "preserves the usual dispatch path."
             ),
+            "default": "running",
         },
         "skills": {
             "type": "array",
@@ -639,7 +636,7 @@ KANBAN_CREATE_SCHEMA = _schema(
                 "assignee's profile."
             ),
         },
-        "goal_mode": _prop("boolean", (
+        "goal_mode": {**_prop("boolean", (
                 "Run the dispatched worker in a goal loop. When true, "
                 "after each turn an auxiliary judge checks the worker's "
                 "response against this card's title/body; if the work "
@@ -648,12 +645,12 @@ KANBAN_CREATE_SCHEMA = _schema(
                 "complete (or the goal-turn budget is exhausted, which "
                 "blocks the task for human review). Use this for "
                 "open-ended cards where one shot rarely finishes the "
-                "work. Defaults to false (classic single-shot worker)."
-        )),
-        "completion_contract": _prop("string", (
-            "Declare at creation: local-only (default), OWNER/REPO for PR publication, or an exact GitHub PR URL. "
+                "work. When false, the worker is a classic single-shot worker."
+        )), "default": False},
+        "completion_contract": {**_prop("string", (
+            "Declare at creation: local-only, OWNER/REPO for PR publication, or an exact GitHub PR URL. "
             "PR tasks cannot complete until repository-required exact-head CI passes. On publication pass metadata.published_pr."
-        )),
+        )), "default": "local-only"},
         "from_inbox": _prop("string", (
             "File this card FROM a seat's inbox (<domain>/<profile>), e.g. 'platform/platform-coder'. "
             "The card's body gains a '## Inbox item' block naming the seat and quoting from_inbox_item, "

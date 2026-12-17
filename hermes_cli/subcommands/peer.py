@@ -21,6 +21,7 @@ from __future__ import annotations
 import argparse
 import contextlib
 import datetime
+import http.client
 import json
 import os
 import re
@@ -32,10 +33,18 @@ import urllib.parse
 import urllib.request
 import uuid
 from pathlib import Path
-
+from tools.ansi_strip import sanitize_display_text
+from utils.text import sanitize_display_text as sanitize_text_upstream
 BOT_CHAT_TITLE = "Bot Chat"
 _PEER_NAME_RE = re.compile(r"^[a-z0-9][a-z0-9_-]{0,63}$")
 _PROFILE_RE = re.compile(r"^[a-zA-Z0-9][a-zA-Z0-9_-]{0,63}$")
+
+# The @handle Bot Mode shows for a host's default profile, and the 404 a peer returns for a
+# /p/<profile>/ prefix naming no profile it has (UNKNOWN_PROFILE_CODE / UNKNOWN_PROFILE_ERROR in
+# gateway/platforms/api_server_profile_prefix.py; a 'hermes' profile it has but does not serve differs).
+DEFAULT_PROFILE_HANDLE = "hermes"
+_UNKNOWN_PROFILE_CODE = "profile_unknown"
+_UNKNOWN_PROFILE_ERROR = "Unknown or unconfigured profile"
 
 # One synchronous agent turn can legitimately take minutes. This stays the SERVER-budget
 # default: it is the wait budget the client ASKS THE PEER FOR (``X-Hermes-Wait-Seconds``),
@@ -232,12 +241,20 @@ def _request(
     # different origin must not carry the Authorization: Bearer key with it —
     # a compromised/MITM'd peer could otherwise harvest it. open_credentialed_url
     # strips non-safelisted headers across a cross-origin redirect.
-    with open_credentialed_url(req, timeout=timeout) as resp:
-        payload = resp.read().decode("utf-8", "replace")
+    try:
+        with open_credentialed_url(req, timeout=timeout) as resp:
+            payload = resp.read().decode("utf-8", "replace")
+    except http.client.HTTPException as exc:
+        # BadStatusLine / UnknownProtocol carry the peer's raw status line; uncaught, the
+        # traceback prints it to the terminal unsanitized. RemoteDisconnected is also an
+        # OSError: keep it on the callers' "could not reach" transport path.
+        if isinstance(exc, OSError):
+            raise
+        raise RuntimeError(f"Peer sent a malformed HTTP response: {sanitize_display_text(str(exc)[:200])}") from exc
     try:
         parsed = json.loads(payload)
     except ValueError as exc:
-        raise RuntimeError(f"Peer returned non-JSON response: {payload[:200]}") from exc
+        raise RuntimeError(f"Peer returned non-JSON response: {sanitize_display_text(payload[:200])}") from exc
     if not isinstance(parsed, dict):
         raise RuntimeError("Peer returned a non-object JSON response")
     return parsed
@@ -249,6 +266,80 @@ def _base_url(peer: dict, profile: str | None) -> str:
         # Multiplex mirror: same handlers, scoped to the named profile.
         return f"{url}/p/{urllib.parse.quote(profile, safe='')}"
     return url
+
+
+def _profile_404_message(exc: Exception) -> str | None:
+    """The message a peer's /p/<profile>/ prefix 404 carries, or None when this is not one.
+
+    The prefix middleware answers BEFORE any handler runs, so its body is the peer's own verdict
+    on the address: ``"Unknown or unconfigured profile"`` for a profile it does not have, and a
+    distinct message for one it HAS but does not serve (parked, standalone). A handler's 404
+    (unknown run or session) carries ``{"error": {"message": ...}}`` too, so callers that must
+    separate retention from a refusal read the message, not the shape.
+
+    One read only: an ``HTTPError`` body is a stream, and a second ``read()`` returns empty.
+    """
+    if not isinstance(exc, urllib.error.HTTPError) or exc.code != 404:
+        return None
+    try:
+        body = json.loads(exc.read().decode("utf-8", "replace"))
+    except (OSError, ValueError):
+        return None
+    if not isinstance(body, dict):
+        return None
+    detail = body.get("error")
+    message = detail.get("message") if isinstance(detail, dict) else detail
+    return message if isinstance(message, str) and message.strip() else None
+
+
+def _peer_lacks_profile(exc: Exception) -> bool:
+    """True only for the peer's own "no such profile" verdict: the 404 its /p/<profile>/ prefix
+    middleware returns before any handler runs. A handler's 404 (unknown run or session) carries
+    ``{"error": {"message": ...}}`` and a transport failure is no verdict at all. The verdict is its
+    ``code``; only a body with no ``code`` (a peer older than it) is read by its fixed sentence."""
+    if not isinstance(exc, urllib.error.HTTPError) or exc.code != 404:
+        return False
+    try:
+        body = json.loads(exc.read().decode("utf-8", "replace"))
+    except (OSError, ValueError):
+        return False
+    if not isinstance(body, dict):
+        return False
+    if "code" in body:
+        return body["code"] == _UNKNOWN_PROFILE_CODE
+    return body.get("error") == _UNKNOWN_PROFILE_ERROR
+
+
+def _resolve_base(peer: dict, profile: str | None, key: str, peer_name: str = "") -> str:
+    """The mirror a target addresses. Bot Mode shows a peer's default profile as @hermes
+    (#118076); an upgraded peer aliases ``/p/hermes`` to its default itself, unless it has a real
+    pre-reservation profile named ``hermes``, which keeps the handle. The client never reroutes on
+    its own: an older peer answers the same generic 404 for "no such profile" and for a real
+    ``hermes`` profile it does not serve (parked, standalone), so guessing ``/p/default`` there
+    delivers into the wrong agent. That ambiguous answer becomes an error naming the explicit
+    ``<peer>/default`` address instead."""
+    base = _base_url(peer, profile)
+    if profile != DEFAULT_PROFILE_HANDLE:
+        return base
+    try:
+        _request(f"{base}/health", key)
+    except (urllib.error.URLError, TimeoutError, OSError, RuntimeError) as exc:
+        # The prefix's own verdict, read ONCE (a stream cannot be read twice): the generic
+        # no-such-profile answer is ambiguous and never a reroute, while a distinct refusal means
+        # the peer HAS the profile and will not serve it here — a cold failure, not a delivery.
+        verdict = _profile_404_message(exc)
+        if verdict is not None:
+            name = peer_name or "<peer>"
+            if verdict == _UNKNOWN_PROFILE_ERROR:
+                raise LookupError(
+                    f"Peer '{name}' answered that it serves no '{DEFAULT_PROFILE_HANDLE}' profile. That "
+                    f"answer is ambiguous: an up-to-date gateway gives it when it does not serve its "
+                    f"default profile, and an older one also when it has a '{DEFAULT_PROFILE_HANDLE}' "
+                    f"profile it does not serve. If the peer serves its default profile, address that "
+                    f"bot as {name}/default.") from exc
+            raise LookupError(
+                f"Peer '{name}' does not serve its '{DEFAULT_PROFILE_HANDLE}' profile: {verdict}") from exc
+    return base
 
 
 def _find_bot_chat(base: str, key: str) -> str | None:
@@ -308,6 +399,11 @@ def _parse_target(target: str) -> tuple[str, str | None]:
         raise ValueError("Peer name required (hermes peer dm <peer>[/<agent>] ...)")
     if profile and not _PROFILE_RE.match(profile):
         raise ValueError(f"Invalid agent/profile name: {profile!r}")
+    if profile:
+        # Profile ids are lowercase (normalize_profile_name); 'box/Hermes' must address the
+        # peer's real 'hermes' profile on every peer, including those that compare prefixes exactly.
+        from hermes_cli.profiles import normalize_profile_name
+        profile = normalize_profile_name(profile)
     return peer, profile
 
 
@@ -316,17 +412,64 @@ def _http_error_detail(exc: urllib.error.HTTPError) -> str:
         body = exc.read().decode("utf-8", "replace")
         parsed = json.loads(body)
         message = parsed.get("error", {}).get("message") if isinstance(parsed, dict) else None
-        return message or body[:200]
+        return sanitize_display_text(str(message or body[:200]))
     except Exception:
-        return str(exc)
+        return sanitize_display_text(str(exc))
+
+
+def _local_profile_ids() -> list[str]:
+    """The LOCAL profile ids a bare no-peer token could actually be.
+
+    The same listing ``hermes profile list`` uses (``list_profile_names``: identity-marked dirs
+    only, tombstones skipped), so a suggestion only ever names a profile the caller can address.
+    A listing failure must not turn a refusal into a crash or invent a profile: it yields no
+    candidates and the refusal keeps its plain text.
+    """
+    try:
+        from hermes_cli.profiles import list_profile_names
+        return sorted({name.strip().lower() for name in list_profile_names() if name})
+    except Exception:
+        return []
+
+
+def _no_peer_message(peer_name: str, registered: list[str]) -> str:
+    """The no-peer refusal, WITH THE FIX (measured 2026-12-01).
+
+    A lane routinely passes the PROFILE id where the registry name (the HOST) belongs:
+    ``hermes peer dm default`` refused correctly but told the reader nothing about why. The
+    message now names the correction - the token IS a local profile, so the target is
+    ``'<peer>/<profile>'``; otherwise a bare unknown name is most often a typo, so it lists
+    what IS registered. It NEVER resolves the token: guessing a host could deliver to the
+    wrong place, so the raise (and the caller's exit 1) is unchanged.
+    """
+    message = f"No peer named '{peer_name}'. Run: hermes peer list"
+    try:
+        from hermes_cli.profiles import normalize_profile_name
+        token = normalize_profile_name(peer_name)
+    except Exception:
+        token = ""
+    if token and token in _local_profile_ids():
+        if not registered:
+            return (message + f"\n'{peer_name}' is a local PROFILE, not a peer: the target is "
+                    "'<peer>/<profile>' - the registry name is the HOST and the profile follows "
+                    "a slash - and no peer is registered here to name.")
+        forms = [f"{name}/{token}" for name in registered]
+        if len(forms) == 1:
+            return (message + f"\nDid you mean '{forms[0]}'? The registry name is the HOST; "
+                    "the profile follows a slash.")
+        return message + "\nDid you mean one of: " + ", ".join(forms) + "?"
+    if registered:
+        return message + "\nRegistered peers: " + ", ".join(registered) + "."
+    return message
 
 
 def _resolve_peer_target(target: str) -> tuple[str, str | None, dict, str]:
     """Resolve a registered target to ``(name, profile, config, key)``."""
     peer_name, profile = _parse_target(target)
-    peer = _load_peers().get(peer_name)
+    peers = _load_peers()
+    peer = peers.get(peer_name)
     if not isinstance(peer, dict) or not peer.get("url"):
-        raise LookupError(f"No peer named '{peer_name}'. Run: hermes peer list")
+        raise LookupError(_no_peer_message(peer_name, sorted(peers)))
     key = _peer_secret(peer_name)
     if not key:
         raise PermissionError(
@@ -741,7 +884,8 @@ def _emit_pending_delivery(args, *, peer_name: str, profile: str | None, target:
     the delivery-outcome-unknown wording (the idempotency key a resend must reuse) for the path
     where both the delivery POST and its idempotent replay went unanswered.
     """
-    where = f"session {session_id}, row {row_id}" if row_id is not None else f"session {session_id}"
+    where = (f"session {sanitize_display_text(str(session_id))}, row {row_id}"
+             if row_id is not None else f"session {sanitize_display_text(str(session_id))}")
     after = f" --after {row_id}" if row_id is not None else ""
     payload = {
         "peer": peer_name, "profile": profile, "session_id": session_id,
@@ -762,7 +906,10 @@ def _emit_pending_delivery(args, *, peer_name: str, profile: str | None, target:
           "answered there. The reply cannot come back on this call. Do NOT resend.",
           file=sys.stderr)
     print("Collect it with:", file=sys.stderr)
-    print(f"  hermes peer reply {target} --session {session_id}{after}", file=sys.stderr)
+    # The session id is peer-supplied: strip control sequences before echoing it, as the
+    # message above does — an ESC pasted into a shell is an injection, not a handle.
+    print(f"  hermes peer reply {target} --session {sanitize_display_text(str(session_id))}{after}",
+          file=sys.stderr)
     if row_id is None:
         print("Check that the newest user row `hermes peer reply` prints is yours.", file=sys.stderr)
     return 3
@@ -938,8 +1085,8 @@ def _peer_failure(peer_name: str, exc: Exception) -> int:
         print(f"Peer '{peer_name}' rejected the request (HTTP {exc.code}): {detail}",
               file=sys.stderr)
     else:
-        detail = str(exc)
-        print(f"Could not reach peer '{peer_name}': {exc}", file=sys.stderr)
+        detail = sanitize_display_text(str(exc))
+        print(f"Could not reach peer '{peer_name}': {detail}", file=sys.stderr)
     klass = _refusal_class(exc)
     if klass:
         _report_refusal(peer_name, klass, detail)
@@ -1216,7 +1363,7 @@ def _emit(args, payload: dict, text_lines: list[str]) -> int:
         print(json.dumps(payload))
     else:
         for line in text_lines:
-            print(line)
+            print(sanitize_display_text(line))
     return 0
 
 
@@ -1314,11 +1461,11 @@ def _peer_run_ctl(args, action: str, peer_name: str, profile: str | None, base: 
     if getattr(args, "json", False):
         print(json.dumps({"peer": peer_name, "profile": profile, **result}))
         return 0
-    print(f"{run_id}: {result.get('status', 'unknown')}")
+    print(f"{run_id}: {sanitize_display_text(str(result.get('status', 'unknown')))}")
     if not stop and result.get("output"):
-        print(result["output"])
+        print(sanitize_display_text(str(result["output"])))
     elif not stop and result.get("error"):
-        print(result["error"], file=sys.stderr)
+        print(sanitize_display_text(str(result["error"])), file=sys.stderr)
     return 0
 
 
@@ -1426,7 +1573,7 @@ def _peer_dm(args, message: str, peer_name: str, profile: str | None, base: str,
             idempotency_key=idempotency_key, target=target, message=message,
             base=base, key=key, deadline=deadline, started=started)
     except RuntimeError as exc:
-        print(f"Peer '{peer_name}': {exc}", file=sys.stderr)
+        print(f"Peer '{peer_name}': {sanitize_display_text(str(exc))}", file=sys.stderr)
         return 1
     except (urllib.error.URLError, TimeoutError, OSError) as exc:
         # A timeout while awaiting the response, once the Bot Chat is known, means the peer took
@@ -1467,11 +1614,10 @@ def _peer_dm(args, message: str, peer_name: str, profile: str | None, base: str,
     # the turn stays in the peer's own transcript, the sending agent never
     # sees NO_REPLY/[SILENT] as a real reply. Same rule as the gateway's live
     # Bot Chat completion, the Desktop bot_relay.deliver RPC and the one-shot
-    # local `hermes chat -Q` transport (tools/bot_mode_dm.py) — this is the
+    # local `hermes chat -Q` transport (bots/dm_delivery.py) — this is the
     # 4th Bot Mode delivery door and was missing the same check.
-    from gateway.response_filters import is_intentional_silence_response
-    if is_intentional_silence_response(reply):
-        reply = ""
+    from gateway.response_filters import is_intentional_silence_response, strip_trailing_silence_marker
+    reply = "" if is_intentional_silence_response(reply) else strip_trailing_silence_marker(reply)
     payload = {"peer": peer_name, "profile": profile,
                "session_id": result.get("session_id") or session_id, "reply": reply,
                "idempotency_key": idempotency_key, "waited_seconds": float(wait_seconds)}
@@ -1505,7 +1651,11 @@ def cmd_peer(args) -> int:
         # swallow. It goes on the board under the peer the caller named.
         _report_refusal(_target_peer(args.target), _refusal_class(exc), str(exc))
         return 1
-    base = _base_url(peer, profile)
+    try:
+        base = _resolve_base(peer, profile, key, peer_name)
+    except LookupError as exc:
+        print(str(exc), file=sys.stderr)
+        return 1
     if action in {"status", "stop"}:
         return _peer_run_ctl(args, action, peer_name, profile, base, key)
     if action == "reply":
