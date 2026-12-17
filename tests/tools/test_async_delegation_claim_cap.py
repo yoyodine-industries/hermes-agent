@@ -8,13 +8,14 @@ guard forbids impossible to mislabel as "cause unknown".
 """
 
 import logging
+import os
 import sqlite3
 import time
 
 import pytest
 
 from hermes_constants import reset_hermes_home_override, set_hermes_home_override
-from tools import async_delegation as ad
+from agent.subagents import background as ad
 
 CAP = ad._MAX_DELIVERY_ATTEMPTS
 
@@ -68,7 +69,7 @@ def _pending(home_path, delegation_id="deleg-1", *, attempts=0, delivery_state="
 
 def test_claim_at_the_budget_is_refused_and_converges_the_row_to_dropped(home, caplog):
     _pending(home, "deleg-at-cap", attempts=CAP)
-    with caplog.at_level(logging.WARNING, logger="tools.async_delegation"):
+    with caplog.at_level(logging.WARNING, logger="agent.subagents.background"):
         assert ad.claim_completion_delivery("deleg-at-cap", "c1") is False
     row = _row(home, "deleg-at-cap")
     assert row["delivery_state"] == "dropped"       # converged in the claim's own transaction
@@ -151,7 +152,7 @@ def test_census_reports_an_over_cap_row_as_impossible_not_unknown(home):
 
 def test_assert_check_fails_loudly_over_the_cap_and_passes_below_it(home, caplog, capsys):
     _pending(home, "deleg-over", attempts=CAP + 1)
-    with caplog.at_level(logging.ERROR, logger="tools.async_delegation"):
+    with caplog.at_level(logging.ERROR, logger="agent.subagents.background"):
         report = ad.assert_delivery_attempts_invariant()
     assert report["ok"] is False
     assert "invariant FAILED" in caplog.text
@@ -179,26 +180,61 @@ def test_census_is_bound_to_the_profile_ledger_it_runs_under(home, tmp_path):
 
 def test_the_worker_ledger_claim_enforces_the_same_budget(tmp_path):
     """The worker-process claim is a second implementation of the same verb: same predicate, same drop."""
-    from gateway.session_worker_delegation import _claim
-    path = tmp_path / "state.db"
-    conn = sqlite3.connect(path, isolation_level=None)
-    conn.row_factory = sqlite3.Row
+    from persistence import ProfileScope
+    from persistence.sqlite import SQLiteBackend
+    from persistence.workers.delegations import (
+        WorkerDelegationClaim, WorkerDelegationCompletion, WorkerDelegationDispatch,
+    )
+    from tests.persistence_sqlite.workers._support import (
+        NOW, SESSION, ident, owner_started_at, seed_store, worker_birth,
+    )
+
+    scope = ProfileScope(profile_dir=tmp_path / "profile", name="profile")
+    path = tmp_path / "profile" / "state.db"
+    backend = SQLiteBackend({scope.hermes_home_key: path})
     try:
-        ad._initialize_schema(conn)
-        now = time.time()
-        conn.execute("INSERT INTO async_delegations (delegation_id, origin_session, parent_session_id, state, "
-                     "dispatched_at, updated_at, delivery_state, delivery_attempts, owner_execution_id) "
-                     "VALUES ('deleg-worker','cli','parent','completed',?,?,'pending',?,'exec-1')",
-                     (now - 60, now, CAP))
-        assert _claim(None, conn, "parent", {"delegation_id": "deleg-worker", "claim_id": "c1"},
-                      execution_id="exec-1") == {"value": False}
-        row = conn.execute("SELECT delivery_state, delivery_attempts FROM async_delegations "
-                           "WHERE delegation_id='deleg-worker'").fetchone()
-        assert (row["delivery_state"], row["delivery_attempts"]) == ("dropped", CAP)
+        store = backend.open(scope)
+        epoch = seed_store(store)
+        delegation_id = "deleg-worker"
+        worker_pid, birth = os.getpid(), worker_birth()
+        store.worker_executions.dispatch_delegation(
+            **ident(epoch, 1), worker_pid=worker_pid, worker_birth=birth,
+            owner_started_at=owner_started_at(),
+            dispatch=WorkerDelegationDispatch(delegation_id=delegation_id,
+                task={"goal": "g", "toolsets": []}, dispatched_at=NOW - 10, session_key="",
+                parent_session_id=SESSION, origin_ui_session_id="", origin_session_id=""))
+        store.worker_executions.complete_delegation(
+            **ident(epoch, 2), worker_pid=worker_pid, worker_birth=birth,
+            completion=WorkerDelegationCompletion(
+                event={"type": "async_delegation", "delegation_id": delegation_id,
+                       "status": "completed", "completed_at": NOW - 1, "session_key": "",
+                       "parent_session_id": SESSION, "origin_ui_session_id": "", "origin_session_id": ""},
+                result={"status": "completed"}))
+
+        def set_attempts(attempts, delivery_state="pending"):
+            store.holder()._execute_write(lambda conn: conn.execute(
+                "UPDATE async_delegations SET delivery_state=?, delivery_attempts=? WHERE delegation_id=?",
+                (delivery_state, attempts, delegation_id)))
+
+        def claim(sequence, claim_id):
+            return store.worker_executions.claim_delegation_delivery(
+                **ident(epoch, sequence), worker_pid=worker_pid, worker_birth=birth,
+                claim=WorkerDelegationClaim(delegation_id=delegation_id, claim_id=claim_id))
+
+        set_attempts(CAP)
+        assert claim(3, "c1") is False
+        with store.holder()._read_ctx() as conn:
+            current = conn.execute(
+                "SELECT delivery_state, delivery_attempts FROM async_delegations WHERE delegation_id=?",
+                (delegation_id,)).fetchone()
+        assert (current["delivery_state"], current["delivery_attempts"]) == ("dropped", CAP)
         # One attempt below the budget is still claimable there too.
-        conn.execute("UPDATE async_delegations SET delivery_state='pending', delivery_attempts=? "
-                     "WHERE delegation_id='deleg-worker'", (CAP - 1,))
-        assert _claim(None, conn, "parent", {"delegation_id": "deleg-worker", "claim_id": "c2"},
-                      execution_id="exec-1") == {"value": True}
+        set_attempts(CAP - 1)
+        assert claim(4, "c2") is True
+        with store.holder()._read_ctx() as conn:
+            current = conn.execute(
+                "SELECT delivery_state, delivery_attempts FROM async_delegations WHERE delegation_id=?",
+                (delegation_id,)).fetchone()
+        assert (current["delivery_state"], current["delivery_attempts"]) == ("pending", CAP)
     finally:
-        conn.close()
+        backend.close()

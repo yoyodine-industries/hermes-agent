@@ -26,6 +26,7 @@ from pathlib import Path
 from typing import Any, Callable, Optional, TYPE_CHECKING
 
 from hermes_cli._subprocess_compat import windows_hide_flags
+from hermes_cli._startup_fast import project_root_str
 
 if TYPE_CHECKING:
     from cron.cancellation import _CancelEventLike
@@ -209,7 +210,7 @@ def _posix_cron_script_argv(script: Path) -> tuple[list[str], dict[str, str]]:
     from hermes_cli._launchers import resolve_store_python
     from pm.environments import project_python
 
-    repo = Path(__file__).resolve().parents[1]
+    repo = Path(project_root_str())
     if resolve_store_python(repo) is None:
         return [sys.executable, str(script)], {}
     # project_python, not committed_venv as on Windows: a pre-PM venv selected before the first
@@ -241,7 +242,7 @@ def _windows_cron_python_invocation(python_exe: str) -> tuple[str, dict[str, str
     from hermes_cli._launchers import resolve_store_python
     from pm.environments import committed_venv, site_packages as dependency_site
 
-    repo = Path(__file__).resolve().parents[1]
+    repo = Path(project_root_str())
     managed_python = resolve_store_python(repo)
     if managed_python is not None:
         # Only the committed generation may overlay the store Python: ``selected_venv``
@@ -262,7 +263,7 @@ def _windows_cron_python_invocation(python_exe: str) -> tuple[str, dict[str, str
             interpreter = base_python
             env_overlay["VIRTUAL_ENV"] = str(venv_dir)
             pythonpath_entries = [
-                str(_sched.Path(__file__).resolve().parents[1]), str(site_packages)]
+                project_root_str(), str(site_packages)]
             existing_pythonpath = os.environ.get("PYTHONPATH", "")
             if existing_pythonpath:
                 pythonpath_entries.append(existing_pythonpath)
@@ -509,7 +510,7 @@ def _run_job_script(
     record whose own ``script_timeout_seconds`` bounds THIS run; omitted/None falls back to the
     profile-wide chain.
     """
-    from tools.hosted_tool_policy import host_feature_refusal
+    from tools.context import host_feature_refusal
     if refusal := host_feature_refusal("cron_scripts", "A cron script"):
         return False, refusal
     path, err = _resolve_script_path(script_path)
@@ -523,7 +524,7 @@ def _run_job_script(
         argv, env_overlay, err = _script_argv(path, interpreter)
         if argv is None:
             return False, err
-        from tools.environments.local import build_subprocess_env
+        from terminal_backends.local import build_subprocess_env
         # The decode pin lives at the READER (the Popen call below), NOT in ``**popen_kwargs``:
         # a splat is invisible to the AST decode guard, and a second ``encoding=`` in the dict
         # would collide with the call's own keyword on win32 (TypeError: multiple values).
@@ -549,10 +550,11 @@ def _run_job_script(
         # env itself — no raw copy at the spawn site (test_subprocess_env_guard).
         env = build_subprocess_env(strip_launch_profile=True)
         env.update(env_overlay)
-        # The occurrence identity goes on LAST: the sanitizer inside build_subprocess_env
-        # strips Hermes-owned names (HERMES_CRON_*), so an overlay applied before it would
-        # vanish — the same reason env_overlay is applied here. ``identity`` is None for a
-        # caller with no fire (cron/monitor.py), which is not an error.
+        # The occurrence identity goes on LAST so the FIRE's values win over anything the built env
+        # inherited. The child-env sanitizer does NOT strip Hermes-owned names: a stale
+        # HERMES_CRON_* already in the launching process's env survives build_subprocess_env, so an
+        # overlay applied before it would be overwritten. ``identity`` is None for a caller with no
+        # fire (cron/monitor.py), which is not an error.
         env.update(identity or {})
         # Subprocess cwd only (default: scripts-dir parent). NEVER os.chdir() the process.
         # Use the job's workdir as the subprocess cwd when configured, otherwise default to the scripts-dir

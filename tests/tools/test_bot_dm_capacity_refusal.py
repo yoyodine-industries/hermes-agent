@@ -11,7 +11,7 @@ import pytest
 
 import hermes_state_runtime as rt
 from hermes_state import SessionDB
-from tools import bot_mode_dm
+from bots import dm_delivery as bot_mode_dm
 
 
 class _Refusal(Exception):
@@ -72,3 +72,19 @@ def test_an_empty_cause_is_named_instead_of_leaving_a_bare_refusal(tmp_path):
     payload = json.loads(bot_mode_dm._live_outcome_unknown(str(dm_file), _Bare()))
     assert 'Live admission outcome unknown' in payload['error']
     assert '_Bare with no message' in payload['error']
+
+
+def test_a_class_cap_refusal_names_the_class_instead_of_naming_nothing():
+    """The per-class cap raises ``field`` only (hermes_state_runtime.py:425 sends
+    ``field='automation_fifo'|'interactive_fifo'`` with NO detail), but the drop path read only
+    ``detail``, so a real class refusal told the sender "no queued slot" -- a sentence that names
+    no cause. The class IS the cause when the frame carries no depth, so name it."""
+    automation = bot_mode_dm._capacity_refusal_message({'field': 'automation_fifo'})
+    assert 'automation_fifo' in automation
+    assert 'no queued slot' not in automation
+    # A frame that names the depth says more than the class and still wins.
+    assert bot_mode_dm._capacity_refusal_message(
+        {'field': 'queue', 'detail': '32/32 queued'}) == "the lane's queue is full (32/32 queued)"
+    # Neither field nor detail: the class is genuinely unknown, so the old wording stays honest.
+    assert bot_mode_dm._capacity_refusal_message({}) == "the lane's queue is full (no queued slot)"
+    assert bot_mode_dm._capacity_refusal_message(None) == "the lane's queue is full (no queued slot)"

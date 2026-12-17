@@ -1,0 +1,17 @@
+{
+  "title": "Track 0 bounded backport: Google AI Ultra OAuth + Gemini API-key plugin (t-a36e98baf7)",
+  "requirements": [
+    "Core seams the official google plugin (google@b39209a8) imports are present on the carrier",
+    "Bundled gemini and solstice providers removed; plugin-catalog/google.yaml pinned to b39209a8",
+    "gateway/run_turn_prepare.py re-resolves built-in and plugin OAuth session overrides",
+    "requires_hermes_error carries the google backported-capability floor 0.23.6; spec above the floor blocks",
+    "Offline import+symbol smoke against api_key, account, account_auth, dpop passes"
+  ],
+  "pr": "yoyodine-industries/hermes-agent#368",
+  "sha": "e51b605efcfae9779a082f11db539d89b64eed29",
+  "tests": "tests/plugins/test_google_plugin_backport.py tests/gateway/test_session_oauth_override.py",
+  "domain": "platform",
+  "role": "coder",
+  "project": "platform",
+  "entry_stage": "code-complete"
+}
