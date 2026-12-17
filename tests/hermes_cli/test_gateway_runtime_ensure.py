@@ -135,7 +135,7 @@ def test_installed_service_start_is_nonmutating_and_failed_manager_never_spawns(
     assert not (home / "logs").exists()
     (tmp_path / "fail").touch()
     result = runtime.ensure_gateway_runtime(home, timeout=3.0)
-    assert result.state == "inaccessible" and result.reason_code == "service_manager_unavailable"
+    assert result.state == "inaccessible" and result.reason_code == "supervisor_unreachable"
     assert "private-supervisor-token" not in repr(result)
     assert sum("start" in json.loads(line) for line in calls.read_text().splitlines()) == 1
     assert not (home / "logs").exists()
@@ -254,7 +254,7 @@ def test_unmanaged_runtime_does_not_inherit_client_launch_flags(tmp_path, monkey
     executable.write_text(
         '#!' + sys.executable + '\nimport json, os, sys\nfrom pathlib import Path\n'
         + f'sys.path.insert(0, {str(repo)!r})\n'
-        + 'from tools import approval\n'
+        + 'from approval import gate as approval\n'
         + f'Path({str(witness)!r}).write_text(json.dumps('
         + "{'yolo': approval._YOLO_MODE_FROZEN, 'ignore_rules': os.environ.get('HERMES_IGNORE_RULES'),"
         + " 'sentinel': os.environ.get('RUNTIME_TEST_SENTINEL')}))\n",
