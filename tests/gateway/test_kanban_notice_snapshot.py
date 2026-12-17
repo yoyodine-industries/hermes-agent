@@ -20,6 +20,7 @@ and approved eleven minutes after the last crash.
 import asyncio
 
 from gateway.config import Platform
+from gateway.kanban_watchers import GatewayKanbanWatchersMixin
 from gateway.run import GatewayRunner
 from hermes_cli import kanban_db as kb
 from hermes_cli import kanban_db_connect as kbc
@@ -66,8 +67,17 @@ async def _run_one_notifier_tick(monkeypatch, runner):
     await runner._kanban_notifier_watcher(interval=1)
 
 
+class _NotifierRunner(GatewayKanbanWatchersMixin, GatewayRunner):
+    """The watcher loop on the runner base it needs, without re-mounting it on the gateway.
+
+    The gateway no longer mixes the kanban watchers in (retired 2026-12-05,
+    tests/gateway/test_kanban_gateway_mount_retired.py), so the notifier under test
+    is exercised through the mixin directly.
+    """
+
+
 def _make_runner(adapter):
-    runner = GatewayRunner.__new__(GatewayRunner)
+    runner = _NotifierRunner.__new__(_NotifierRunner)
     runner._running = True
     runner.adapters = {Platform.TELEGRAM: adapter}
     runner._kanban_sub_fail_counts = {}
