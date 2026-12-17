@@ -26,10 +26,9 @@ card forbids.
 
 from __future__ import annotations
 
+import argparse
 import hashlib
 import json
-import os
-import subprocess
 import sys
 from pathlib import Path
 
@@ -40,6 +39,7 @@ _WORKTREE = Path(__file__).resolve().parents[2]
 if str(_WORKTREE) not in sys.path:
     sys.path.insert(0, str(_WORKTREE))
 
+from hermes_cli import kanban_boards as kboards
 from hermes_cli import kanban_db as kb
 from hermes_cli import kanban_db_boards as kbb
 
@@ -76,23 +76,13 @@ def _board_json(home: Path, slug: str) -> Path:
     return home / "kanban" / "boards" / slug / "board.json"
 
 
-def _cli(args: list[str], home: Path) -> subprocess.CompletedProcess:
-    """Run ``hermes kanban …`` in this worktree, unpinned, against ``home``."""
-    env = dict(os.environ)
-    for var in (
-        "HERMES_KANBAN_DB",
-        "HERMES_KANBAN_BOARD",
-        "HERMES_KANBAN_TASK",
-        "HERMES_KANBAN_WORKSPACES_ROOT",
-        "HERMES_DELEGATED_CHILD_CONTEXT",
-    ):
-        env.pop(var, None)
-    env["HERMES_HOME"] = str(home)
-    env["PYTHONPATH"] = str(_WORKTREE)
-    return subprocess.run(
-        [sys.executable, "-m", "hermes_cli.main", "kanban"] + args,
-        env=env, capture_output=True, text=True, timeout=180,
-    )
+def _boards_args(action: str, **kwargs) -> argparse.Namespace:
+    """The Namespace the retired CLI used to hand a ``boards`` handler.
+
+    ``hermes kanban`` is retired (kanban_retired.py); the board handlers remain the live
+    surface the tools layer and the console import, so the tests drive them directly.
+    """
+    return argparse.Namespace(boards_action=action, json=False, **kwargs)
 
 
 # ---------------------------------------------------------------------------
@@ -172,16 +162,17 @@ class TestSealIsAField:
         meta = kb.read_board_metadata("estate")
         assert meta["sealed"] is True and meta["sealed_reason"] == "directive"
 
-    def test_list_prints_the_name_and_a_seal_marker(self, fresh_home):
+    def test_list_prints_the_name_and_a_seal_marker(self, fresh_home, capsys):
         kb.create_board("estate", name="Estate", sealed=True, sealed_reason=LIVE_POLICY_NAME)
         kb.create_board("plain", name="Plain")
-        out = _cli(["boards", "list"], fresh_home)
-        assert out.returncode == 0, out.stderr
+        rc = kboards._cmd_boards_list(_boards_args("list", all=False))
+        out = capsys.readouterr().out
+        assert rc == 0
         # Every registered board prints a NAME; the seal is MARKED beside it.
-        assert "Estate [sealed]" in out.stdout
-        assert "Plain" in out.stdout
+        assert "Estate [sealed]" in out
+        assert "Plain" in out
         # The policy sentence is NOT in the name column.
-        for line in out.stdout.splitlines():
+        for line in out.splitlines():
             if "SEALED - not a fleet board" in line:
                 pytest.fail(f"the directive is printed as a name: {line!r}")
 
@@ -256,19 +247,23 @@ class TestRegistrationDoesNotTouchTheStore:
 # ---------------------------------------------------------------------------
 
 class TestCliRefusals:
-    def test_boards_create_refuses_policy_prose_with_exit_2(self, fresh_home):
-        out = _cli(["boards", "create", "estate", "--name", LIVE_POLICY_NAME], fresh_home)
-        assert out.returncode == 2, out.stdout + out.stderr
-        assert "boards seal" in (out.stdout + out.stderr)
+    def test_boards_create_refuses_policy_prose_with_exit_2(self, fresh_home, capsys):
+        rc = kboards._cmd_boards_create(_boards_args(
+            "create", slug="estate", name=LIVE_POLICY_NAME, description=None, icon=None,
+            color=None, default_workdir=None, no_dispatch=False, switch=False))
+        out = capsys.readouterr()
+        assert rc == 2
+        assert "boards seal" in (out.out + out.err)
         assert not _board_json(fresh_home, "estate").exists()
 
     def test_boards_seal_and_unseal_verbs(self, fresh_home):
         kb.create_board("estate", name="Estate")
-        sealed = _cli(["boards", "seal", "estate", "--reason", LIVE_POLICY_NAME], fresh_home)
-        assert sealed.returncode == 0, sealed.stderr
+        sealed = kboards._cmd_boards_seal(
+            _boards_args("seal", slug="estate", reason=LIVE_POLICY_NAME))
+        assert sealed == 0
         meta = kb.read_board_metadata("estate")
         assert meta["sealed"] is True and meta["sealed_reason"] == LIVE_POLICY_NAME
         assert meta["name"] == "Estate"
-        unsealed = _cli(["boards", "unseal", "estate"], fresh_home)
-        assert unsealed.returncode == 0, unsealed.stderr
+        unsealed = kboards._cmd_boards_unseal(_boards_args("unseal", slug="estate"))
+        assert unsealed == 0
         assert kb.read_board_metadata("estate")["sealed"] is False

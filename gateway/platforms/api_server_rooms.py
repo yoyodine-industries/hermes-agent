@@ -8,10 +8,14 @@ either: that service is movable (``web_server`` starts it for dashboard mode,
 taken from whichever process happens to own the worker goes blank the moment ownership moves
 (``hosted_room_driver_leases.process_generation`` names the winner).
 
-So both handlers project the STORE — ``hosted_rooms``, ``hosted_room_events`` and
-``hosted_room_driver_leases`` via ``gateway.hosted_rooms.default_db_path()`` — and are served by
-whichever process owns the API port. Nothing here mutates: room sends stay on the existing
-dispatch surface (``api_server_room_dispatch``), so this route can never create a room.
+So both handlers project the STORE through ``gateway/hosted_room_stores.py`` — the session store
+(``state.db``) of the home whose gateway owns the room, plus the standalone rooms no gateway
+imported — reading ``hosted_rooms``, ``hosted_room_events`` and ``hosted_room_driver_leases`` from
+whichever store serves each room, and are served by whichever process owns the API port. Reading
+``hosted_rooms.default_db_path()`` alone reported every gateway-owned room as missing or
+``worker: down``, because the gateway imports a room out of that store and fences the source row.
+Nothing here mutates: room sends stay on the existing dispatch surface
+(``api_server_room_dispatch``), so this route can never create a room.
 
 Contract (signed off by the Platform design authority):
 
@@ -155,17 +159,36 @@ def _side_tables(db_path: Path, room_ids: list[str]) -> dict[str, dict[str, Any]
 
 
 def _rooms_payload(*, limit: int, offset: int) -> dict[str, Any]:
-    """The whole ``GET /api/rooms`` body — runs on a worker thread, never on the event loop."""
+    """The whole ``GET /api/rooms`` body — runs on a worker thread, never on the event loop.
+
+    The page is taken from the MERGED room list (``gateway/hosted_room_stores.py``): the rooms the
+    gateway owns in ``state.db`` plus the rooms only the standalone store still holds. Reading
+    ``hosted_rooms.default_db_path()`` alone reported every gateway-owned room as absent or
+    ``worker: down``, because the gateway imports a room out of that store and fences the source
+    row. Each room's lease is read from the store that actually serves it.
+    """
+    from gateway.hosted_room_stores import merged_rooms, page
+
     now = time.time()
-    db_path = Path(hosted_rooms.default_db_path())
-    if not db_path.exists():
-        return {"object": "list", "data": [], "limit": limit, "offset": offset, "has_more": False, "now": now}
-    # include_disbanded=False is the server-side tombstone filter: the client never sees a
-    # disbanded room, so it can neither flap on nor render one.
-    rooms = hosted_rooms.list_rooms(db_path, include_disbanded=False, limit=limit, offset=offset)
-    side = _side_tables(db_path, [str(room["room_id"]) for room in rooms])
+    merged = merged_rooms(include_disbanded=False)
+    window, next_offset = page(merged, offset=offset, limit=limit)
+    by_store: dict[Path, list[str]] = {}
+    for store, room in window:
+        by_store.setdefault(Path(store), []).append(str(room["room_id"]))
+    leases: dict[str, dict[str, Any]] = {}
+    last_event_at: dict[str, float | None] = {}
+    for store, room_ids in by_store.items():
+        if not store.is_file():
+            continue
+        try:
+            side = _side_tables(store, room_ids)
+        except sqlite3.Error as exc:  # a locked store must not blank the whole shelf
+            logger.warning("rooms listing: could not read leases from %s (%s)", store, exc)
+            continue
+        leases.update(side["leases"])
+        last_event_at.update(side["last_event_at"])
     data: list[dict[str, Any]] = []
-    for room in rooms:
+    for _store, room in window:
         room_id = str(room["room_id"])
         members = room.get("members")
         seats = [seat for seat in (_seat(m) for m in (members if isinstance(members, list) else [])) if seat]
@@ -175,13 +198,13 @@ def _rooms_payload(*, limit: int, offset: int) -> dict[str, Any]:
             "seats": seats,
             # latest_seq is the store's own next_seq-1 projection; keep the fallback for older rows.
             "seq": int(room.get("latest_seq", int(room.get("next_seq") or 1) - 1)),
-            "last_event_at": side["last_event_at"].get(room_id),
-            **_worker_state(side["leases"].get(room_id), now),
+            "last_event_at": last_event_at.get(room_id),
+            **_worker_state(leases.get(room_id), now),
             "updated_at": room.get("updated_at"),
         })
     return {
         "object": "list", "data": data, "limit": limit, "offset": offset,
-        "has_more": len(rooms) >= limit, "now": now}
+        "has_more": next_offset is not None, "now": now}
 
 
 async def _handle_rooms_listing(self: Any, request: web.Request,
@@ -227,8 +250,12 @@ async def _handle_room_log(self: Any, request: web.Request, *,
     limit = self._parse_nonnegative_int(request.query.get("limit"), default=_DEFAULT_LOG_PAGE,
                                         maximum=MAX_LOG_LIMIT) or _DEFAULT_LOG_PAGE
     try:
+        from gateway.hosted_room_stores import find_room_store
+        store = await asyncio.to_thread(find_room_store, room_id)
+        if store is None:
+            return _error("hosted room not found", 404)
         page = await asyncio.to_thread(
-            hosted_rooms.read_events, hosted_rooms.default_db_path(),
+            hosted_rooms.read_events, store,
             room_id=room_id, since_seq=since_seq, limit=limit)
     except RoomNotFoundError:
         # Disbanded or unknown: one answer, so a tombstoned room is indistinguishable from a typo.
