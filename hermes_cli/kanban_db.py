@@ -18,6 +18,7 @@ locks). Schema: tasks, task_links, task_comments, task_events, task_runs, attach
 from __future__ import annotations
 
 import contextlib
+import hashlib
 import json
 import os
 import re
@@ -34,7 +35,8 @@ from typing import Any, Iterable, Mapping, Optional
 
 from hermes_cli.kanban_workflow import DEFAULT_STATUSES as VALID_STATUSES
 from hermes_cli import kanban_close_proof as _close_proof
-from toolsets import get_toolset_names
+from hermes_cli.kanban_db_project_link import project_from_source_task
+from tools.toolsets import get_toolset_names
 from utils import unlink_files_older_than
 
 _log = logging.getLogger(__name__)
@@ -97,7 +99,7 @@ def _git_out(cwd: Path, *args: str, timeout: int = 30) -> Optional[str]:
     try:
         result = subprocess.run(
             ["git", "-C", str(cwd), *args],
-            capture_output=True, text=True, encoding="utf-8", errors="replace",
+            capture_output=True, stdin=subprocess.DEVNULL, text=True, encoding="utf-8", errors="replace",
             timeout=timeout, check=False,
         )
     except Exception:
@@ -366,7 +368,6 @@ def notify_task_updated(
 _TICK_ACTIVITY_FIELDS = (
     "spawned", "reclaimed", "promoted", "reconciled_orphans", "reaped_terminal_workers", "crashed", "stale",
     "timed_out", "auto_blocked", "rate_limited", "auto_assigned_default",
-    "admission_unsettled",
     "respawn_guarded", "skipped_per_profile_capped", "skipped_unassigned",
     "skipped_nonspawnable", "skipped_self_review",
 )
@@ -470,11 +471,28 @@ def _resolve_rate_limit_cooldown_seconds() -> int:
     return _env_int("HERMES_KANBAN_RATE_LIMIT_COOLDOWN_SECONDS", DEFAULT_RATE_LIMIT_COOLDOWN_SECONDS)
 
 
-def _resolve_storage_locked_cooldown_seconds() -> int:
-    """``HERMES_KANBAN_STORAGE_LOCKED_COOLDOWN_SECONDS`` (0 = next tick, for tests) else default."""
-    return _env_int(
-        "HERMES_KANBAN_STORAGE_LOCKED_COOLDOWN_SECONDS", DEFAULT_STORAGE_LOCKED_COOLDOWN_SECONDS,
-    )
+def _resolve_storage_locked_cooldown_seconds(task_id: str | None = None) -> int:
+    """``HERMES_KANBAN_STORAGE_LOCKED_COOLDOWN_SECONDS`` (verbatim, 0 = next tick, for tests)
+    else the default with a deterministic per-task +-``STORAGE_LOCKED_COOLDOWN_JITTER_SECONDS``.
+
+    The jitter is derived from the task id, never a random source: the guard is read by more
+    than one process (dispatcher ticks, the dashboard), and a fresh random draw each read would
+    oscillate the same card between "spaced" and "spawn now" twice a minute. Same card, same
+    window, every reader.
+    """
+    raw = os.environ.get("HERMES_KANBAN_STORAGE_LOCKED_COOLDOWN_SECONDS", "").strip()
+    if raw:
+        try:
+            return max(0, int(raw))
+        except ValueError:
+            pass
+    base = DEFAULT_STORAGE_LOCKED_COOLDOWN_SECONDS
+    jitter = STORAGE_LOCKED_COOLDOWN_JITTER_SECONDS
+    if base <= 0 or jitter <= 0 or not task_id:
+        return base
+    span = 2 * jitter + 1
+    offset = hashlib.sha256(str(task_id).encode("utf-8")).digest()[0] % span - jitter
+    return max(1, base + offset)
 # --- Paths ---
 
 DEFAULT_BOARD = "default"
@@ -1634,9 +1652,9 @@ def _resolve_project_link(
     except Exception:
         project_obj = None
     if project_obj is None and project_source_task_id:
-        project_obj, project_repo = _project_from_source_task(
-            conn, _pdb, project_id, str(project_source_task_id),
-        )
+        project_obj, project_repo = project_from_source_task(
+            get_task(conn, str(project_source_task_id)), _pdb, project_id,
+            workspace_kind, workspace_path)
         if project_obj is not None and workspace_kind == "scratch":
             workspace_kind = "worktree"
     if project_obj is None:
@@ -2490,6 +2508,54 @@ def _apply_board_priority_policy(
     return policy.clamp_to_domain(verdict.applied, verdict.record, floor)
 
 
+def priority_receipt(conn, task_id: str, stored: Optional[int] = None) -> dict:
+    """The priority trail *task_id* carries, read from its OWN events - never recomputed.
+
+    Two facts, and they are not the same fact:
+
+    * ``birth`` - the ``priority_policy`` record the create door wrote, i.e. what was ASKED and
+      what was APPLIED when the card was born. Absent on a card the policy left alone (the key
+      is written only when the value moved) and on a board with no policy.
+    * ``moved`` - the latest ``reprioritized`` record, kept only when it is the one that
+      produced *stored*. A re-rank record that names some other number is history, not the
+      current value's cause.
+
+    A reader that re-derived either decision could disagree with the row the card holds, and
+    then two numbers would exist for one filing - which is the defect this receipt exists to
+    end. ``stored`` is the row's current priority; pass it so ``moved`` can be reconciled.
+    """
+    def _payload(row):
+        if row is None or not row[0]:
+            return None
+        try:
+            return json.loads(row[0])
+        except (TypeError, ValueError):
+            return None
+
+    birth = None
+    moved = None
+    try:
+        row = conn.execute(
+            "SELECT payload FROM task_events WHERE task_id = ? AND kind = 'created' "
+            "ORDER BY id DESC LIMIT 1", (task_id,),
+        ).fetchone()
+        payload = _payload(row)
+        if isinstance(payload, dict) and isinstance(payload.get("priority_policy"), dict):
+            birth = payload["priority_policy"]
+        row = conn.execute(
+            "SELECT payload FROM task_events WHERE task_id = ? AND kind = 'reprioritized' "
+            "ORDER BY id DESC LIMIT 1", (task_id,),
+        ).fetchone()
+        payload = _payload(row)
+        if isinstance(payload, dict) and (stored is None or payload.get("priority") == stored):
+            moved = payload
+    except sqlite3.Error:
+        # An unreadable event log is not a reason to lose the row's own priority: the caller
+        # prints `priority=<stored>` regardless and this receipt stays empty.
+        return {"birth": birth, "moved": moved}
+    return {"birth": birth, "moved": moved}
+
+
 # --------------------------------------------------------------------------------------------
 # THE GATE INVARIANT - a card must never rank below a card it gates.
 #
@@ -2855,6 +2921,24 @@ def get_task(conn: sqlite3.Connection, task_id: str) -> Optional[Task]:
 PRIORITY_AGE_BONUS_STEP_SECONDS = 3600
 PRIORITY_AGE_BONUS_CAP = 6
 
+#: THE TIE-BREAK that resolves equal effective priority — ONE object, read by the query
+#: builder AND by the prints that DECLARE the order (ruling platform-stl 2026-11-08, item 2,
+#: recorded on t_ceb583fb; card t_a1890b04). ``sql`` is what goes into the ``ORDER BY``, so a
+#: printed declaration that reads this object cannot disagree with the order the dispatcher
+#: actually executes. A policy tie-break chosen later is entered HERE — ``sql`` + ``label`` +
+#: ``declared: True`` — and both the query and every print move together. Until then the
+#: tie-break is ``created_at ASC``: inherited from the query, never chosen by anyone.
+#:
+#: DO NOT edit this to change the order of live cards: re-ordering the reserved tranche is a
+#: ruling of its own. This object exists so the order in force is DECLARED, not so it is
+#: replaced (card t_a1890b04, "Do not change the ORDER BY in this card").
+PRIORITY_TIE_BREAK: dict[str, Any] = {
+    "sql": "created_at ASC",
+    "label": "OLDEST FIRST",
+    "declared": False,
+    "why": "undeclared by policy, inherited from the query",
+}
+
 
 def priority_age_bonus(created_at: Optional[float], *, now: Optional[float] = None) -> int:
     """Waiting-time credit for one card: ``floor(wait / STEP)`` clamped to ``[0, CAP]``."""
@@ -2875,6 +2959,30 @@ def effective_priority(
     return int(priority or 0) + priority_age_bonus(created_at, now=now)
 
 
+def _priority_effective_expr() -> str:
+    """The SQL head of the ordering key — ONE producer for the query and the label.
+
+    ``effective_priority_order_sql`` builds its ``ORDER BY`` from this, and
+    :func:`priority_order_declaration` builds the sentence it prints from the same
+    constants, so the two cannot describe different rules.
+    """
+    return (
+        f"(priority + MIN({int(PRIORITY_AGE_BONUS_CAP)}, "
+        f"MAX(0, CAST((? - created_at) / {int(PRIORITY_AGE_BONUS_STEP_SECONDS)} AS INTEGER))))"
+    )
+
+
+def _priority_effective_label() -> str:
+    """The human head of the ordering key, derived from the same constants as the SQL.
+
+    Prints as ``(priority + age bonus: +1/h, max 6)``; the step and the cap are READ, so a
+    change to either constant re-labels the line without anyone editing a sentence.
+    """
+    hours = int(PRIORITY_AGE_BONUS_STEP_SECONDS) // 3600
+    step = f"+1/{hours}h" if hours else f"+1/{int(PRIORITY_AGE_BONUS_STEP_SECONDS)}s"
+    return f"(priority + age bonus: {step}, max {int(PRIORITY_AGE_BONUS_CAP)})"
+
+
 def effective_priority_order_sql(now: Optional[float] = None) -> tuple[str, list[Any]]:
     """``(order_by_body, params)`` shared by EVERY ready/review order site.
 
@@ -2882,13 +2990,175 @@ def effective_priority_order_sql(now: Optional[float] = None) -> tuple[str, list
     :func:`list_tasks` both call this one helper so the two can never drift.
     ``now`` defaults to ``time.time()``; pass it explicitly for deterministic
     tests.
+
+    The tail of the clause is :data:`PRIORITY_TIE_BREAK`'s own ``sql``, never a literal:
+    :func:`priority_order_declaration` prints the same object, so the declaration and the
+    query cannot drift apart (card t_a1890b04).
     """
     at = time.time() if now is None else float(now)
-    expr = (
-        f"(priority + MIN({int(PRIORITY_AGE_BONUS_CAP)}, "
-        f"MAX(0, CAST((? - created_at) / {int(PRIORITY_AGE_BONUS_STEP_SECONDS)} AS INTEGER))))"
+    return f"{_priority_effective_expr()} DESC, {PRIORITY_TIE_BREAK['sql']}", [at]
+
+
+def priority_order_declaration() -> dict[str, Any]:
+    """THE ORDER IN FORCE, as data plus the sentence that declares it.
+
+    ``order_sql`` is exactly what :func:`effective_priority_order_sql` appends to a query;
+    ``line`` is what the dispatch output and every tranche listing print. Both are produced
+    here from ONE expression builder and ONE tie-break object, so a print can never claim an
+    order the query does not run — the defect the ruling names ("a clause no operator asked
+    for and no dry-run prints").
+    """
+    tie = PRIORITY_TIE_BREAK
+    qualifier = "" if tie.get("declared") else f" — {tie.get('why') or 'undeclared'}"
+    return {
+        "order_sql": f"{_priority_effective_expr()} DESC, {tie['sql']}",
+        "label": f"{_priority_effective_label()} DESC, {tie['sql']}",
+        "tie_sql": tie["sql"],
+        "tie_label": tie["label"],
+        "tie_declared": bool(tie.get("declared")),
+        "line": (
+            f"order={_priority_effective_label()} DESC, {tie['sql']} "
+            f"(tie-break: {tie['label']}{qualifier})"
+        ),
+    }
+
+
+def _dispatch_lane_priority_counts(conn: sqlite3.Connection) -> dict[int, int]:
+    """Cards in the DISPATCHER's own spawnable lane, counted per priority value.
+
+    The parenthetical in the tie-depth line used to count ``status = 'ready'`` only, while the
+    dispatcher's lane is ready **plus review when review dispatch is enabled**, unclaimed, and
+    assigned to a profile this host can spawn (``kanban_db_dispatch._spawnable_lane_rows``).
+    A review card the next tick WILL spawn was therefore printed as "0 ready" — the same
+    print-vs-query drift the declaration exists to prevent (platform-stl review round 1, item 1).
+
+    The dispatcher's own predicate is READ, never mirrored: a copy would be free to drift again.
+    Pure read; imported lazily because ``kanban_db_dispatch`` imports this module.
+    """
+    from hermes_cli import kanban_db_dispatch as dispatch
+
+    counts: dict[int, int] = {}
+    for row in dispatch.spawnable_rows(conn):
+        value = int(row["priority"] or 0)
+        counts[value] = counts.get(value, 0) + 1
+    return counts
+
+
+def tranche_tie_depth(conn: sqlite3.Connection) -> list[dict[str, int]]:
+    """Tie depth per reserved-tranche priority: how many cards share each value.
+
+    A tie of 2 and a tie of 173 are different operational facts and an order alone cannot
+    tell them apart (card t_a1890b04 requirement 2). Two populations are measured for every
+    value because they answer different questions:
+
+    * ``non_terminal`` — every card holding the rung that a worker could still run. This is
+      the depth a "why is my designated card not running" reader cares about;
+    * ``lane`` — the cards actually IN the dispatcher's spawnable lane, measured through
+      :func:`_dispatch_lane_priority_counts` (the dispatcher's own predicate: ready + review
+      when review dispatch is on, unclaimed, spawnable assignee). A value whose lane count is
+      0 is not losing a tie at all: nothing of it is waiting to be spawned, and the reason it
+      is not running is upstream of order (state, assignee, a hold, a disabled board).
+
+    A difference between the two is the finding, so both are printed rather than the sum.
+    """
+    from hermes_cli import kanban_priority_policy as policy
+
+    lo, hi = int(policy.TRANCHE_FLOOR), int(policy.TRANCHE_TOP)
+    rows = conn.execute(
+        "SELECT priority, "
+        "SUM(CASE WHEN status NOT IN ('done', 'archived') THEN 1 ELSE 0 END) AS non_terminal, "
+        "COUNT(*) AS total "
+        "FROM tasks WHERE priority BETWEEN ? AND ? GROUP BY priority ORDER BY priority DESC",
+        (lo, hi),
+    ).fetchall()
+    lane = _dispatch_lane_priority_counts(conn)
+    return [
+        {
+            "priority": int(r["priority"]),
+            "non_terminal": int(r["non_terminal"] or 0),
+            "lane": int(lane.get(int(r["priority"]), 0)),
+            "total": int(r["total"] or 0),
+        }
+        for r in rows
+        if int(r["non_terminal"] or 0) or lane.get(int(r["priority"]), 0)
+    ]
+
+
+def priority_in_tranche(value: Any) -> bool:
+    """True when ``value`` sits at or above the board's reserved-tranche floor.
+
+    The predicate a listing uses to decide whether it is showing ANY of the rung the order
+    declaration is about — an ordinary listing stays quiet, a tranche listing declares the
+    order in force (card t_a1890b04).
+    """
+    from hermes_cli import kanban_priority_policy as policy
+
+    try:
+        return int(value or 0) >= int(policy.TRANCHE_FLOOR)
+    except (TypeError, ValueError):
+        return False
+
+
+def listing_order_line(sort: Optional[str]) -> Optional[str]:
+    """The order a TRANCHE LISTING is actually sorted in when ``--sort`` overrides the default.
+
+    ``None`` when no override is in force: the listing then runs the dispatcher's own age-aware
+    order, already declared on line 1. With ``--sort`` it does NOT run that order, so printing
+    the dispatcher declaration alone would describe a query the list never executed — the
+    print-vs-query drift this card exists to end (platform-stl review round 1, item 2).
+
+    The SQL fragment is read from :data:`VALID_SORT_ORDERS`, the same mapping
+    :func:`list_tasks` appends to its query, so this line cannot name a different sort than the
+    one in force.
+    """
+    if sort is None:
+        return None
+    key = str(sort).strip().lower()
+    sql = VALID_SORT_ORDERS.get(key)
+    if sql is None:
+        return None
+    return (
+        f"Tranche listing order: --sort {key} = {sql} "
+        f"(this LISTING is not in the dispatcher's order declared above)"
     )
-    return f"{expr} DESC, created_at ASC", [at]
+
+
+def tranche_order_lines(
+    conn: sqlite3.Connection, *, listing_sort: Optional[str] = None
+) -> list[str]:
+    """The DECLARATION lines every tranche listing / dispatch summary prints.
+
+    Line 1 is the order in force and its tie-break, read from
+    :func:`priority_order_declaration` (never a literal). When the caller's listing overrides
+    that order with ``--sort``, :func:`listing_order_line` declares the sort actually in force
+    before the depth line. The last line is the tie depth per tranche value, with the
+    dispatcher's own spawnable share in parentheses.
+
+    Pure read, no writes, no model: the same rows produce the same lines wherever they are
+    printed, which is what lets a seat read either output and answer "why is my designated
+    card not running".
+    """
+    from hermes_cli import kanban_priority_policy as policy
+
+    lines = [f"Tranche order: {priority_order_declaration()['line']}"]
+    listing = listing_order_line(listing_sort)
+    if listing:
+        lines.append(listing)
+    depth = tranche_tie_depth(conn)
+    if not depth:
+        lines.append(
+            f"Tranche tie depth: no card sits in {int(policy.TRANCHE_FLOOR)}-"
+            f"{int(policy.TRANCHE_TOP)}"
+        )
+        return lines
+    parts = [
+        f"{row['priority']}: {row['non_terminal']} tied ({row['lane']} spawnable)"
+        for row in depth
+    ]
+    lines.append(
+        "Tranche tie depth (non-terminal; dispatcher-spawnable in parens): " + " · ".join(parts)
+    )
+    return lines
 
 
 VALID_SORT_ORDERS: dict[str, str] = {
@@ -3085,22 +3355,28 @@ def child_ids(conn: sqlite3.Connection, task_id: str) -> list[str]:
 
 
 def task_graph_contexts(conn: sqlite3.Connection, task_ids: Iterable[str]) -> dict[str, dict]:
-    """Bulk-load compact direct graph state for graph-aware diagnostics."""
+    """Bulk-load compact direct graph state for graph-aware diagnostics.
+
+    Chunked: the id list can be the whole board, which exceeds SQLite's
+    bound-variable limit in a single ``IN (...)``.
+    """
     ordered_ids = list(dict.fromkeys(str(task_id) for task_id in task_ids if task_id))
     contexts = {task_id: {"parents": [], "children": []} for task_id in ordered_ids}
     if not ordered_ids:
         return contexts
 
-    placeholders = ",".join("?" for _ in ordered_ids)
-    for bucket, own, other in (("parents", "child_id", "parent_id"), ("children", "parent_id", "child_id")):
-        for row in conn.execute(
-            f"SELECT l.{own} AS owner_id, t.id, t.title, t.status "
-            f"FROM task_links l JOIN tasks t ON t.id = l.{other} "
-            f"WHERE l.{own} IN ({placeholders}) ORDER BY l.{own}, t.id", tuple(ordered_ids),
-        ).fetchall():
-            contexts[row["owner_id"]][bucket].append(
-                {"id": row["id"], "title": row["title"], "status": row["status"]}
-            )
+    for offset in range(0, len(ordered_ids), 500):
+        part = ordered_ids[offset:offset + 500]
+        placeholders = ",".join("?" for _ in part)
+        for bucket, own, other in (("parents", "child_id", "parent_id"), ("children", "parent_id", "child_id")):
+            for row in conn.execute(
+                f"SELECT l.{own} AS owner_id, t.id, t.title, t.status "
+                f"FROM task_links l JOIN tasks t ON t.id = l.{other} "
+                f"WHERE l.{own} IN ({placeholders}) ORDER BY l.{own}, t.id", tuple(part),
+            ).fetchall():
+                contexts[row["owner_id"]][bucket].append(
+                    {"id": row["id"], "title": row["title"], "status": row["status"]}
+                )
     return contexts
 
 
@@ -4417,6 +4693,27 @@ def _synthesize_ended_run(
 
 # --- Dependency resolution (todo -> ready) ---
 
+def _breaker_trip_since_unblock(conn: sqlite3.Connection, task_id: str) -> bool:
+    """True when a breaker trip (``gave_up``) was recorded after the newest
+    ``unblocked`` event, whatever its ``sticky`` marker.
+
+    This is the evidence that a ``blocked`` row was parked by the circuit
+    breaker rather than written there out of band. It is what makes
+    ``consecutive_failures`` an unsafe proxy for that question:
+    ``assign_task()`` resets the counter to zero when a card is handed to a
+    fresh profile, and the card is still blocked at that moment — with the
+    trip that blocked it still in the event log. Judging the park on the
+    counter alone would then hold a card the operator just re-armed.
+    """
+    row = conn.execute(
+        "SELECT 1 FROM task_events "
+        "WHERE task_id = ? AND kind = 'gave_up' AND id > COALESCE("
+        "  (SELECT MAX(id) FROM task_events WHERE task_id = ? AND kind = 'unblocked'), 0) "
+        "LIMIT 1", (task_id, task_id),
+    ).fetchone()
+    return row is not None
+
+
 def _has_sticky_block(conn: sqlite3.Connection, task_id: str) -> bool:
     """True when the newest ``blocked``/``unblocked``/``gave_up`` event says the
     block must wait for an operator: an explicit ``kanban_block`` (#28712), or a
@@ -4427,7 +4724,10 @@ def _has_sticky_block(conn: sqlite3.Connection, task_id: str) -> bool:
     ``ready`` in the same tick and the card respawns forever. A plain
     (unified-budget) ``gave_up`` carries no marker and is judged by the counter,
     so raising ``failure_limit`` or ``assign_task`` to a fresh profile still
-    releases it; a task with no such event at all (direct DB edit) auto-recovers.
+    releases it; a task with no such event at all (direct DB edit) auto-recovers
+    here — ``recompute_ready`` additionally requires breaker evidence in the log,
+    so an event-less blocked row is held by its caller even though this helper
+    returns ``False``.
     """
     row = conn.execute(
         "SELECT kind FROM task_events "
@@ -4465,8 +4765,7 @@ def _resume_status_from_events(conn: sqlite3.Connection, task_id: str) -> str:
         "WHERE task_id = ? AND kind IN ("
         "'blocked', 'block_loop_detected', 'dependency_wait', 'gave_up', "
         "'unblocked', 'changes_requested', 'review_reopened', 'status', 'reclaimed', "
-        "'stale', 'timed_out', 'crashed', 'spawn_failed', 'rate_limited', "
-        "'admission_unsettled' "
+        "'stale', 'timed_out', 'crashed', 'spawn_failed', 'rate_limited'"
         ") ORDER BY id DESC LIMIT 1", (task_id,),
     ).fetchone()
     payload = _json_dict(_row_get(row, "payload"))
@@ -4480,13 +4779,17 @@ def recompute_ready(conn: sqlite3.Connection, failure_limit: int | None = None) 
     """Promote ``todo``/``blocked`` tasks whose parents are all done/archived;
     returns the count. Opens its own IMMEDIATE txn — call OUTSIDE any write txn.
 
-    ``blocked`` is skipped when sticky (explicit ``kanban_block``) or when
-    ``consecutive_failures`` reached the limit (else the breaker could never
-    trip). Limit order matches ``_record_task_failure``: ``max_retries`` >
-    ``failure_limit`` > ``DEFAULT_FAILURE_LIMIT``.
+    ``blocked`` is skipped when sticky (explicit ``kanban_block``), when the row
+    was parked with no breaker trip to attribute it to (an unattributed park),
+    or when ``consecutive_failures`` reached the limit (else the breaker
+    could never trip). Limit order matches ``_record_task_failure``:
+    ``max_retries`` > ``failure_limit`` > ``DEFAULT_FAILURE_LIMIT``.
 
     1. The most recent block event was a worker-initiated ``kanban_block`` — those stay blocked until an
-    explicit ``kanban_unblock`` (#28712).
+    explicit ``kanban_unblock`` (#28712) — or the block carries no breaker trip to attribute it to the
+    breaker (a direct status write, a legacy row, a lost ``blocked`` event): an unattributed park. The
+    trip is read from the event log, not from ``consecutive_failures``, because ``assign_task()``
+    resets the counter without clearing the ``gave_up`` that parked the card.
     """
     if failure_limit is None:
         failure_limit = DEFAULT_FAILURE_LIMIT
@@ -4499,8 +4802,20 @@ def recompute_ready(conn: sqlite3.Connection, failure_limit: int | None = None) 
         for row in todo_rows:
             task_id = row["id"]
             cur_status = row["status"]
-            if cur_status == "blocked" and _has_sticky_block(conn, task_id):
-                # Explicit human-intervention block; only ``unblock_task`` may exit it.
+            failures = int(row["consecutive_failures"] or 0)
+            if cur_status == "blocked" and (
+                _has_sticky_block(conn, task_id)
+                or (failures < 1 and not _breaker_trip_since_unblock(conn, task_id))
+            ):
+                # A blocked row is auto-recoverable only when the block is
+                # provably the breaker's. Every supported route into ``blocked``
+                # records a failure (``_record_task_failure``) or emits a
+                # ``blocked`` event (``block_task``, ``create_task``); a row with
+                # neither is a human-gated or unattributed park — a direct status
+                # write, a legacy row, or a lost event — so no worker is handed it.
+                # The ``gave_up`` in the event log, not the counter, is what
+                # attributes the park: ``assign_task()`` zeroes the counter while
+                # the card is still blocked, and that re-arm must still promote.
                 continue
             parents = conn.execute(
                 "SELECT t.status FROM tasks t "
@@ -4513,7 +4828,6 @@ def recompute_ready(conn: sqlite3.Connection, failure_limit: int | None = None) 
                     # At the breaker limit, no auto-recovery (else block ->
                     # recover -> respawn -> exhaust -> block forever). The
                     # counter is preserved so it accumulates across cycles.
-                    failures = int(row["consecutive_failures"] or 0)
                     task_limit = row["max_retries"]
                     effective_limit = (
                         int(task_limit) if task_limit is not None
@@ -4566,10 +4880,10 @@ def unsatisfied_parents(conn: sqlite3.Connection, task_id: str) -> list[tuple[st
 
 def _claim_and_open_run(
     conn: sqlite3.Connection, task_id: str, source_status: str, lock: str, expires: int, now: int,
-    *, event_extra: Optional[dict] = None,
+    *, event_extra: Optional[dict] = None, expect_assignee: Optional[str] = None,
 ) -> Optional[int]:
-    """CAS ``source_status -> running``, open a run row, emit ``claimed``; None
-    when the CAS lost. Caller holds the txn."""
+    """CAS ``source_status -> running`` (and still ``expect_assignee``'s, when given), open a
+    run row, emit ``claimed``; None when the CAS lost. Caller holds the txn."""
     cur = conn.execute(
         f"""
         UPDATE tasks
@@ -4579,9 +4893,9 @@ def _claim_and_open_run(
                started_at    = COALESCE(started_at, ?)
          WHERE id = ?
            AND status = '{source_status}'
-           AND claim_lock IS NULL
+           AND claim_lock IS NULL AND (? IS NULL OR assignee = ?)
         """,
-        (lock, expires, now, task_id),
+        (lock, expires, now, task_id, expect_assignee, expect_assignee),
     )
     if cur.rowcount != 1:
         return None
@@ -4613,12 +4927,12 @@ def _claim_and_open_run(
 
 def claim_task(
     conn: sqlite3.Connection, task_id: str, *, ttl_seconds: Optional[int] = None,
-    claimer: Optional[str] = None,
+    claimer: Optional[str] = None, expect_assignee: Optional[str] = None,
 ) -> Optional[Task]:
     """Atomically transition ``ready -> running``.
 
     Returns the claimed ``Task`` on success, ``None`` if the task was
-    already claimed (or is not in ``ready`` status).
+    already claimed (or is not ``ready``, or no longer ``expect_assignee``'s).
     """
     now = int(time.time())
     lock = claimer or _claimer_id()
@@ -4638,7 +4952,7 @@ def claim_task(
         _reclaim_dangling_run(
             conn, task_id, statuses=("ready",), now=now, note="invariant recovery on re-claim",
         )
-        run_id = _claim_and_open_run(conn, task_id, "ready", lock, expires, now)
+        run_id = _claim_and_open_run(conn, task_id, "ready", lock, expires, now, expect_assignee=expect_assignee)
         if run_id is None:
             return None
         claimed = get_task(conn, task_id)
@@ -4648,7 +4962,7 @@ def claim_task(
 
 def claim_review_task(
     conn: sqlite3.Connection, task_id: str, *, ttl_seconds: Optional[int] = None,
-    claimer: Optional[str] = None,
+    claimer: Optional[str] = None, expect_assignee: Optional[str] = None,
 ) -> Optional[Task]:
     """Atomic ``review -> running`` (None when lost). Parents are re-checked
     (one may have reopened meanwhile) and a NEW run tracks the reviewer
@@ -4670,7 +4984,7 @@ def claim_review_task(
             return None
         run_id = _claim_and_open_run(
             conn, task_id, "review", lock, expires, now, event_extra={"source_status": "review"},
-        )
+            expect_assignee=expect_assignee)
         if run_id is None:
             return None
         return get_task(conn, task_id)
@@ -4796,9 +5110,7 @@ def release_stale_claims(
         "WHERE status = 'running' AND claim_expires IS NOT NULL "
         "  AND claim_expires < ?", (now,),
     ).fetchall()
-    from hermes_cli.kanban_owner_recovery import (
-        owner_attempt_never_ran, owner_reclaim_blocked, owner_reclaim_blocked_after_kill, reclaim_error,
-    )
+    from hermes_cli.kanban_owner_recovery import owner_reclaim_blocked, owner_reclaim_blocked_after_kill, reclaim_error
     for row in stale:
         if owner_reclaim_blocked(conn, row["id"]):
             continue
@@ -4826,16 +5138,12 @@ def release_stale_claims(
                 reason="ttl_expired_worker_alive",
             )
             continue
-        unsettled = None
         with write_txn(conn):
             # Again under the write lock: an interpreter that bound since the check above
             # changes neither claim_lock nor worker_pid, so the CAS below cannot see it.
             if owner_reclaim_blocked_after_kill(conn, row["id"], signalled=bool(termination.get("termination_attempted"))):
                 continue
             retry_status, error = _retry_status_for_run(conn, row["id"]), reclaim_error(conn, row["id"], row["claim_lock"])
-            # The owner never settled the attempt and no worker ever bound to it: nothing of the
-            # card ran, so this is the OWNER's fault and the card is not charged for it below.
-            unsettled = owner_attempt_never_ran(conn, row["id"])
             cur = conn.execute(
                 "UPDATE tasks SET status = ?, claim_lock = NULL, "
                 "claim_expires = NULL, worker_pid = NULL, worker_started_at = NULL "
@@ -4850,7 +5158,6 @@ def release_stale_claims(
             run_id = _record_reclaim(
                 conn, row["id"], termination,
                 error=error,
-                outcome="admission_unsettled" if unsettled else "reclaimed",
                 payload={
                     "stale_lock": row["claim_lock"],
                     "worker_pid": _opt_int(row["worker_pid"]),
@@ -4860,28 +5167,18 @@ def release_stale_claims(
                     "host_local": host_local,
                     "heartbeat_stale": bool(heartbeat_stale),
                     "retry_status": retry_status,
-                    **({"admission_unsettled": unsettled} if unsettled else {}),
                 },
             )
             reclaimed += 1
-        if unsettled:
-            # ADMISSION_UNSETTLED: the owner never settled this attempt and nothing of the card
-            # ran. The error is stamped for ``check_respawn_guard``, but NOT charged — the card's
-            # failure budget is for its own failures, and an owner-timing fault repeats
-            # identically on every retry.
-            with write_txn(conn):
-                conn.execute("UPDATE tasks SET last_failure_error = ? WHERE id = ?",
-                             (error[:500], row["id"]))
-        else:
-            # Own txn, after the reclaim commit (same shape as ``enforce_max_runtime``):
-            # the run ended without a verdict, so it counts toward the breaker and a
-            # trip flips the task to ``blocked`` + ``gave_up`` on top of ``reclaimed``.
-            _record_task_failure(
-                conn, row["id"], error,
-                outcome="reclaimed", failure_limit=failure_limit,
-                release_claim=False, end_run=False,
-                event_payload_extra={"worker_pid": _opt_int(row["worker_pid"]), "retry_status": retry_status},
-            )
+        # Own txn, after the reclaim commit (same shape as ``enforce_max_runtime``):
+        # the run ended without a verdict, so it counts toward the breaker and a
+        # trip flips the task to ``blocked`` + ``gave_up`` on top of ``reclaimed``.
+        _record_task_failure(
+            conn, row["id"], error,
+            outcome="reclaimed", failure_limit=failure_limit,
+            release_claim=False, end_run=False,
+            event_payload_extra={"worker_pid": _opt_int(row["worker_pid"]), "retry_status": retry_status},
+        )
         # Post-commit observer; every non-reclaim branch ``continue``d above.
         if _kanban_observer_consumed("on_kanban_worker_stale_claim"):
             _fire_kanban_lifecycle_hook(
@@ -4894,20 +5191,14 @@ def release_stale_claims(
 
 def _record_reclaim(
     conn: sqlite3.Connection, task_id: str, termination: dict, *, error: str, payload: dict,
-    outcome: str = "reclaimed",
 ) -> Optional[int]:
     """Close the active run as ``reclaimed`` and emit the ``reclaimed`` event
-    (payload merged with the termination report). Caller holds the txn.
-
-    ``outcome`` exists for the ONE class that is not the reclaim's own: an attempt the owner
-    never settled and no worker ever bound (``admission_unsettled``). Whichever path ticks
-    first — this one or the crash sweep — the run carries the class, so a reader is never sent
-    into the worker's code for the owner's timing."""
+    (payload merged with the termination report). Caller holds the txn."""
     run_id = _end_run(
-        conn, task_id, outcome=outcome, status=outcome, error=error, metadata=termination,
+        conn, task_id, outcome="reclaimed", status="reclaimed", error=error, metadata=termination,
     )
     payload.update(termination)
-    _append_event(conn, task_id, outcome, payload, run_id=run_id)
+    _append_event(conn, task_id, "reclaimed", payload, run_id=run_id)
     return run_id
 
 
@@ -8977,6 +9268,7 @@ from hermes_cli.kanban_db_dispatch import (
     DEFAULT_FAILURE_LIMIT,
     DEFAULT_RATE_LIMIT_COOLDOWN_SECONDS,
     DEFAULT_STORAGE_LOCKED_COOLDOWN_SECONDS,
+    STORAGE_LOCKED_COOLDOWN_JITTER_SECONDS,
     DispatchResult,
     WORKER_ALIVE,
     WORKER_DEAD,
