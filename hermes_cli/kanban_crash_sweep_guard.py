@@ -30,7 +30,9 @@ no evidence of its own:
 That is exactly the class in which a broken liveness witness masquerades as N card failures.
 ``protocol_violation`` (the worker exited rc=0 and only skipped its paperwork) and
 ``terminal_provider`` (the provider rejected the credential/model) each carry their own evidence and
-their own bounded budget, and ``rate_limited`` is not a crash at all. Counting those would refuse a
+their own bounded budget, ``rate_limited`` is not a crash at all, and ``substrate_import`` (the
+worker's own output names a module THIS tree ships that its interpreter could not resolve) carries
+the artifact and its hash. Counting those would refuse a
 *legitimate* sweep of N cards whose workers each finished successfully -- the false-refusal storm
 this guard must not become. The narrow class is named in code (:data:`UNEXPLAINED_DEATH_KINDS`), not
 left to a reader of the sweep.
@@ -59,10 +61,12 @@ Two mechanisms, both deterministic:
    (``<kanban_home>/kanban/dispatcher_identity_generation.json``) on the first tick and compared on
    every later tick. A divergence -- an interpreter move that changes the shape, a tree write that
    drops the witness bytes -- is detected in ONE tick and alerted, instead of being discovered by a
-   false crash sweep hours later. Measured 2026-10-10, three incomparable shapes in circulation at
-   once: ``'|<abs-epoch-cs>'`` (``.venv`` 3.11.16 + psutil), ``None`` -> ``'unverified'`` (the 3.14
-   gateway interpreter, no psutil), and ``bootsession:<uuid>|<ref_cs>|<boot-relative start>`` (the
-   live rows).
+   false crash sweep hours later. The comparison is STRUCTURAL (:func:`shapes_comparable`): the
+   interpreter tag and which probe spelled the witness are EVIDENCE, so a tick that produces the
+   same field structure is the same generation whatever process ran it. Measured 2026-10-10, three
+   incomparable shapes in circulation at once: ``'|<abs-epoch-cs>'`` (``.venv`` 3.11.16 + psutil),
+   ``None`` -> ``'unverified'`` (the 3.14 gateway interpreter, no psutil), and
+   ``bootsession:<uuid>|<ref_cs>|<boot-relative start>`` (the live rows).
 
 2. **The per-row hold.** The same comparison is made against the fingerprints actually READ off the
    running rows. When the shape the sweep READS was built by a different identity generation than
@@ -116,17 +120,38 @@ IDENTITY_SHAPE_LEGACY_INT = "legacy-int"
 IDENTITY_SHAPE_OTHER = "other"
 
 #: Families whose values are *identity-bearing*: a comparison between two of these is a real
-#: liveness comparison only if the shapes match exactly. ``none`` (a legacy row with no fingerprint)
-#: and ``unverified`` are deliberately excluded -- they carry no identity to compare, and the
-#: existing bare-existence rule owns them.
+#: liveness comparison only if their STRUCTURE is comparable (see :func:`shapes_comparable`).
+#: ``none`` (a legacy row with no fingerprint) and ``unverified`` are deliberately excluded -- they
+#: carry no identity to compare, and the existing bare-existence rule owns them.
 IDENTITY_SHAPE_FAMILIES: frozenset[str] = frozenset({
     IDENTITY_SHAPE_BOOT_WITNESS, IDENTITY_SHAPE_EPOCH_CS, IDENTITY_SHAPE_COMPOSED,
+})
+
+#: Families that are the SAME structure wearing a different probe's answer:
+#: ``<witness>|<reference_cs>|<start>``. Which probe filled the first field (a boot-session UUID,
+#: the boot-epoch fallback) is a VALUE, not a structure -- and the value comparator already answers
+#: UNKNOWN, never DEAD, for mixed witness forms -- so these two are interchangeable at equal field
+#: counts. ``epoch-cs`` is NOT here: it is ``<empty witness>|<reference>`` with no start field, a
+#: different structure that only compares with itself.
+WITNESS_BEARING_FAMILIES: frozenset[str] = frozenset({
+    IDENTITY_SHAPE_BOOT_WITNESS, IDENTITY_SHAPE_COMPOSED,
 })
 
 
 def shape_family(shape: str) -> str:
     """``"boot-witness/3"`` -> ``"boot-witness"``."""
     return str(shape).split("/", 1)[0]
+
+
+def _shape_field_count(shape: str) -> Optional[int]:
+    """``"boot-witness/3"`` -> ``3``; a token that names no field count -> ``None``."""
+    _family, sep, count = str(shape).partition("/")
+    if not sep:
+        return None
+    try:
+        return int(count)
+    except (TypeError, ValueError):
+        return None
 
 
 def identity_shape(sample: Any) -> str:
@@ -162,20 +187,32 @@ def identity_shape(sample: Any) -> str:
 
 
 def shapes_comparable(write_shape: str, read_shape: str) -> bool:
-    """False when a liveness comparison between these two fingerprints is meaningless.
+    """True when a liveness comparison between these two fingerprints means something.
 
-    Equal shapes are always comparable. A pair that names two different identity-bearing families,
-    or two field counts of the same family, is not -- that is the measured 2026-10-10 condition.
-    Anything involving ``none`` / ``unverified`` / ``legacy-int`` is left to the existing
-    bare-existence rule.
+    Comparability is STRUCTURAL, not equal-by-spelling. ``boot-witness/3`` and ``composed/3`` are
+    both ``<witness>|<reference_cs>|<start>``: which probe answered the first field (a boot-session
+    UUID, the boot-epoch fallback) is a VALUE inside the record, never a different structure. The
+    value comparator already answers UNKNOWN -- never DEAD -- when two witnesses are not of a
+    comparable form, so those two families are interchangeable at equal field counts.
+
+    The field count IS the structure. ``epoch-cs/2`` vs ``boot-witness/3`` and ``boot-witness/2``
+    vs ``boot-witness/3`` have different numbers of fields and stay incomparable -- that is the
+    measured 2026-10-10 condition. ``epoch-cs`` (an empty witness and a reference, no start) only
+    compares with itself. Anything involving ``none`` / ``unverified`` / ``legacy-int`` is left to
+    the existing bare-existence rule.
     """
+    write_shape = str(write_shape)
+    read_shape = str(read_shape)
     if write_shape == read_shape:
         return True
-    if shape_family(write_shape) not in IDENTITY_SHAPE_FAMILIES:
+    write_family = shape_family(write_shape)
+    read_family = shape_family(read_shape)
+    if write_family not in IDENTITY_SHAPE_FAMILIES or read_family not in IDENTITY_SHAPE_FAMILIES:
         return True
-    if shape_family(read_shape) not in IDENTITY_SHAPE_FAMILIES:
-        return True
-    return False
+    if write_family not in WITNESS_BEARING_FAMILIES or read_family not in WITNESS_BEARING_FAMILIES:
+        # ``epoch-cs`` is its own structure (its only comparable partner is itself, above).
+        return False
+    return _shape_field_count(write_shape) == _shape_field_count(read_shape)
 
 
 # --- R4: the mass-crash abort ----------------------------------------------------------------
@@ -252,12 +289,35 @@ class SweepClosure:
     protocol_violation: bool = False
     terminal_provider: bool = False
     rate_limited: bool = False
+    substrate_import: bool = False
+    """The worker's own output attributed its death to a module THIS tree ships: the closure
+    carries its evidence (provider path, hash), so it is not an unexplained death. Counting it
+    would refuse the sweep on a fault that recurs every tick, freezing the rows as ``running``
+    with dead pids instead of releasing them spaced."""
+    admission_unsettled: bool = False
+    """The owner never settled the attempt and no worker ever bound to it: nothing of the card
+    ran, so this is an owner-side fault — not an unexplained death of a worker, and (like the
+    substrate class) it repeats every tick while the owner stays unsettled, so counting it would
+    freeze every such row as ``running``."""
     claim_lock: Optional[str] = None
+    kernel_absent: bool = False
+    """The KERNEL's process table proves this pid unoccupied: ``_pid_liveness(pid)`` answered
+    ``WORKER_DEAD`` (ESRCH, or a zombie), and that verdict is decided BEFORE any fingerprint is
+    read. No witness was consulted, so no witness bug can forge this closure.
+
+    The valve exists for the class a broken liveness evaluation can INVENT -- a live pid declared a
+    stranger. A missing process-table entry is not that class, and counting it freezes the row as
+    ``running`` with a dead pid, which is the backlog the next tick counts again. Exempt from the
+    count; released spaced at ``max(0, threshold - 1)`` per tick instead."""
+    claim_expires: Optional[int] = None
+    """The row's claim expiry, used ONLY to order the spaced release deterministically (oldest
+    first, then ``task_id``). Not a liveness fact and never compared."""
 
     @property
     def is_unexplained_death(self) -> bool:
         """True when this closure is the class a bad liveness evaluation can forge."""
-        if self.protocol_violation or self.terminal_provider or self.rate_limited:
+        if (self.protocol_violation or self.terminal_provider or self.rate_limited
+                or self.substrate_import or self.admission_unsettled or self.kernel_absent):
             return False
         return self.kind in UNEXPLAINED_DEATH_KINDS
 
@@ -287,6 +347,16 @@ class SweepAssessment:
     """Task ids whose read/write identity shapes are incomparable -- not reclaimed, not counted."""
     held_shapes: tuple[str, ...] = ()
     """Distinct ``"<read->write>"`` shape pairs behind :attr:`held`, for the evidence line."""
+    releasable: tuple[str, ...] = ()
+    """Kernel-proven closures (:attr:`SweepClosure.kernel_absent`) this tick MUST book, capped at
+    ``max(0, threshold - 1)`` and ordered oldest ``claim_expires`` first, then ``task_id``.
+
+    This is the release the valve has to allow even while it refuses the witness leg: it is the
+    only act that decays the backlog the count is built from. Empty when the guard is disabled
+    (``threshold < 2``), because then every closure writes on the normal pass anyway."""
+    spaced_deferred: tuple[str, ...] = ()
+    """Kernel-proven closures held back to a LATER tick by the same cap: the release is spaced, so
+    a genuine mass death still departs over ticks instead of all at one instant."""
 
     @property
     def refusal_needed(self) -> bool:
@@ -336,6 +406,13 @@ def assess_sweep(
     sweep is refused in full at ``>= threshold`` (R4). A threshold below 2 disables only the count
     guard -- the per-row hold still applies, because an incomparable comparison is a fact about the
     values, not a policy setting.
+
+    The count is the WITNESS leg only. A closure whose pid the process table proves unoccupied
+    (:attr:`SweepClosure.kernel_absent`) cannot be forged by a broken witness, so it is never
+    counted -- and because a refusal must not freeze the very rows it counted, it is released
+    spaced at ``max(0, threshold - 1)`` per tick (:attr:`SweepAssessment.releasable`), the same
+    bound the operator's own override would allow. The remainder is
+    :attr:`SweepAssessment.spaced_deferred`.
     """
     effective = mass_crash_threshold() if threshold is None else int(threshold)
     ended_at = int(time.time() if now is None else now)
@@ -344,6 +421,7 @@ def assess_sweep(
     held: list[str] = []
     pairs: list[str] = []
     counted: list[str] = []
+    kernel_absent: list[SweepClosure] = []
     for closure in closures:
         if closure.incomparable_with(shape):
             held.append(closure.task_id)
@@ -351,10 +429,29 @@ def assess_sweep(
             if pair not in pairs:
                 pairs.append(pair)
             continue
+        if closure.kernel_absent:
+            # Not counted: the kernel decided this, and no witness comparison was consulted.
+            kernel_absent.append(closure)
+            continue
         if closure.is_unexplained_death:
             counted.append(closure.task_id)
 
     abort = bool(effective >= 2 and len(counted) >= effective)
+    # ``threshold < 2`` is the operator's "let it all through": these closures write on the normal
+    # pass, so there is no spaced subset to name -- not a cap, and not a deferral either, or the
+    # caller's deferral skip would hold rows the disabled guard is supposed to release.
+    if effective >= 2:
+        cap = max(0, effective - 1)
+        ordered = sorted(
+            kernel_absent,
+            # A row with no expiry has no urgency fact to sort on: it goes last, deterministically.
+            key=lambda c: (0 if c.claim_expires is not None else 1, c.claim_expires or 0, c.task_id),
+        )
+        releasable = tuple(c.task_id for c in ordered[:cap])
+        deferred = tuple(c.task_id for c in ordered[cap:])
+    else:
+        releasable = ()
+        deferred = ()
     return SweepAssessment(
         verdict=MassCrashVerdict(
             abort=abort,
@@ -366,6 +463,8 @@ def assess_sweep(
         ),
         held=tuple(held),
         held_shapes=tuple(pairs),
+        releasable=releasable,
+        spaced_deferred=deferred,
     )
 
 
@@ -378,11 +477,30 @@ def refusal_lines(assessment: SweepAssessment) -> list[str]:
             f"{MASS_CRASH_SIGNATURE_PREFIX} REFUSING this reclaim sweep: {verdict.count} runs would "
             f"close `crashed` in one tick (threshold {verdict.threshold}, ended_at {verdict.ended_at})."
         )
-        lines.append(
-            "A sweep this size is a host-systemic signature, not N card failures -- a broken liveness "
-            "witness, not N broken cards. NOTHING was written: no run ended, no claim released, no "
-            "failure counted. Cards taken: " + (", ".join(verdict.task_ids) or "(none)") + "."
-        )
+        if assessment.releasable:
+            # The refusal is NOT empty-handed any more: the kernel-proven subset is booked, and the
+            # text has to say so or the card lies about the board it just changed.
+            lines.append(
+                "A sweep this size is a host-systemic signature, not N card failures -- a broken "
+                "liveness witness, not N broken cards. The WITNESS leg was NOT written: those runs "
+                "keep `running` and their workers keep their claims, no failure counted. The "
+                "kernel's own process table proves these pids unoccupied (ESRCH or a zombie; no "
+                "witness was consulted), so they are released spaced rather than frozen -- "
+                "released " + _bullets(assessment.releasable) + "."
+            )
+            if assessment.spaced_deferred:
+                lines.append(
+                    "Deferred to a later tick by the same bound (at most "
+                    f"{max(0, verdict.threshold - 1)} kernel-proven row(s) per tick): "
+                    + _bullets(assessment.spaced_deferred) + "."
+                )
+        else:
+            lines.append(
+                "A sweep this size is a host-systemic signature, not N card failures -- a broken "
+                "liveness witness, not N broken cards. NOTHING was written: no run ended, no claim "
+                "released, no failure counted. Cards taken: "
+                + (", ".join(verdict.task_ids) or "(none)") + "."
+            )
     if assessment.held:
         lines.append(
             f"{MASS_CRASH_SIGNATURE_PREFIX} HOLDING {len(assessment.held)} row(s) whose identity "
@@ -427,15 +545,32 @@ def refusal_body(assessment: SweepAssessment, *, board: Optional[str] = None, tr
         f"- tree: `{resolved_tree}`",
         "",
         f"- cards taken ({len(verdict.task_ids)}): {_bullets(verdict.task_ids)}",
+        f"- kernel-proven releases BOOKED this tick ({len(assessment.releasable)}): "
+        + _bullets(assessment.releasable),
+        f"- kernel-proven releases deferred to a later tick ({len(assessment.spaced_deferred)}): "
+        + _bullets(assessment.spaced_deferred),
         f"- rows held on an incomparable identity shape ({len(assessment.held)}): "
         + _bullets(assessment.held),
         f"- shape pairs held (`<read->write>`): {_bullets(assessment.held_shapes)}",
         "",
         "## What was NOT done",
         "",
-        "No run was ended, no claim released, no failure counted, no circuit breaker tripped. The",
-        "cards keep `running` and their workers keep their claims. A refusal is loud and reversible;",
-        "a silent board mutation is not.",
+        *(
+            [
+                f"No WITNESS-leg run was ended, no witness-leg claim released, no failure counted, no",
+                f"circuit breaker tripped: the {len(verdict.task_ids)} row(s) the valve took keep `running`",
+                f"with their workers' claims. The {len(assessment.releasable)} kernel-proven row(s) named",
+                "above WERE booked -- claim released, run ended, attempt recorded, retry status applied --",
+                "because the kernel's own process table proved those pids unoccupied and no witness was",
+                "consulted. A refusal is loud and reversible; a silent board mutation is not.",
+            ]
+            if assessment.releasable
+            else [
+                "No run was ended, no claim released, no failure counted, no circuit breaker tripped. The",
+                "cards keep `running` and their workers keep their claims. A refusal is loud and reversible;",
+                "a silent board mutation is not.",
+            ]
+        ),
         "",
         "## Operator move",
         "",
@@ -753,6 +888,8 @@ def alert_sweep_guard(
             "threshold": verdict.threshold,
             "ended_at": verdict.ended_at,
             "task_ids": list(verdict.task_ids),
+            "releasable": list(assessment.releasable),
+            "spaced_deferred": list(assessment.spaced_deferred),
             "held": list(assessment.held),
             "held_shapes": list(assessment.held_shapes),
         },
@@ -815,10 +952,11 @@ def _psutil_available() -> bool:
 
 
 def _interpreter_tag(version: Optional[str] = None) -> str:
-    """``major.minor`` -- the part of an interpreter change that can move the identity shape.
+    """``major.minor`` -- recorded as EVIDENCE, never compared (see :func:`compare_generation`).
 
-    Patch releases are recorded but not compared: a routine patch bump must not page a lane, while a
-    3.11 -> 3.14 move (psutil present -> absent, ``'|<epoch-cs>'`` -> ``'unverified'``) must.
+    A patch bump and a minor move both stay out of the divergence reasons: what alerts is a change
+    in the identity shape actually WRITTEN (a lost psutil, a lost witness symbol, an incomparable
+    field structure). The tag names the process that produced the stamp when a human reads the card.
     """
     raw = version or platform.python_version()
     parts = str(raw).split(".")
@@ -852,18 +990,26 @@ def generation_stamp(
 def compare_generation(recorded: Optional[dict], current: dict) -> list[str]:
     """Divergence reasons, in a deterministic order. Empty means the generation is unchanged.
 
-    Direction matters: an interpreter MINOR change, a shape change, a lost psutil, and a LOST witness
-    symbol all alert. A GAINED witness symbol does not -- that is the R1-R3 fix landing.
+    The comparison is STRUCTURAL. The shape reason fires only when the two fingerprints are not
+    comparable (see :func:`shapes_comparable`) -- never when their tokens merely differ, because a
+    token differing is not a different shape (``boot-witness/3`` and ``composed/3`` are the same
+    three fields under two probes). A lost psutil and a LOST witness symbol alert; a GAINED witness
+    symbol does not -- that is the R1-R3 fix landing.
+
+    ``interpreter`` / ``interpreter_full`` are RECORDED and shown in any card body as EVIDENCE, but
+    they are never a divergence reason. Measured 2026-11-07: the launchd entry interpreter is a
+    supported entry point that self-relaunches into the pinned tool python and writes an IDENTICAL
+    shape (same family, same fields, same reference, same psutil, 4/4 witness symbols). Alerting on
+    the process that ticked was a false positive: comparability is a property of the WRITE SHAPE,
+    not of the interpreter's version tag.
     """
     if not recorded:
         return []
     reasons: list[str] = []
-    if recorded.get("shape") != current.get("shape"):
-        reasons.append(f"identity-shape-changed:{recorded.get('shape')}->{current.get('shape')}")
-    if recorded.get("interpreter") != current.get("interpreter"):
-        reasons.append(
-            f"interpreter-changed:{recorded.get('interpreter')}->{current.get('interpreter')}"
-        )
+    recorded_shape = str(recorded.get("shape") or IDENTITY_SHAPE_NONE)
+    current_shape = str(current.get("shape") or IDENTITY_SHAPE_NONE)
+    if not shapes_comparable(recorded_shape, current_shape):
+        reasons.append(f"identity-shape-changed:{recorded_shape}->{current_shape}")
     if recorded.get("psutil") and not current.get("psutil"):
         reasons.append("psutil-lost")
     lost = sorted(set(recorded.get("witness_symbols") or []) - set(current.get("witness_symbols") or []))
@@ -950,7 +1096,15 @@ def check_deployed_generation(
 
 
 def divergence_body(tick: GenerationTick, *, board: Optional[str] = None, tree: Any = None) -> str:
-    """The acting card's body for a generation divergence: both generations, side by side."""
+    """The acting card's body for a generation divergence: both generations, side by side.
+
+    The ``sample`` row is marked NOT COMPARED on purpose. Its last field is the process's own
+    boot-relative start time, which differs by construction between any two processes, so a
+    side-by-side of the raw values reads as a difference that is not one. What IS compared is the
+    STRUCTURE (family, field count) and the substrate (psutil, witness symbols); a foreign tick of
+    the same tree under a different interpreter that yields the same shape is not a deployment
+    change, and it never reaches this card.
+    """
     recorded = tick.reference or {}
     current = tick.stamp
     resolved_tree = tree if tree is not None else dispatching_tree()
@@ -972,10 +1126,17 @@ def divergence_body(tick: GenerationTick, *, board: Optional[str] = None, tree: 
         "| field | recorded | current |",
         "| --- | --- | --- |",
     ]
-    for key in ("shape", "interpreter", "interpreter_full", "psutil", "witness_symbols", "sample", "tree"):
+    for key in ("shape", "interpreter", "interpreter_full", "psutil", "witness_symbols", "tree"):
         lines.append(f"| {key} | `{recorded.get(key)}` | `{current.get(key)}` |")
+    # Evidence, NOT a comparison: the sample's last field is the process's own boot-relative
+    # start, so two live processes always differ there by construction.
+    lines.append(
+        f"| sample (not compared) | `{recorded.get('sample')}` | `{current.get('sample')}` |"
+    )
     lines += [
         "",
+        "- `interpreter` / `interpreter_full` are EVIDENCE, never a divergence reason: this host's",
+        "  supported entry interpreter relaunches into the pinned one and writes the same shape.",
         f"- recorded_at: {recorded.get('recorded_at')}",
         f"- observed_at: {current.get('recorded_at')}",
         "",
