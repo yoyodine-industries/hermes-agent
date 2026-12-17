@@ -173,7 +173,7 @@ class TestCallbackSubprocess:
             seen.append((tool_name, reason, kwargs.get("rule_key")))
             return {"approved": False, "message": "denied by human"}
 
-        monkeypatch.setattr("tools.approval.request_tool_approval", _gate)
+        monkeypatch.setattr("approval.gate.request_tool_approval", _gate)
         assert plugins.resolve_pre_tool_block("terminal", {"command": "rm"}) == "denied by human"
         assert seen == [("terminal", "risky", "terminal:rm")]
 
@@ -847,7 +847,7 @@ class TestProbeDeclaration:
     def test_the_marker_survives_the_multiplex_secret_scrub(self, monkeypatch):
         """The scrub is the silent-false-green path: it rebuilds the child env, so a marker applied
         before it would vanish exactly when profiles are multiplexed."""
-        from tools.environments import local as local_env
+        from terminal_backends import local as local_env
 
         # The child-env factory probes the install tree for a hermes shim; that probe touches the real
         # home, which the suite's home_io_guard refuses. PATH construction is not this test's subject.
@@ -856,7 +856,7 @@ class TestProbeDeclaration:
         assert env[shell_hooks.PROBE_ENV_VAR] == "1"
 
     def test_the_marker_reaches_the_child_under_multiplexing(self, tmp_path, monkeypatch):
-        from tools.environments import local as local_env
+        from terminal_backends import local as local_env
 
         monkeypatch.setattr(local_env, "_HERMES_BIN_DIR", None)  # see the scrub test above
         monkeypatch.setattr("agent.secret_scope.is_multiplex_active", lambda: True)

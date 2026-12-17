@@ -125,9 +125,12 @@ async def test_update_prompt_answers_only_its_opener(surface, sender, tmp_path, 
 
     if surface == "typed":
         typed = MessageEvent(text="yes", source=_source(sender))
-        with patch("agent.estop.paused_reply", return_value="PAUSED"):  # `hermes pause` is on
+        # `hermes pause` is on: an engaged legacy hold makes the gate refuse a new turn.
+        (tmp_path / "ESTOP").write_text('{"reason": "paused"}', encoding="utf-8")
+        with patch("agent.estop.paused_reply", return_value="PAUSED"):
             # Only the opener's reply is the prompt's answer; anyone else's is a new turn, still paused.
             assert (runner._hm_estop_gate(typed, typed.source, False) is None) is (sender == "alice")
+        (tmp_path / "ESTOP").unlink()
         reply = runner._hm_update_prompt_reply(typed, key)
         assert (reply is not None) is (sender == "alice")
     else:
@@ -173,7 +176,7 @@ def test_clarify_with_an_empty_authority_answers_to_anyone():
     """A clarify registered with ``authority={}`` records no restriction, so any admitted sender's
     reply answers it (a plugin's rewritten voice-note reply relies on this)."""
     from gateway.approval_actor import clarify_refusal
-    from tools import clarify_gateway
+    from approval import clarify_gateway
 
     clarify_gateway.register("cl-open", "agent:main:telegram:dm:1", "Which one?", None, authority={})
     try:
