@@ -20,6 +20,7 @@ from xml.parsers.expat import ExpatError
 
 from gateway.runtime_contract import RuntimeState
 from hermes_cli._subprocess_compat import windows_hide_flags
+from hermes_platform.resolver import system_tool
 
 
 class RuntimeStartError(RuntimeError):
@@ -73,8 +74,10 @@ class ExistingService:
     running: bool = False
 
 
-def _run(argv: list[str] | tuple[str, ...], deadline: float, *, encoding: str | None = "utf-8"):
-    return subprocess.run(argv, stdin=subprocess.DEVNULL, capture_output=True,
+def _run(argv: list[str] | tuple[str, ...], deadline: float, *, encoding: str | None = "utf-8",
+         executable: str | None = None):
+    # *executable*: the program to start, so argv[0] (and the failure detail) keeps the name users know.
+    return subprocess.run(argv, executable=executable, stdin=subprocess.DEVNULL, capture_output=True,
                           text=encoding is not None, encoding=encoding, errors="strict" if encoding else None,
                           creationflags=windows_hide_flags(), timeout=remaining(deadline), check=False)
 
@@ -104,6 +107,18 @@ def _exists(path: Path) -> bool:
         return True
     except FileNotFoundError:
         return False
+
+
+#: launchctl's own answers for one ``print``: loaded here, not loaded in this domain, and this
+#: domain cannot own the label at all. The last is what a LaunchDaemon probed as a per-user agent
+#: returns on every call, so it is never terminal.
+_LAUNCHD_LOADED = 0
+_LAUNCHD_NOT_LOADED = 113
+_LAUNCHD_DOMAIN_CANNOT_OWN = 125
+
+#: Where LaunchDaemon definitions live. Module-level so a test can point it at a fixture: the
+#: domain a label can be loaded in follows from the definition's own directory.
+_LAUNCHD_DAEMON_DIR = Path("/Library/LaunchDaemons")
 
 
 def _systemd(home: Path, deadline: float) -> ExistingService | None:
@@ -202,22 +217,27 @@ def _s6(home: Path, deadline: float) -> ExistingService | None:
     return ExistingService("s6", (service_name,), manager.is_running(service_name))
 
 
-# ``launchctl print`` exit codes that mean "the job is NOT loaded in the domain I asked": 3 and 113
-# are launchctl's absent-service codes, and 125 ("Domain does not support specified action") means
-# the domain itself cannot be addressed from this process at all — e.g. an Aqua ``gui/<uid>`` probed
-# from a LaunchDaemon's context on macOS 26+. None of the three says anything about the service
-# manager, so each one SKIPS to the next domain: reading 125 as fatal turned "I cannot ask this
-# domain" into "the gateway is gone" and starved every worker on a healthy host (t_484ee879).
-_LAUNCHD_NOT_LOADED_CODES = frozenset({3, 113, 125})
+def _launchd_domains(label: str, agent_plist: Path) -> list[tuple[str, Path | None]]:
+    """The domains that can own *label*, in the order its own definitions say to ask.
 
-
-def _launchd_domains(uid: int) -> tuple[str, ...]:
-    """Every domain a Hermes gateway job can be loaded into, in probe order (``windows-footgun: ok``
-    — native launchd only): ``gui/<uid>`` (Aqua LaunchAgent), ``user/<uid>`` (Background/SSH
-    LaunchAgent), then ``system`` (a LaunchDaemon, including one whose ``UserName`` is a non-root
-    user). Mirrors ``gateway.restart._launchd_probe_domains``: a probe that only asks the two
-    per-user domains cannot see that daemon at all, and a host that installs one gets no answer."""
-    return (f"gui/{uid}", f"user/{uid}", "system")
+    A LaunchDaemon definition (``/Library/LaunchDaemons/<label>.plist``) can only be loaded in
+    ``system/``; a LaunchAgent definition lives in ``gui/<uid>`` then ``user/<uid>``. Asking a
+    domain the label cannot live in is not an error — ``launchctl print`` answers 125 there — but
+    it used to be terminal, so on a LaunchDaemon host every client's probe failed on the first
+    ``gui/`` call. With no definition on disk all three are still asked (a job can be loaded from
+    a file since removed): an unprobed domain could hold the loaded owner a start would duplicate.
+    """
+    daemon_plist = _LAUNCHD_DAEMON_DIR / f"{label}.plist"
+    domains: list[tuple[str, Path | None]] = []
+    if _exists(daemon_plist):
+        domains.append(("system", daemon_plist))
+    if _exists(agent_plist):
+        domains.append((f"gui/{os.getuid()}", agent_plist))  # windows-footgun: ok — native launchd only
+        domains.append((f"user/{os.getuid()}", agent_plist))  # windows-footgun: ok — native launchd only
+    if domains:
+        return domains
+    return [(f"gui/{os.getuid()}", None), (f"user/{os.getuid()}", None),  # windows-footgun: ok — native launchd only
+            ("system", None)]
 
 
 def _launchd_listed_job(output: str, label: str) -> tuple[int | None, list[str]] | None:
@@ -252,32 +272,32 @@ def _launchd(home: Path, deadline: float) -> ExistingService | None:
     label = f"ai.hermes.gateway{'-' + suffix if suffix else ''}"
     account = pwd.getpwuid(os.getuid())  # windows-footgun: ok — native launchd only
     account_home = Path(account.pw_dir)
-    plist = account_home / "Library/LaunchAgents" / f"{label}.plist"
+    agent_plist = account_home / "Library/LaunchAgents" / f"{label}.plist"
     from hermes_cli.gateway_runtime_service_identity import (
         verify_gateway_argv, verify_launchd_loaded, verify_launchd_plist, read_definition)
-    installed = _exists(plist)
-    domains = _launchd_domains(os.getuid())
-    found = []
-    loaded = []
+    domains = _launchd_domains(label, agent_plist)
+    loaded: list[tuple[str, str]] = []  # (domain, launchctl output)
     unaddressable = 0
-    for domain in domains:
+    for domain, _definition in domains:
         result = _run(["launchctl", "print", f"{domain}/{label}"], deadline)
-        if result.returncode == 0:
-            loaded.append(result.stdout)
-            found.append(ExistingService("launchd", ("launchctl", "kickstart", f"{domain}/{label}"),
-                                         "state = running" in result.stdout))
+        if result.returncode == _LAUNCHD_LOADED:
+            loaded.append((domain, result.stdout))
             continue
-        if result.returncode in _LAUNCHD_NOT_LOADED_CODES:
-            unaddressable += result.returncode == 125
+        if result.returncode in {_LAUNCHD_NOT_LOADED, _LAUNCHD_DOMAIN_CANNOT_OWN}:
+            # Not loaded here, or this domain cannot own the label: ask the next domain. 125 is
+            # "I cannot ask this domain", never "the service is gone".
+            unaddressable += result.returncode == _LAUNCHD_DOMAIN_CANNOT_OWN
             continue
-        # Any other failure keeps its uncertainty: launchctl could not answer for a reason that
-        # says nothing about the job.
+        # Any other code is the control interface not answering; the caller retries it.
         raise RuntimeStartError("service_manager_unavailable")
-    if len(found) > 1:
+    if len(loaded) > 1:
+        # Two domains own the label: never choose one.
         raise RuntimeStartError("service_scope_conflict", "conflict")
-    if found:
-        _verify_binding(verify_launchd_loaded, loaded[0], home, uid=os.getuid(), username=account.pw_name)  # windows-footgun: ok — native launchd only
-        return found[0]
+    if loaded:
+        domain, output = loaded[0]
+        _verify_binding(verify_launchd_loaded, output, home, uid=os.getuid(), username=account.pw_name)  # windows-footgun: ok — native launchd only
+        return ExistingService("launchd", ("launchctl", "kickstart", f"{domain}/{label}"),
+                               "state = running" in output)
     # No domain that answered is running the job. Before concluding it is absent, ask the listing
     # that is NOT domain-explicit: it reaches a job loaded in a domain ``print`` cannot address.
     listed = _run(["launchctl", "list", label], deadline)
@@ -288,23 +308,26 @@ def _launchd(home: Path, deadline: float) -> ExistingService | None:
         # is refused, never adopted.
         _verify_binding(verify_gateway_argv, argv, home)
         if pid is not None and _pid_alive(pid):
-            return ExistingService("launchd", ("launchctl", "kickstart", f"{domains[0]}/{label}"), True)
+            return ExistingService("launchd", ("launchctl", "kickstart", f"{domains[0][0]}/{label}"), True)
         # Loaded but not running, and no answering domain could start it. Saying "the manager is
         # unavailable" here would report a healthy launchd as dead; bootstrapping a second owner
         # beside a job we can see but not address would be worse.
         raise RuntimeStartError("service_manager_unaddressable", detail=(
             f"{label} is loaded in launchd (pid {pid if pid is not None else 'none'}) but no domain "
-            f"answered `launchctl print` ({', '.join(domains)}), so it cannot be started from here"))
-    if installed:
-        definition = _verify_binding(plistlib.loads, read_definition(plist))
+            f"answered `launchctl print` ({', '.join(d for d, _ in domains)}), so it cannot be started from here"))
+    definition_path = next((path for _domain, path in domains if path is not None), None)
+    if definition_path is not None:
+        domain = next(d for d, path in domains if path == definition_path)
+        definition = _verify_binding(plistlib.loads, read_definition(definition_path))
         _verify_binding(verify_launchd_plist, definition, label, home)
-        # Load ONLY the existing file, never bootout/rewrite or kickstart -k.
-        return ExistingService("launchd", ("launchctl", "bootstrap", domains[0], str(plist)))
+        # Load ONLY the existing file, never bootout/rewrite or kickstart -k, and load it into
+        # the domain its own definition names.
+        return ExistingService("launchd", ("launchctl", "bootstrap", domain, str(definition_path)))
     if unaddressable == len(domains):
         # Not one domain could be asked: that is not "no service", and the caller must not read it
         # as a dead gateway (nor spawn an owner beside one it cannot see).
         raise RuntimeStartError("service_manager_unaddressable", detail=(
-            f"no launchd domain answered `launchctl print` ({', '.join(domains)}): launchctl cannot "
+            f"no launchd domain answered `launchctl print` ({', '.join(d for d, _ in domains)}): launchctl cannot "
             "address the service manager from this context"))
     return None
 
@@ -332,10 +355,10 @@ def _windows(home: Path, deadline: float) -> ExistingService | None:
     # Before the task runs it, and for the next logon: a Store update deletes the launcher's interpreter.
     refresh_dead_launcher(home, name)
 
-    def query(refusal: str, *argv: str) -> str:
+    def query(refusal: str, *argv: str, executable: str | None = None) -> str:
         # schtasks/whoami write the console code page, and /XML declares UTF-16 over those bytes:
         # decode like the drift check does (#116193) instead of the locale codec or raw bytes (#139083).
-        result = _run(list(argv), deadline, encoding=None)
+        result = _run(list(argv), deadline, encoding=None, executable=executable)
         if result.returncode:
             output = _decode_schtasks_output(result.stderr or result.stdout or b"")
             raise RuntimeStartError(refusal, detail=_child_failure(argv, result.returncode, output))
@@ -345,15 +368,24 @@ def _windows(home: Path, deadline: float) -> ExistingService | None:
     # Orphaned TaskCache entries print localized one-field diagnostics among the rows (#142140). Only a
     # well-formed row can name our task, so skipping the rest can only fall through to the unmanaged path.
     if any(len(row) == 3 and row[0].lstrip("\\") == name for row in rows):
-        from hermes_cli.gateway_runtime_service_identity import verify_windows_task
+        from hermes_cli.gateway_runtime_service_identity import LogonOnlyTask, verify_windows_task
         unverified = "service_identity_unverified"
         definition = query(unverified, "schtasks.exe", "/Query", "/TN", name, "/XML")
-        accounts = list(csv.reader(io.StringIO(query(unverified, "whoami.exe", "/USER", "/FO", "CSV", "/NH"))))
+        # By path: Git for Windows' GNU whoami (rejects /USER) can come first by bare name (#157356).
+        accounts = list(csv.reader(io.StringIO(query(unverified, "whoami.exe", "/USER", "/FO", "CSV", "/NH",
+                                                     executable=system_tool("whoami.exe")))))
         if len(accounts) != 1 or len(accounts[0]) != 2:
             raise RuntimeStartError("service_identity_unverified", detail=(
                 f"whoami.exe /USER printed {len(accounts)} row(s) of {[len(row) for row in accounts]} field(s), "
                 "expected one account and SID"))
-        _verify_binding(verify_windows_task, definition, home, *accounts[0])
+        try:
+            _verify_binding(verify_windows_task, definition, home, *accounts[0], task_name=name)
+        except LogonOnlyTask:
+            # The registration installers made before the wscript launcher still runs this home's .cmd
+            # wrapper, with a logon trigger and no restart policy. Running it would open a console
+            # window, so it is left for the next logon like a Startup-folder entry (below). Re-registering
+            # it is `hermes gateway start` / `install`, never client startup.
+            return None
         return ExistingService("windows", ("schtasks.exe", "/Run", "/TN", name))
     # A Startup-folder entry (the fallback when Scheduled Task install was declined/blocked) is login
     # persistence only, with no start verb or identity to verify. Starting a stopped owner is the
@@ -370,6 +402,12 @@ def _no_supervisor(home: Path, deadline: float) -> None:
     systemd probe, which finds no unit and lands on the same unmanaged start."""
 
 
+#: Backoff between attempts at one supervisor probe whose control interface did not answer.
+#: Three retries (four probes) inside the caller's deadline: a launchctl/systemd/schtasks
+#: hiccup must not read as "the owner is absent" and must not read as terminal either.
+_SUPERVISOR_RETRY_BACKOFF_S = (1.0, 2.0, 4.0)
+
+
 def discover_existing_gateway_service(home: Path, *, deadline: float) -> ExistingService | None:
     from hermes_cli.service_manager import _s6_running
 
@@ -377,12 +415,29 @@ def discover_existing_gateway_service(home: Path, *, deadline: float) -> Existin
                                          "android": _no_supervisor}.get(sys.platform)
     if backend is None:
         raise RuntimeStartError("unsupported_supervisor_platform")
-    try:
-        return backend(home, deadline)
-    except subprocess.TimeoutExpired:
-        raise TimeoutError from None
-    except (OSError, ValueError) as exc:
-        raise RuntimeStartError("service_manager_unavailable") from exc
+    attempt = 0
+    while True:
+        try:
+            return backend(home, deadline)
+        except subprocess.TimeoutExpired:
+            raise TimeoutError from None
+        except (OSError, ValueError) as exc:
+            # The control interface could not be spoken to at all.
+            refusal = RuntimeStartError("service_manager_unavailable")
+            refusal.__cause__ = exc
+        except RuntimeStartError as exc:
+            if exc.reason != "service_manager_unavailable":
+                raise
+            refusal = exc
+        if attempt >= len(_SUPERVISOR_RETRY_BACKOFF_S):
+            raise refusal
+        budget = deadline - time.monotonic()
+        if budget <= 0:
+            # The caller's deadline is spent. Answer with the refusal already in hand rather
+            # than turning a supervisor that did not answer into a timeout it never raised.
+            raise refusal
+        time.sleep(min(_SUPERVISOR_RETRY_BACKOFF_S[attempt], budget))
+        attempt += 1
 
 
 def start_existing_gateway_service(service: ExistingService, *, deadline: float) -> None:

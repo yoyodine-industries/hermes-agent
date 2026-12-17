@@ -210,11 +210,25 @@ dropped silently. The mechanics, in the order the due scan applies them
    diagnostic, never resurrected.
 6. **Paused / disabled / terminal jobs never fire**; the due scan drops them
    before any of the above, and pause/resume clears any pending slot. A
-   recurring occurrence that came due *while paused* is not lost, though:
-   `resume_job` keeps a past stored `next_run_at` as the due instant instead of
-   re-anchoring from now (and logs that it did), so the first tick after
-   resume applies rules 3–5 to it — one late/catch-up run, or a logged skip.
-   One-shots and future instants recompute from now on resume.
+   `resume_job` **re-derives** `next_run_at` from the job's own cron/interval
+   expression in the same operation and never re-arms the instant it carried,
+   so a job resumed after a long pause schedules to the NEXT occurrence rather
+   than firing at the resume minute (re-arming made the departure prove the
+   operator's hand and not the schedule). Every resume appends the
+   `carried → derived` pair to `cron/cron_resumes.jsonl`; a carried instant more
+   than one cadence interval behind the resume raises a named finding on the
+   first tick after it (`cron/cron_resume_stale.jsonl`, once per resume) instead
+   of correcting silently. One-shots recompute from `run_at` and refuse past
+   their grace window.
+   Every `cron_resumes.jsonl` row names the **`door`** that resumed (`cli`,
+   `tool`, `gateway`, `receipt` for a verified-receipt lift) and carries
+   `measured` + `reason`: `cadence_seconds: null, measured: false,
+   reason: "cadence_unknown"` is a lateness that could NOT be scaled (croniter
+   missing) and is never written as `stale: false`, which would read as measured
+   fresh. The stale finding's de-dup key is the persisted `reported_at` stamp on
+   the record, set only after its row lands, so a gateway restart does not
+   re-warn a resume already reported and a failed write is retried rather than
+   consumed. The file keeps its newest half past 5,000 rows.
 
 The same store fields drive every topology: a standalone `hermes -p X gateway
 run` and a profile served by the host gateway (`_start_multiplex` ticks each
@@ -304,7 +318,18 @@ create/update a cron job
     one-shot
 ```
 
-Config (all non-secret; on hosted agents Nous sets these at provision time):
+On hosted instances that callback lands on the dashboard, which hands it to the
+gateway over the gateway's local control socket (`cron-fire` verb,
+`gateway/cron_fire.py`), so scheduled jobs keep firing with the API server
+channel switched off. The verb admits fires only for the scheduler the gateway
+actually started (on a multi-profile host that is the built-in ticker, which
+takes no external fire), delivers a secondary profile's fire through that
+profile's own bot, and counts each fire as running work from admission to the
+end of its run, so a shutdown drain waits for a fire that is still being
+claimed.
+
+Config (all non-secret; on hosted agents Nous sets these at provision time, in the root
+Hermes home's `config.yaml`, and every profile reads the `cron.chronos.*` keys from there):
 
 | key | meaning |
 |---|---|
@@ -415,7 +440,7 @@ Most platforms also accept an optional thread/topic as a third segment: `platfor
 | DingTalk | `dingtalk` or `dingtalk:<chat_id>` | Bare name delivers to DingTalk |
 | WeCom | `wecom` or `wecom:<chat_id>` | Bare name delivers to WeCom |
 | BlueBubbles | `bluebubbles` or `bluebubbles:<chat_guid>` | Bare name delivers to iMessage via BlueBubbles |
-| QQ Bot | `qqbot` or `qqbot:<chat_id>` | Bare name delivers to QQ (Tencent) via Official API v2 |
+| QQ Bot (plugin) | `qqbot` or `qqbot:<chat_id>` | Bare name delivers to `QQBOT_HOME_CHANNEL`; from the official `qqbot` plugin (installed by default) |
 | Bot Chat | `bot-chat` or `bot-chat:<profile>` | Inject into a local profile's canonical Bot Chat (the bot responds) |
 
 Platforms in the first group have explicit, validated target syntax — named channels (`#channel`), topics/threads, room/user IDs, group IDs, or phone numbers. The remaining platforms accept the generic `platform:<chat_id>` form (the value after the colon is used verbatim as the destination ID); a bare platform name always delivers to the home channel.
@@ -431,6 +456,8 @@ For **Telegram topics**, use `telegram:<chat_id>:<thread_id>` (e.g., `telegram:-
 By default (`cron.wrap_response: true`), cron deliveries are wrapped with:
 - A header identifying the cron job name and task
 - A footer noting the agent cannot see the delivered message in conversation
+
+`_should_wrap_cron_response(job, user_cfg)` in `cron/scheduler_delivery.py` makes the decision: a bool `wrap_response` stored on the job overrides the global setting, and `None` (the default) inherits it. `normalize_wrap_response` in `cron/jobs_tristate.py` only ever stores true, false or None.
 
 The `[SILENT]` prefix in a cron response suppresses delivery entirely — useful for jobs that only need to write to files or perform side effects.
 
