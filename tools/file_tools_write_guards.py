@@ -13,6 +13,7 @@ whole-file overwrite of content this task never saw or that changed since.
 import fnmatch
 import logging
 import os
+import unicodedata
 from pathlib import Path
 from typing import Any
 
@@ -25,7 +26,7 @@ from tools.binary_extensions import (
     is_pdf_path,
     is_sqlite_sidecar,
 )
-from tools.file_tools_paths import (
+from terminal_backends.workspace_paths import (
     _expand_tilde, _resolve_path_for_task, _ssh_path_escapes_home, _terminal_env_type_for_task)
 from tools.file_tools_read_tracking import _has_full_write_baseline, _is_own_blind_patch, _read_mtime_drifted
 import itertools
@@ -105,7 +106,7 @@ def _writes_host_filesystem(task_id: str) -> bool:
     """Whether this task's writes land on THIS host's disk: only then may a guard stat the target.
     A hosted path names the tenant's sandbox and an SSH/container path the backend's filesystem;
     probing the same string here would judge an unrelated host file."""
-    from tools.environments.sandbox_scope import hosted_scope
+    from terminal_backends.hosted_scope import hosted_scope
     return hosted_scope() is None and _terminal_env_type_for_task(task_id) == "local"
 
 
@@ -153,7 +154,7 @@ def _check_sensitive_path(filepath: str, task_id: str = "default") -> str | None
             "Edit ~/.hermes/config.yaml directly or use 'hermes config' instead.")
     # A hosted path names the tenant's sandbox, and its skills are not this host's: resolving it
     # against this profile's locked skills would stat host paths and name host skills.
-    from tools.hosted_tool_policy import host_feature_enabled
+    from tools.context import host_feature_enabled
     if not host_feature_enabled("skills"):
         return None
     from tools.skill_lock import path_refusal
@@ -202,7 +203,8 @@ def _check_consent_surface(paths: list[str], task_id: str = "default",
 
 # ── Protected agent-instruction files (always-ask approval gate) ─────────
 # Files that steer FUTURE agent behavior are a prompt-injection persistence
-# vector (AGENTS.md / CLAUDE.md / SOUL.md / .cursorrules / project .hermes tree).
+# vector (AGENTS.md / CLAUDE.md / SOUL.md / .cursorrules / .hermes.md / project
+# .hermes tree).
 # Writes ALWAYS require human approval — even under --yolo — and fail closed
 # without a human channel. Basenames match in ANY directory, case-insensitively.
 # Ported from: RooCodeInc/Roo-Code RooProtectedController (Apache-2.0). Companion: the terminal-tool vector
@@ -213,7 +215,27 @@ def _check_consent_surface(paths: list[str], task_id: str = "default",
 # case-insensitive filesystems (macOS/Windows) cannot slip past; on case-sensitive filesystems most loaders
 # probe common case variants too, so the stricter behavior is kept uniform.
 _PROTECTED_INSTRUCTION_BASENAMES = frozenset({
-    "agents.md", "claude.md", "soul.md", ".cursorrules"})
+    "agents.md", "claude.md", "soul.md", ".cursorrules",
+    # Project-context type 1: ``agent/prompt_builder.py`` loads ``.hermes.md`` /
+    # ``HERMES.md`` as the FIRST project context file (``_find_hermes_md`` -- nearest
+    # match walking cwd up to the git root), and only ONE project context type loads,
+    # first found wins. That makes it SHADOW every ``AGENTS.md`` in the tree, so it is
+    # the highest-priority instruction file an injected agent could rewrite -- and it
+    # was the one such file with no gate at all.
+    ".hermes.md", "hermes.md"})
+
+#: The two project-context basenames above are the agent's PROJECT, not the agent's own
+#: store: a ``.hermes.md`` living inside the Hermes home must not start prompting for
+#: state-store writes. The home exemption therefore wins for this pair ONLY -- every
+#: other protected basename (SOUL.md / AGENTS.md / operator patterns) still gates inside
+#: the home (#92146).
+_PROJECT_CONTEXT_BASENAMES = frozenset({".hermes.md", "hermes.md"})
+
+
+def _name_key(name: str) -> str:
+    """``name`` as APFS compares it: NFC, then full Unicode case folding. ``.lower()`` keeps ``ſ`` and
+    ``ß``, which APFS folds to ``s``/``ss``, so ``AGENTſ.md`` opens ``AGENTS.md`` (CERT/CC VU#604762)."""
+    return unicodedata.normalize("NFC", unicodedata.normalize("NFC", name).casefold())
 
 
 def _protected_instruction_config() -> tuple[bool, list[str]]:
@@ -258,11 +280,12 @@ def _protected_instruction_reason(filepath: str, task_id: str = "default",
     protected file (#41351) nor a protected name that is itself a symlink escapes the gate. ``..`` traversal
     is neutralized by normpath/realpath before the basename compare.
 
-    ONE narrow exemption runs before the match: the Hermes home tree(s)
-    (``_hermes_exempt_homes`` — the agent's own store, which has its own config hard-block
-    and mirror guard). Project-local files have NO tree exemption, because the tree
-    exemption is the bypass ruling ``t_cd80bb5a`` D2 retired (see
-    ``_protected_instruction_config``).
+    ONE narrow exemption: the Hermes home tree(s) (``_hermes_exempt_homes`` -- the
+    agent's own store, which has its own config hard-block and mirror guard) is not
+    gated for the project-context pair (``.hermes.md``/``HERMES.md``) nor by the
+    ``.hermes`` component rule; every other basename still gates inside it. Project-local
+    files have NO tree exemption, because the tree exemption is the bypass ruling
+    ``t_cd80bb5a`` D2 retired (see ``_protected_instruction_config``).
 
     This is also the ONE match set of the consent surface's ``project-instruction-file``
     class: ``hermes_cli.consent_surface_doors.protected_write_target`` calls this function
@@ -274,7 +297,7 @@ def _protected_instruction_reason(filepath: str, task_id: str = "default",
     if not enabled:
         return None
 
-    from tools.environments.sandbox_scope import hosted_scope, sandbox_lexical_path
+    from terminal_backends.hosted_scope import hosted_scope, sandbox_lexical_path
     hosted = hosted_scope() is not None
     try:
         normalized = os.path.normpath(_expand_tilde(filepath, task_id))
@@ -289,24 +312,30 @@ def _protected_instruction_reason(filepath: str, task_id: str = "default",
     except (OSError, ValueError, RuntimeError):
         resolved = normalized if hosted else os.path.realpath(normalized)
 
-    # Basenames and operator patterns gate EVERYWHERE, the Hermes home included:
-    # the live SOUL.md / AGENTS.md and cron ``scripts/`` there steer the agent and
-    # no other file-tool guard covers them (#92146).
+    # The Hermes home exemption is computed FIRST because the project-context pair
+    # (``.hermes.md``/``HERMES.md``) is the one basename class it wins over -- see
+    # ``_PROJECT_CONTEXT_BASENAMES``. Every other basename and operator pattern gates
+    # in the home too: the live SOUL.md / AGENTS.md and cron ``scripts/`` there steer
+    # the agent and no other file-tool guard covers them (#92146).
+    in_home = any(resolved == real_home or resolved.startswith(real_home + os.sep)
+                  for real_home in _hermes_exempt_homes())
+
     for candidate in (normalized, resolved):
         base = os.path.basename(candidate)
-        base_lower = base.lower()
-        if any(fnmatch.fnmatch(base_lower, pattern.lower()) for pattern in extra_patterns):
-            return base
-        if base_lower in _PROTECTED_INSTRUCTION_BASENAMES:
+        # Folded keys only ADD matches: the lowercase pair stays, since a glob's ``?`` or ``[ß]`` matches the
+        # one-char ``ß`` but not its folded ``ss``.
+        keys = (base.lower(), _name_key(base))
+        if keys[1] in _PROTECTED_INSTRUCTION_BASENAMES or any(
+                fnmatch.fnmatch(key, norm(pattern)) for pattern in extra_patterns
+                for key, norm in zip(keys, (str.lower, _name_key))):
             return base
 
     # The ``.hermes`` component rule below targets PROJECT-LOCAL config, and the home
     # itself is usually named ``.hermes``; without this every state/cache/session write
     # there would prompt. ``_hermes_exempt_homes`` also covers the ROOT when the active
     # home is a named profile (#110630).
-    for real_home in _hermes_exempt_homes():
-        if resolved == real_home or resolved.startswith(real_home + os.sep):
-            return None
+    if in_home:
+        return None
 
     for candidate in (normalized, resolved):
         # Project-local .hermes config dirs (<repo>/.hermes/config.yaml) steer
@@ -344,10 +373,10 @@ def _request_protected_instruction_approval(reasons: list[str], task_id: str = "
     denied = blocked.format(why="was denied by the user.")
 
     try:
-        import tools.approval as _approval
-        from tools.approval_context import _fire_approval_hook, get_current_session_key
-        from tools.approval_gateway_wait import _await_gateway_decision
-        from tools.approval_prompt import prompt_dangerous_approval
+        import approval.gate as _approval
+        from approval.context import _fire_approval_hook, get_current_session_key
+        from approval.gateway_wait import _await_gateway_decision
+        from approval.prompt import prompt_dangerous_approval
     except Exception:
         return blocked.format(why=_APPROVAL_UNAVAILABLE)
 
@@ -384,11 +413,11 @@ def _request_protected_instruction_approval(reasons: list[str], task_id: str = "
             return blocked.format(why=_NO_HUMAN)
         # -q (every kanban worker), cron and unattended platforms can have a callback registered that nobody
         # answers: fail closed now, and never auto-approve, whatever approvals.<context>_mode says.
-        from tools.approval_context import _no_user_can_answer
+        from approval.context import _no_user_can_answer
         if _no_user_can_answer():
             return blocked.format(why=_NO_HUMAN)
         # Same observer payload as the gateway branch (#131876), fired like the
-        # dangerous-command CLI prompt in tools/approval.py.
+        # dangerous-command CLI prompt in approval/gate.py.
         hook_kwargs = dict(command=display, description=description, pattern_key="protected_instruction_file",
                            pattern_keys=["protected_instruction_file"], session_key=session_key, surface="cli")
         _fire_approval_hook("pre_approval_request", **hook_kwargs)
@@ -516,7 +545,7 @@ def _check_approval_required_write(paths: list[str], task_id: str = "default") -
             "without the user's explicit consent.")
 
         try:
-            import tools.approval as _approval
+            import approval.gate as _approval
         except Exception:
             return blocked.format(why=_APPROVAL_UNAVAILABLE)
 
@@ -708,7 +737,7 @@ def _stale_overwrite_blocker(filepath: str, resolved: str | None, task_id: str) 
         return (
             f"{filepath} was modified since you last read it (external edit or "
             "concurrent agent). Re-read the file before writing.")
-    from tools.environments.sandbox_scope import hosted_scope
+    from terminal_backends.hosted_scope import hosted_scope
     if not resolved or hosted_scope() is not None or _has_full_write_baseline(resolved, task_id):
         # A hosted agent's path names its sandbox, where no host baseline can exist (as for any
         # remote backend, whose files the host-side existence check below never finds).

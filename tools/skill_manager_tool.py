@@ -24,6 +24,7 @@ from utils import atomic_write_text, is_truthy_value
 from hermes_cli.config import cfg_get
 from agent.skill_utils import (
     extract_skill_description,
+    get_skill_desc_limit,
     is_skill_description_truncated_for_prompt,
     parse_frontmatter as _parse_frontmatter,
     SKILL_PROMPT_DESC_LIMIT)
@@ -308,14 +309,15 @@ def _validate_frontmatter(content: str) -> Optional[str]:
 
 def _description_budget_error(content: str, before: Optional[str] = None) -> Optional[str]:
     """A description written by this call (a create, or an edit/patch that changes it from the one in
-    ``before``) must fit SKILL_PROMPT_DESC_LIMIT, the width the skill index shows. An unchanged legacy
+    ``before``) must fit get_skill_desc_limit(), the width the skill index shows. An unchanged legacy
     over-limit description stays editable: a body patch must not be blocked by an old frontmatter."""
     desc = _description_of(content) or ""
-    if len(desc) <= SKILL_PROMPT_DESC_LIMIT or (before is not None and desc == _description_of(before)):
+    limit = get_skill_desc_limit()
+    if len(desc) <= limit or (before is not None and desc == _description_of(before)):
         return None
     return (
         f"Description is {len(desc)} chars; a skill description must fit the "
-        f"{SKILL_PROMPT_DESC_LIMIT}-char skill index (one sentence, trigger first, ends with a "
+        f"{limit}-char skill index (one sentence, trigger first, ends with a "
         f"period, without repeating the category name). The index clips anything longer. "
         f"Move detail into the skill body.")
 
@@ -357,10 +359,19 @@ def _resolve_skill_dir(name: str, category: str | None = None) -> Path:
 
 
 def _iter_skill_dirs(root: Path):
-    from agent.skill_utils import is_excluded_skill_path
-    for skill_md in root.rglob("SKILL.md"):
-        if not is_excluded_skill_path(skill_md):
-            yield skill_md.parent
+    """Skill dirs under ``root`` (every directory holding a ``SKILL.md``).
+
+    Delegates to the canonical index walk the READ path uses (skill_view /
+    skills_list). ``Path.rglob`` does not descend into symlinked directories, so a
+    profile that installs each skill as a per-skill symlink into a shared tree
+    (``profiles/<p>/skills/<cat>/<skill>`` -> ``<shared>/<cat>/<skill>``) had none of
+    its skills visible to the write path while every read resolved them: writes
+    failed with "not found in active profile". Keep this on ``iter_skill_index_files``
+    -- write resolution and read resolution disagreeing IS the bug.
+    """
+    from agent.skill_utils import iter_skill_index_files
+    for skill_md in iter_skill_index_files(root, "SKILL.md"):
+        yield skill_md.parent
 
 
 def _read_frontmatter_name(skill_md: Path) -> Optional[str]:
@@ -402,15 +413,22 @@ def _find_skill(name: str) -> Optional[dict[str, Any]]:
     nothing: like skill_view's same-tier collision refusal, refusing to guess beats
     silently mutating the wrong skill; the directory name still resolves."""
     from agent.skill_utils import get_all_skills_dirs
-    local_root = None
+    local_roots: List[Path] = []
     if "/" in name or "\\" in name:
+        # BOTH forms of the root: a profile that keeps its skills as per-skill symlinks
+        # into a shared tree would fail a resolved comparison (it points outside the root),
+        # while a profile whose skills root is itself a symlink resolves past the configured
+        # path. Lexical first, resolved as a fallback.
+        local_roots.append(_skills_dir())
         try:
-            local_root = _skills_dir().resolve()
+            resolved_root = _skills_dir().resolve()
         except OSError:
             logger.debug(
-                "skills dir resolve failed; categorized lookups fall back to the unresolved path",
+                "skills dir resolve failed; categorized lookups use the unresolved path only",
                 exc_info=True)
-            local_root = _skills_dir()
+        else:
+            if resolved_root != local_roots[0]:
+                local_roots.append(resolved_root)
     display_matches: list[Path] = []
     seen_display: set = set()
     for skills_dir in get_all_skills_dirs():
@@ -419,10 +437,10 @@ def _find_skill(name: str) -> Optional[dict[str, Any]]:
         for skill_dir in _iter_skill_dirs(skills_dir):
             if skill_dir.name == name:
                 return {"path": skill_dir}
-            if local_root is not None:
-                resolved = skill_dir.resolve()
-                if (resolved.is_relative_to(local_root)
-                        and resolved.relative_to(local_root).as_posix() == name):  # POSIX form
+            for local_root in local_roots:
+                if not skill_dir.is_relative_to(local_root):
+                    continue
+                if skill_dir.relative_to(local_root).as_posix() == name:  # POSIX form
                     return {"path": skill_dir}
             if _read_frontmatter_name(skill_dir / "SKILL.md") == name:
                 key = skill_dir / "SKILL.md"
@@ -502,7 +520,7 @@ def _skill_not_found_error(name: str, suffix: str = "") -> str:
 
 def _validate_file_path(file_path: str) -> Optional[str]:
     """Validate a write_file/remove_file path: under an allowed subdir, no escape."""
-    from tools.path_security import has_traversal_component
+    from utils.path_safety import has_traversal_component
     if not file_path:
         return "file_path is required."
     parts = Path(file_path).parts
@@ -523,7 +541,7 @@ def _validate_file_path(file_path: str) -> Optional[str]:
 def _resolve_supporting_file(skill_dir: Path, file_path: str):
     """Validate ``file_path`` and resolve it inside ``skill_dir``
     -> ``(target, None)`` | ``(None, error_dict)``."""
-    from tools.path_security import validate_within_dir
+    from utils.path_safety import validate_within_dir
     target = skill_dir / (file_path or "")
     err = _validate_file_path(file_path) or validate_within_dir(target, skill_dir)
     return (None, _err(err)) if err else (target, None)
@@ -570,10 +588,11 @@ def _guarded_write(name: str, skill_dir: Path, target: Path, action: str, label:
 
 def _add_description_prompt_preview(result: dict[str, Any], content: str) -> dict[str, Any]:
     fm, _ = _parse_frontmatter(content)
-    if is_skill_description_truncated_for_prompt(fm):
+    limit = get_skill_desc_limit()
+    if is_skill_description_truncated_for_prompt(fm, limit=limit):
         result["system_prompt_preview"] = (
-            f"System prompt will show: \"{extract_skill_description(fm)}\" — shorten the "
-            f"description to {SKILL_PROMPT_DESC_LIMIT} chars so the index shows all of it.")
+            f"System prompt will show: \"{extract_skill_description(fm, limit=limit)}\" — shorten the "
+            f"description to {limit} chars so the index shows all of it.")
     return result
 
 
@@ -864,7 +883,7 @@ def _run_write_gate(build_staging):
     ``build_staging(wa) -> (payload, gist)`` runs only when staging. Fails open if
     write_approval cannot be imported."""
     try:
-        from tools import write_approval as wa
+        from approval import write_approval as wa
     except Exception:
         return None  # fail open
     decision = wa.evaluate_gate(wa.SKILLS)
@@ -1029,7 +1048,7 @@ def skill_manage(
 
 # --- OpenAI Function-Calling Schema -------------------------------------------
 
-def _skill_manage_description() -> str:
+def _skill_manage_description(desc_limit: int = SKILL_PROMPT_DESC_LIMIT) -> str:
     return (
         "Create, update or delete skills: your procedural memory for recurring "
         "tasks. The operations apply atomically — any failure rolls "
@@ -1038,12 +1057,19 @@ def _skill_manage_description() -> str:
         "ops), patch (targeted old_string/new_string fix — preferred), "
         "write_file/remove_file (supporting files), delete (sole "
         "op only). Existing skills are modified wherever they live. "
-        f"Description: max {SKILL_PROMPT_DESC_LIMIT} chars, 'Use when <trigger>. <behavior>.', never "
+        f"Description: max {desc_limit} chars, 'Use when <trigger>. <behavior>.', never "
         "the category name (the index shows it). Write lessons, not logs: "
         "imperative rule + why, no PR numbers/dates/incident narration, one "
         "rule per lesson, references/ named by topic (extend before adding). "
         "skill_view() shows format conventions."
     )
+
+
+def _skill_manage_schema_overrides() -> dict | None:
+    """The description's char budget follows the active profile's skills.index_desc_limit. The default
+    width keeps the static schema bytes, so an unconfigured install's tools[] never changes."""
+    limit = get_skill_desc_limit()
+    return None if limit == SKILL_PROMPT_DESC_LIMIT else {"description": _skill_manage_description(limit)}
 
 
 _NAME = {"type": "string"}
@@ -1095,7 +1121,7 @@ SKILL_MANAGE_SCHEMA = {
                     _op_schema("patch", {
                         "old_string": _OLD_STRING, "new_string": _NEW_STRING,
                         "replace_all": {"type": "boolean",
-                                        "description": "Replace all occurrences (default false)."},
+                                        "description": "Replace all occurrences.", "default": False},
                         "file_path": {"type": "string",
                                       "description": "Optional supporting file (write_file's shape); default SKILL.md."},
                     }, ("old_string", "new_string")),
@@ -1132,6 +1158,7 @@ from tools.registry import registry, tool_error
 
 registry.register(
     name="skill_manage", toolset="skills", schema=SKILL_MANAGE_SCHEMA, emoji="📝",
+    dynamic_schema_overrides=_skill_manage_schema_overrides,
     handler=lambda args, **kw: _skill_manage_from(
         args, task_id=kw.get("task_id"), session_id=kw.get("session_id")),
     # The flat single-op shape old transcripts replay, and the batch's top-level default name.
