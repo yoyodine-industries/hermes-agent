@@ -11,7 +11,7 @@ from types import SimpleNamespace
 
 import pytest
 
-from tools import bot_live_delivery as mailbox
+from bots import live_delivery as mailbox
 
 
 def _discovery(state, *, endpoint=None, reason_code=None, detail=None):
