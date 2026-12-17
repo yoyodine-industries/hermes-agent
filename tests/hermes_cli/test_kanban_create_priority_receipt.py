@@ -119,9 +119,13 @@ def test_create_prints_the_stored_priority_even_when_it_equals_the_ask(conn, hom
     assert stored == 750000
     # Ask 2 on the card: "Created" is never the whole story about a field the caller set.
     assert "priority=750000" in out
-    # The policy left the value alone, so no birth record was written - and none is invented.
-    assert _birth(conn, task_id) is None
-    assert "priority record:" not in out
+    # A wired board records the decision even when it leaves the ask alone (card t_4301046d),
+    # so the receipt is printed for an honoured ask too - from that very record.
+    birth = _birth(conn, task_id)
+    assert birth["asked"] == 750000 and birth["applied"] == 750000
+    assert birth["clamped"] is False
+    assert "priority record: asked 750000 -> born 750000" in out
+    assert "moved after birth" not in out
 
 
 def test_create_without_a_policy_still_prints_the_stored_priority(conn, home, capsys):
