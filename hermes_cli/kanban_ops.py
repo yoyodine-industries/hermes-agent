@@ -17,7 +17,7 @@ from hermes_cli import kanban_db as kb
 from hermes_cli import kanban_db_connect as kbc
 from hermes_cli import kanban_db_dispatch as kbd
 from hermes_cli import kanban_db_workspace as kbw
-from hermes_cli.kanban_output import _err, _fmt_ts, _print_json
+from hermes_cli.kanban_output import _err, _fmt_ts, _json_out, _print_json
 
 
 def _kanban_config() -> dict:
@@ -56,6 +56,32 @@ def _cmd_tail(args: argparse.Namespace) -> int:
                 last_id = e.id
 
     return _poll_loop(args.interval, tick)
+
+
+def _cmd_health(args: argparse.Namespace) -> int:
+    """``hermes kanban health`` — is the ready lane starved, dispatchable or idle?
+
+    Reported from the ROWS, not from the last tick's ``DispatchResult``: the
+    process asking may never have run a tick, and the tick's own summary is what
+    read ``active_pr=3`` over a full stall (2026-09-26). Read-only: exit 0 for
+    every verdict -- ``starved`` is a finding the caller acts on, not an error.
+    """
+    board = kb.get_current_board()
+    with kbc.connect_closing(board=board) as conn:
+        health = kbd.board_health(conn, board=board, tenant=getattr(args, "tenant", None))
+    if _json_out(args, {"board": board, **health.as_dict()}):
+        return 0
+    print(f"{board}: {health.describe()}")
+    if health.starved:
+        held = ", ".join(f"{k} ({v})" for k, v in sorted(health.suppressed_by_reason.items()))
+        print(
+            f"STARVED: every spawnable ready row is held back — {held}. "
+            "The dispatcher will spawn nothing until the hold lifts; see "
+            "`hermes kanban tail <id>` for the per-card reason."
+        )
+    elif health.state == "idle" and health.ready_total:
+        print("idle: no ready row can be claimed (unassigned, not a profile, or claimed).")
+    return 0
 
 
 def _held_lines(res: object, host_budget: dict) -> list[str]:
@@ -386,6 +412,34 @@ def _cmd_daemon(args: argparse.Namespace) -> int:
     # surface immediately.
     kb.init_db()
 
+    # The standalone loop IS this store's dispatcher while it runs, so it takes the
+    # SAME singleton lock the gateway's embedded dispatcher takes, on the same path
+    # (gateway/kanban_watchers.py). That turns the two-dispatchers-racing hazard the
+    # banner used to merely WARN about into a refusal: two dispatchers double reclaim
+    # frequency and claim events, and concurrent manual checkpoints under
+    # wal_autocheckpoint=0 can corrupt index pages.
+    from gateway.kanban_watchers_common import (
+        _acquire_singleton_lock,
+        _release_singleton_lock,
+    )
+
+    _lock_path = kb.kanban_home() / "kanban" / ".dispatcher.lock"
+    _lock_handle, _lock_state = _acquire_singleton_lock(_lock_path)
+    if _lock_state == "contended":
+        return _err(
+            f"kanban daemon: another dispatcher already holds this store's dispatcher "
+            f"lock ({_lock_path}) — the gateway's embedded dispatcher holds it "
+            f"(kanban.dispatch_in_gateway). Refusing to start a second one; stop the "
+            f"gateway first, or run `hermes kanban dispatch` for a single tick.",
+            2,
+        )
+    if _lock_state != "held":
+        print(
+            f"warning: could not take the dispatcher lock {_lock_path} "
+            f"({_lock_state}); continuing without it.",
+            file=sys.stderr,
+        )
+
     pidfile = getattr(args, "pidfile", None)
     if pidfile:
         try:
@@ -397,8 +451,9 @@ def _cmd_daemon(args: argparse.Namespace) -> int:
     verbose = bool(getattr(args, "verbose", False))
     print(
         f"Kanban dispatcher running STANDALONE via --force (interval={args.interval}s, "
-        f"pid={os.getpid()}). Ctrl-C to stop. NOTE: if a gateway is also running with "
-        f"dispatch_in_gateway=true (default), you have two dispatchers racing for claims.",
+        f"pid={os.getpid()}), HOLDING this store's dispatcher lock "
+        f"({_lock_path}) — a gateway with dispatch_in_gateway=true cannot also run "
+        f"one. Ctrl-C to stop.",
         file=sys.stderr,
     )
 
@@ -496,6 +551,9 @@ def _cmd_daemon(args: argparse.Namespace) -> int:
             on_tick=_on_tick,
         )
     finally:
+        # Process lifetime ends here; the lock must go with it, or the next daemon
+        # (or a gateway restart) refuses to start against a lock nobody holds.
+        _release_singleton_lock(_lock_handle)
         if pidfile:
             try:
                 Path(pidfile).unlink()

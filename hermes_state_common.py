@@ -14,7 +14,8 @@ from typing import Any
 from hermes_cli.timefmt import EPOCH_MAX, EPOCH_MIN
 from hermes_state_keys import CRON_PRINCIPAL_ID
 from hermes_state_pidns import persistent_record_pidns_checkable, pid_namespace_id
-from agent.skill_commands import AUTO_LOAD_SCAFFOLD_SQL_LIKE, SKILL_EXCERPT_JOINT, SKILL_SCAFFOLD_SQL_LIKE, describe_skill_invocation
+from agent.skill_commands import AUTO_LOAD_SCAFFOLD_SQL_LIKE, SKILL_EXCERPT_JOINT, SKILL_SCAFFOLD_SQL_LIKE
+from session_rules.turns import describe_skill_invocation
 from agent.context_compressor import (LEGACY_SUMMARY_PREFIX, SUMMARY_PREFIX, _MERGED_PRIOR_CONTEXT_HEADER,
     _MERGED_SUMMARY_DELIMITER, _SUMMARY_END_MARKER)
 
@@ -679,6 +680,20 @@ CREATE TABLE IF NOT EXISTS state_meta (
     key TEXT PRIMARY KEY,
     value TEXT
 );
+
+-- Insertion/recency index for the gateway admission-result cache rows in state_meta. state_meta
+-- carries no timestamp, so expiry and the size cap cannot be derived from it; this table is the
+-- cache's own ledger. ``rank`` orders eviction (epoch-seconds for rows written since this ledger
+-- existed, admission ``seq`` for rows backfilled from an older store, so the legacy flood is the
+-- oldest and evicts first); ``stored_at`` stays 0 for a backfilled row whose real age is unknown,
+-- and such a row is never TTL-dropped, only cap-evicted.
+CREATE TABLE IF NOT EXISTS admission_result_cache (
+    key TEXT PRIMARY KEY,
+    stored_at REAL NOT NULL DEFAULT 0,
+    rank REAL NOT NULL DEFAULT 0,
+    bytes INTEGER NOT NULL DEFAULT 0
+);
+CREATE INDEX IF NOT EXISTS idx_admission_result_cache_rank ON admission_result_cache(rank);
 
 CREATE TABLE IF NOT EXISTS gateway_routing (
     scope TEXT NOT NULL DEFAULT '',
