@@ -28,11 +28,12 @@ from hermes_cli.kanban_filing_policy import is_refusal as kb_is_filing_refusal
 from hermes_cli.kanban_output import (
     _ATTACHMENT_FIELDS, _RUNS_RUN_FIELDS, _SHOW_RUN_FIELDS, BOARD_PIN_REMEDY, _bulk_apply, _err,
     _fmt_counts, _fmt_task_line, _fmt_ts, _json_out, _obj_dict, _print_json,
-    _task_to_dict,
+    _task_to_dict, fmt_loss_line,
 )
 from hermes_cli.kanban_boards import _dispatch_boards
 from hermes_cli.kanban_ops import (
-    _cmd_daemon, _kanban_config, _cmd_dispatch, _cmd_gc, _cmd_repair, _cmd_tail, _cmd_watch,
+    _cmd_daemon, _kanban_config, _cmd_dispatch, _cmd_gc, _cmd_health, _cmd_repair, _cmd_tail,
+    _cmd_watch,
 )
 from hermes_cli.kanban_parser import build_parser
 
@@ -699,6 +700,21 @@ def _cmd_list(args: argparse.Namespace) -> int:
             include_archived=args.archived, order_by=getattr(args, "sort", None),
             workflow_template_id=args.workflow_template_id, current_step_key=args.current_step_key,
         )
+        # A listing that SHOWS the reserved tranche must DECLARE the order it is showing it in
+        # (ruling platform-stl 2026-11-08 item 2, card t_a1890b04). An ordinary listing stays
+        # quiet: the declaration is about a rung, not about every listing. `--sort` overrides
+        # the dispatcher's order, so the declaration carries the sort ACTUALLY in force too —
+        # otherwise it would describe a query the list did not run (review round 1, item 2).
+        if any(kb.priority_in_tranche(getattr(t, "priority", None)) for t in tasks):
+            order_lines = kb.tranche_order_lines(
+                conn, listing_sort=getattr(args, "sort", None)
+            )
+        else:
+            order_lines = []
+    # Machine readers: this array SHAPE is the `ls --json` contract, so the declaration rides
+    # `dispatch --json` (`tranche_order`) rather than a top-level key here — wrapping the array
+    # would break every existing consumer. Machine LISTINGS are out of scope by decision
+    # (platform-stl review round 1, item 3, card t_a1890b04).
     if _json_out(args, [_task_to_dict(t) for t in tasks]):
         return 0
     # Passive discoverability: only multi-board users see which board this is.
@@ -713,6 +729,10 @@ def _cmd_list(args: argparse.Namespace) -> int:
     if not tasks:
         print("(no matching tasks)")
         return 0
+    if order_lines:
+        for line in order_lines:
+            print(line)
+        print()
     for t in tasks:
         print(_fmt_task_line(t))
     return 0
@@ -747,7 +767,9 @@ def _cmd_show(args: argparse.Namespace) -> int:
     if rc:
         return rc
     graph = None
+    lane_ctx = None
     want_json = getattr(args, "json", False)
+    from hermes_cli import kanban_diagnostics as kd
     with kbc.connect_closing() as conn:
         task = kb.get_task(conn, args.task_id)
         if not task:
@@ -761,6 +783,9 @@ def _cmd_show(args: argparse.Namespace) -> int:
         latest_summary = kb.latest_summary(conn, args.task_id)
         if not want_json:
             graph = kb.task_graph_context(conn, task.id)
+            # Lane START evidence: stranded_in_ready triggers on a failed start or
+            # a dead lane, never on queue depth.
+            lane_ctx = kd.build_lane_context(conn)
 
     if want_json:
         _print_json({
@@ -811,10 +836,9 @@ def _cmd_show(args: argparse.Namespace) -> int:
     field("created", f"{_fmt_ts(task.created_at)} by {task.created_by or '-'}")
 
     # Diagnostics up top so CLI users see distress signals before scrolling.
-    from hermes_cli import kanban_diagnostics as kd
     diags = kd.compute_task_diagnostics(
         task, events, runs, graph=graph,
-    )
+        config={"_lane_context": lane_ctx} if lane_ctx else None)
     if diags:
         print(f"\n  Diagnostics ({len(diags)}):")
         _print_diagnostics(diags, "    ", with_kind=False)
@@ -852,6 +876,9 @@ def _cmd_show(args: argparse.Namespace) -> int:
                 print(f"        → {r.summary.splitlines()[0][:160]}")
             if r.error:
                 print(f"        ! {r.error.splitlines()[0][:160]}")
+            loss_line = fmt_loss_line(r, prefix="        ")
+            if loss_line:
+                print(loss_line)
     return 0
 
 
@@ -913,12 +940,18 @@ def _cmd_reassign(args: argparse.Namespace) -> int:
     )
 
 
-def _rows_by_task(conn, table: str, ids: list[str]) -> dict[str, list]:
-    """``{task_id: [rows ordered by id]}`` for every id (empty list when none)."""
+def _rows_by_task(conn, table: str, ids: list[str], chunk: int = 500) -> dict[str, list]:
+    """``{task_id: [rows ordered by id]}`` for every id (empty list when none).
+
+    Chunked: a fleet-wide pass over a large board blows SQLite's bound-variable
+    limit (``too many SQL variables``) if every id rides one ``IN (...)``.
+    """
     by = {i: [] for i in ids}
-    placeholders = ",".join(["?"] * len(ids))
-    for row in conn.execute(f"SELECT * FROM {table} WHERE task_id IN ({placeholders}) ORDER BY id", tuple(ids)):
-        by.setdefault(row["task_id"], []).append(row)
+    for offset in range(0, len(ids), chunk):
+        part = ids[offset:offset + chunk]
+        placeholders = ",".join(["?"] * len(part))
+        for row in conn.execute(f"SELECT * FROM {table} WHERE task_id IN ({placeholders}) ORDER BY id", tuple(part)):
+            by.setdefault(row["task_id"], []).append(row)
     return by
 
 
@@ -937,6 +970,12 @@ def _cmd_diagnostics(args: argparse.Namespace) -> int:
     fleet_mode = not getattr(args, "task", None)
     unresolved_workspaces: list[str] = []
     with kbc.connect_closing() as conn:
+        # Lane START evidence, built once for the whole board (claims, failed
+        # starts, live profiles). Depth is context; a failed start is the trigger.
+        try:
+            diag_config = {**diag_config, "_lane_context": kd.build_lane_context(conn)}
+        except Exception:  # pragma: no cover - defensive
+            pass
         if fleet_mode:
             # A path-less ``worktree`` card anchors on the board's ``default_workdir``, so the
             # workspace rule needs that value to answer for one. Best-effort: a board with no
@@ -1724,6 +1763,23 @@ def _cmd_stats(args: argparse.Namespace) -> int:
     return 0
 
 
+def _caller_identity_for_target(platform: str, chat_id: str, thread_id, user_id, user_id_alt) -> tuple:
+    """``(user_id, user_id_alt)`` for a subscription, the calling gateway session's sender filled
+    in when the target IS that session's chat and no id was given. An agent running this command
+    from a group chat omits ``--user-id``; under ``group_sessions_per_user`` the wake would then key
+    a second, participant-less session (#147522). Another chat's (or topic's) subscription is
+    never stamped with the caller's identity."""
+    if user_id or user_id_alt:  # an explicit recipient is never paired with the caller's other id
+        return user_id, user_id_alt
+    from gateway.session_context import get_session_env
+    if (str(get_session_env("HERMES_SESSION_PLATFORM", "")).lower() != str(platform or "").lower()
+            or str(get_session_env("HERMES_SESSION_CHAT_ID", "")) != str(chat_id or "")
+            or str(get_session_env("HERMES_SESSION_THREAD_ID", "")) != str(thread_id or "")):
+        return user_id, user_id_alt
+    return (get_session_env("HERMES_SESSION_USER_ID", "") or None,
+            get_session_env("HERMES_SESSION_USER_ID_ALT", "") or None)
+
+
 def _cmd_notify_subscribe(args: argparse.Namespace) -> int:
     delivery_metadata = {
         key: value
@@ -1733,19 +1789,22 @@ def _cmd_notify_subscribe(args: argparse.Namespace) -> int:
         )
         if value
     }
+    from hermes_cli.kanban_notify_thread import resolve_subscribe_thread
     with kbc.connect_closing() as conn:
         if kb.get_task(conn, args.task_id) is None:
             return _err(f"no such task: {args.task_id}")
+        thread_id = resolve_subscribe_thread(conn, args)
+        user_id, user_id_alt = _caller_identity_for_target(
+            args.platform, args.chat_id, thread_id, args.user_id, getattr(args, "user_id_alt", None))
         kbn.add_notify_sub(
             conn, task_id=args.task_id, platform=args.platform, chat_id=args.chat_id,
-            chat_type=args.chat_type, thread_id=args.thread_id, user_id=args.user_id,
-            user_id_alt=getattr(args, "user_id_alt", None),
+            chat_type=args.chat_type, thread_id=thread_id, user_id=user_id,
+            user_id_alt=user_id_alt,
             notifier_profile=args.notifier_profile or _profile_author(),
             delivery_mode=getattr(args, "delivery_mode", None),
             delivery_metadata=delivery_metadata or None,
         )
-    print(f"Subscribed {args.platform}:{args.chat_id}" + (f":{args.thread_id}" if args.thread_id else "")
-          + f" to {args.task_id}")
+    print(f"Subscribed {args.platform}:{args.chat_id}" + (f":{thread_id}" if thread_id else "") + f" to {args.task_id}")
     return 0
 
 
@@ -1771,9 +1830,10 @@ def _cmd_notify_list(args: argparse.Namespace) -> int:
 
 
 def _cmd_notify_unsubscribe(args: argparse.Namespace) -> int:
+    from hermes_cli.kanban_notify_thread import resolve_unsubscribe_thread
     with kbc.connect_closing() as conn:
         ok = kbn.remove_notify_sub(conn, task_id=args.task_id, platform=args.platform, chat_id=args.chat_id,
-                                  thread_id=args.thread_id)
+                                  thread_id=resolve_unsubscribe_thread(conn, args))
     return _ok_or_err(ok, "(no such subscription)", f"Unsubscribed from {args.task_id}")
 
 
@@ -1811,6 +1871,11 @@ def _cmd_runs(args: argparse.Namespace) -> int:
             print(f"     → {r.summary.splitlines()[0][:100]}")
         if r.error:
             print(f"     ✖ {r.error[:100]}")
+        loss_line = fmt_loss_line(r, prefix="     ")
+        if loss_line:
+            # The harness lost the process: say so plainly, so this row is never read as the
+            # card's work being judged (or as "review requested changes").
+            print(loss_line)
     return 0
 
 
@@ -2145,6 +2210,8 @@ _HANDLERS = {
     "request-review": _cmd_request_review, "request-changes": _cmd_request_changes,
     "reopen-review": _cmd_reopen_review, "promote": _cmd_promote,
     "archive": _cmd_archive, "tail": _cmd_tail, "dispatch": _cmd_dispatch,
+    # Is the ready lane starved or idle? Read-only, exit 0 either way.
+    "health": _cmd_health,
     "daemon": _cmd_daemon, "watch": _cmd_watch, "stats": _cmd_stats,
     "log": _cmd_log, "runs": _cmd_runs, "heartbeat": _cmd_heartbeat,
     "assignees": _cmd_assignees, "notify-subscribe": _cmd_notify_subscribe,
