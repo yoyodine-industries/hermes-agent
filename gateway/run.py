@@ -4177,6 +4177,7 @@ def _housekeeping_state_db_maintenance(launch: Optional[tuple[Path, Path]] = Non
                 store, open_store_admin(scope, read_only=False), store_home=scope.profile_dir,
                 media_root=str(native_inputs_root()),
                 retention_days=int(_sess_cfg.get("retention_days", 90)),
+                message_cap=int(_sess_cfg.get("message_cap", 5000)),
                 min_interval_hours=int(_sess_cfg.get("min_interval_hours", 24)),
                 min_vacuum_interval_days=int(_sess_cfg.get("min_vacuum_interval_days", 1)),
                 vacuum=bool(_sess_cfg.get("vacuum_after_prune", True)),
