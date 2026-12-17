@@ -15,7 +15,7 @@ attempted".
 import asyncio
 from pathlib import Path
 
-from hermes_state_runtime import RuntimeStoreError
+from persistence.core.errors import AuthorityRefusal as RuntimeStoreError
 
 
 def _optional_bool(params, name):
@@ -34,17 +34,15 @@ def _optional_retention(params):
     return value
 
 
-def _holder_pids(db):
+def _holder_pids(admin):
     """``"PID 381 (hermes gateway run) (state.db)"`` for every holder of the store RIGHT NOW.
 
     Read AFTER the pass: the store's own scan only counts them, and a refusal the caller cannot
     act on is a log line. Never raises — the count in the receipt is already the verdict.
     """
     try:
-        from hermes_state_holders import (
-            describe_holder_pid, foreign_state_db_holders, in_process_state_db_holders)
-        holders = (foreign_state_db_holders(db.db_path)
-                   + in_process_state_db_holders(db.db_path, exclude=db))
+        from hermes_state_holders import describe_holder_pid
+        holders = admin.vacuum_blockers()
         out = []
         for pid, target in holders:
             name = Path(target.removesuffix(' (deleted)')).name
@@ -78,12 +76,76 @@ async def maintain(connection, ref, params):
     return await asyncio.shield(task)
 
 
+def _geometry(admin):
+    """The store's shape from the admin stats snapshot (None-safe, never raises)."""
+    try:
+        stats = admin.stats() or {}
+    except Exception:
+        stats = {}
+    pages = stats.get('page_count')
+    page_size = stats.get('page_size')
+    freelist = stats.get('freelist_count')
+    out = {
+        'page_count': pages, 'page_size': page_size, 'freelist_count': freelist,
+        'live_bytes': None, 'prunable_bytes': None, 'file_bytes': stats.get('logical_size_bytes'),
+        'slack_bytes': None,
+    }
+    if pages is not None and page_size is not None and freelist is not None:
+        out['prunable_bytes'] = freelist * page_size
+        out['live_bytes'] = (pages - freelist) * page_size
+    return out
+
+
 async def _apply(authority, sessions_cfg, sessions_dir, retention_days, vacuum, dry_run):
-    from hermes_state_maintenance import run_state_db_maintenance
-    db = authority.db
-    receipt = await asyncio.to_thread(
-        run_state_db_maintenance, db, sessions_cfg=sessions_cfg, retention_days=retention_days,
-        vacuum=vacuum, sessions_dir=sessions_dir, dry_run=dry_run)
+    import json
+    import time
+    from datetime import datetime, timezone
+    from gateway.session_ingress_media import native_inputs_root
+    from gateway.session_persistence import authority_persistence
+    from hermes_state_maintenance import resolve_maintenance_kwargs
+    from persistence_assembly import open_store_admin
+    from session_retention import run_auto_prune_and_vacuum
+    store = authority_persistence(authority)
+    admin = open_store_admin(store.scope, read_only=False)
+    kwargs = resolve_maintenance_kwargs(sessions_cfg, retention_days=retention_days, vacuum=vacuum)
+    if dry_run:
+        before = await asyncio.to_thread(_geometry, admin)
+        prunable = await asyncio.to_thread(
+            store.maintenance.count_prune_matches, older_than_days=kwargs['retention_days'])
+        return {
+            'dry_run': True, 'retention_days': kwargs['retention_days'], 'vacuum': kwargs['vacuum'],
+            'prune_candidates': prunable, 'freelist_ratio': await asyncio.to_thread(admin.freelist_ratio),
+            'reclaim_mode': ('vacuum' if kwargs['vacuum'] else None),
+            'before': before, 'after': before,
+        }
+    before = await asyncio.to_thread(_geometry, admin)
+    from persistence.core.admin import AdminUnsupported
+    real_admin = None if isinstance(admin, AdminUnsupported) else admin
+    try:
+        receipt = await asyncio.to_thread(
+            run_auto_prune_and_vacuum, store, real_admin,
+            store_home=store.scope.profile_dir, media_root=str(native_inputs_root()),
+            retention_days=kwargs['retention_days'], min_interval_hours=kwargs['min_interval_hours'],
+            min_vacuum_interval_days=kwargs['min_vacuum_interval_days'],
+            vacuum=kwargs['vacuum'], sessions_dir=sessions_dir)
+    finally:
+        if real_admin is not None and hasattr(real_admin, 'release_auto_maintenance_lock'):
+            pass
+    receipt['retention_days'] = kwargs['retention_days']
     if receipt.get('vacuum_skipped_holders'):
-        receipt['vacuum_skipped_holder_pids'] = await asyncio.to_thread(_holder_pids, db)
-    return receipt
+        try:
+            receipt['vacuum_skipped_holder_pids'] = await asyncio.to_thread(_holder_pids, admin)
+        except Exception:
+            receipt['vacuum_skipped_holder_pids'] = []
+    after = await asyncio.to_thread(_geometry, admin)
+    record = {
+        'at': time.time(),
+        'at_iso': datetime.now(timezone.utc).isoformat(),
+        'retention_days': kwargs['retention_days'], 'pruned': receipt.get('pruned', 0),
+        'vacuumed': bool(receipt.get('vacuumed')),
+    }
+    try:
+        await asyncio.to_thread(store.state_meta.set, 'last_state_db_maintenance', json.dumps(record))
+    except Exception:
+        pass
+    return {**receipt, 'before': before, 'after': after}

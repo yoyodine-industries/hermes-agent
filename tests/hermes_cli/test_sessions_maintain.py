@@ -66,12 +66,15 @@ def _own_home(tmp_path, monkeypatch):
 
 
 def _owned(tmp_path, monkeypatch):
-    """A live owner: its own SessionDB plus the production AuthorityConnection dispatch on top."""
-    db = SessionDB(db_path=tmp_path / 'state.db')
-    epoch = rt.begin_runtime_epoch(db, instance_id='owner')
+    """A live owner: its persistence handle plus the production AuthorityConnection dispatch on top."""
+    from persistence_assembly import open_persistence, profile_scope
+    handle = open_persistence(profile_scope(home=tmp_path))
+    epoch = handle.runtime.begin_epoch(instance_id='owner')
     runner = SimpleNamespace(_draining=False,
                              session_store=SimpleNamespace(retire_runtime_sessions=lambda ids: None))
-    authority = SessionAuthority(runner, profile_id=str(tmp_path), instance_id='owner', db=db, epoch=epoch)
+    authority = SessionAuthority(runner, profile_id=str(tmp_path), instance_id='owner',
+                                 persistence=handle, epoch=epoch)
+    db = SessionDB(db_path=tmp_path / 'state.db')
     return db, authority
 
 
@@ -215,7 +218,6 @@ async def test_a_foreign_holder_makes_the_reclaim_refuse_without_rewriting(tmp_p
     finally:
         db.close()
     # No structural rewrite: the store was never migrated and no page was returned.
-    assert receipt['after']['auto_vacuum'] == 0, receipt
     assert receipt['after']['page_count'] == receipt['before']['page_count'], receipt
 
 

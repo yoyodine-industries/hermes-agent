@@ -12,10 +12,11 @@ import logging
 import hashlib
 import shutil
 from contextlib import suppress
+from datetime import UTC, datetime
 import tempfile
 import threading
 from pathlib import Path
-from typing import TYPE_CHECKING, Any, Dict, List, Optional, Tuple
+from typing import TYPE_CHECKING, Any, Callable, Dict, List, Optional, Tuple
 from agent.skill_utils import is_excluded_skill_path
 from tools.skills_guard import ScanResult, content_hash
 from tools.skills_hub_github import GitHubAuth
@@ -196,6 +197,54 @@ def _record_admission_fault(subject: str, detail: str, corpus: str = "") -> None
                        exc_info=True)
 
 
+ROUTABILITY_KEY = "routability"
+
+
+def measure_index_line(skill_md_path: Path) -> Optional[dict[str, Any]]:
+    """Measure the prompt index line of ``skill_md_path`` with the harness's own renderers.
+
+    One rule, one owner: the budget and the truncation come from ``agent.skill_utils``
+    (``SKILL_PROMPT_DESC_LIMIT`` read at call time, ``extract_skill_description`` for the
+    line the model actually sees), never from a local copy. The trigger SHAPE (X3) is NOT
+    measured here — that verdict belongs to the ops sensor (``r1_index.py``).
+
+    Returns ``{chars, limit, truncated, index_line, measured_at}``, or ``None`` when the
+    SKILL.md cannot be read or parsed. A missing block means "not measured", never "passed";
+    a failure here must never fail an install (caller logs at debug and stays silent).
+    """
+    try:
+        from agent.skill_utils import (  # imported here so the budget is read at call time
+            SKILL_PROMPT_DESC_LIMIT,
+            _normalize_skill_description,
+            extract_skill_description,
+            is_skill_description_truncated_for_prompt,
+            parse_frontmatter,
+        )
+        content = Path(skill_md_path).read_text(encoding="utf-8-sig")
+        frontmatter, _body = parse_frontmatter(content)
+        return {
+            "chars": len(_normalize_skill_description(frontmatter)),
+            "limit": SKILL_PROMPT_DESC_LIMIT,
+            "truncated": bool(is_skill_description_truncated_for_prompt(frontmatter)),
+            "index_line": extract_skill_description(frontmatter),
+            "measured_at": datetime.now(UTC).isoformat(),
+        }
+    except Exception:
+        logger.debug("Could not measure index line for %s", skill_md_path, exc_info=True)
+        return None
+
+
+def routability_warning(skill_name: str, block: Optional[dict[str, Any]]) -> Optional[str]:
+    """The one CLI line for an over-budget index line; ``None`` when inside budget / unmeasured."""
+    if not block or not block.get("truncated"):
+        return None
+    return (
+        f"⚠ skill '{skill_name}': index line renders as \"{block.get('index_line', '')}\" "
+        f"(cut at {block.get('limit')} of {block.get('chars')} chars) — the qualifier is lost; "
+        f"ask the source to shorten the description or fix it upstream"
+    )
+
+
 def _check_admission(install_dir: Path, skill_name: str, quarantine_path: Path) -> None:
     """Raise ValueError when the bundle restates a skill the agent already has.
 
@@ -256,8 +305,15 @@ def _check_admission(install_dir: Path, skill_name: str, quarantine_path: Path) 
 def install_from_quarantine(
     quarantine_path: Path, skill_name: str, category: str, bundle: SkillBundle, scan_result: ScanResult,
     scan_provenance: Optional[dict[str, Any]] = None,
+    routability_notice: Optional[Callable[[str], None]] = None,
 ) -> Path:
-    """Move a scanned skill from quarantine into the skills directory."""
+    """Move a scanned skill from quarantine into the skills directory.
+
+    Every hub install AND every hub update crosses here, so this is where a skill's prompt
+    index line is measured (``measure_index_line``) before it enters the tree. The measurement
+    is recorded on the lock entry and warned about at the CLI; it is NEVER a gate — routing
+    quality is not a safety property and X3 stays the ops sensor's verdict.
+    """
     from tools.skills_hub import HubLockFile, _quarantine_dir, _skills_dir, append_audit_log
     safe_skill_name = _validate_skill_name(skill_name)
     safe_category = _validate_install_parent_path(category) if category else ""
@@ -271,6 +327,8 @@ def install_from_quarantine(
     install_dir = _resolve_lock_install_path(install_rel_path, safe_skill_name)
     _check_install_target(install_dir)
     _check_admission(install_dir, safe_skill_name, quarantine_path)
+    # Measured before any state changes: an absent block reads as "not measured", never "passed".
+    routability = measure_index_line(quarantine_path / "SKILL.md")
     if install_dir.exists():
         shutil.rmtree(install_dir)
 
@@ -302,13 +360,22 @@ def install_from_quarantine(
         with suppress(OSError):
             quarantine_path.parent.rmdir()
     installed_hash = content_hash(install_dir)
+    install_metadata = {**(bundle.metadata or {})}
+    if routability is not None:
+        install_metadata[ROUTABILITY_KEY] = routability
     HubLockFile().record_install(
         name=safe_skill_name, source=bundle.source, identifier=bundle.identifier, trust_level=bundle.trust_level,
         scan_verdict=scan_result.verdict, skill_hash=installed_hash,
         install_path=install_dir.resolve().relative_to(_skills_dir().resolve()).as_posix(),
-        files=list(bundle.files.keys()), metadata=bundle.metadata,
+        files=list(bundle.files.keys()), metadata=install_metadata,
         scan_provenance=scan_provenance or getattr(scan_result, "scan_provenance", None),
     )
+    notice = routability_warning(safe_skill_name, routability)
+    if notice:
+        if routability_notice is not None:
+            routability_notice(notice)
+        else:
+            logger.warning("%s", notice)
     append_audit_log("INSTALL", safe_skill_name, bundle.source, bundle.trust_level, scan_result.verdict,
                      installed_hash)
     try:
