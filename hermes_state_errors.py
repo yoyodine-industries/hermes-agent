@@ -97,7 +97,14 @@ def is_disk_full_error(exc: BaseException | str | None) -> bool:
 
 # Every classify_persistence_error bucket; consumers enumerate this tuple.
 PERSISTENCE_ERROR_CAUSES = (
-    "locked", "compression", "compression_closed", "turn_lease", "corrupt", "fts_index",
+    "locked", "compression", "compression_closed", "turn_lease",
+    # The OWNER side of persistence: the receipt for a write never came back
+    # (``agent/runtime_session_store.py`` raises ``WorkerPersistenceError`` with these two
+    # causes). Neither is a store fault and neither says anything about the turn's work --
+    # a fresh turn wins both -- but before they were named here they collapsed to
+    # ``unknown``, which the Kanban exit mapping could not route to a requeue.
+    "receipt_timeout", "owner_unavailable",
+    "corrupt", "fts_index",
     "replaced", "deleted_wal", "disk", "session_row_missing",
     "worker_receipt_timeout", "worker_receipt_deadline", "pending_receipt", "unknown",
 )
@@ -278,14 +285,12 @@ _PERSISTENCE_CAUSE_BY_TYPE = (
     (StateDbCorruptError, "corrupt"),
 )
 _PERSISTENCE_CAUSE_BY_PHRASE = (
-    # A worker's persist RPC that missed the owner gateway's receipt budget is an OWNER-LOOP
-    # TIMEOUT, not storage contention: the owner re-applies an identical retry and the write is
-    # retained in the worker's outbox. These three match FIRST, both because their recovery text
-    # is different and so no later substring rule can ever claim them (the lock bucket below
-    # matches bare "locked"/"busy"). t_aab50f7e / t_769a3276.
-    (("worker_receipt_timeout",), "worker_receipt_timeout"),
+    # The base owner-side receipt loss bucket stays first for the strings the owning runtime
+    # actually emits (t_5800fe41): a receipt wait can also mention the lock it was waiting behind.
+    (("worker_receipt_timeout", "receipt_timeout", "pending_receipt", "did not ack"),
+     "receipt_timeout"),
+    # The PR's finer deadline class (t_aab50f7e) has its own explainer copy.
     (("worker_receipt_deadline",), "worker_receipt_deadline"),
-    (("pending_receipt",), "pending_receipt"),
     (("turn lease",), "turn_lease"),
     (("closed by compression",), "compression_closed"),
     (("being compressed", "compression lease"), "compression"),
@@ -293,6 +298,7 @@ _PERSISTENCE_CAUSE_BY_PHRASE = (
     (("deleted state.db-wal", "deleted state.db-shm"), "deleted_wal"),
     (("was replaced underneath",), "replaced"),
     (_DB_CORRUPTION_MARKERS, "corrupt"),
+    (("owner_unavailable",), "owner_unavailable"),
     (("locked", "busy"), "locked"),
     # A flush rejected by the session-row FK: the row was removed under a live agent (#123583).
     (("foreign key constraint failed",), "session_row_missing"),

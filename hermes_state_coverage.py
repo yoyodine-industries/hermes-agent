@@ -184,7 +184,7 @@ class SessionCoverageMixin:
         row-addressed load, which omits the digest by design) may predate any number of rewrites, so the row
         is cloned: a duplicate, never an older instruction in place of the current one."""
         # Runtime import avoids the transcript_repair -> hermes_state_messages module cycle.
-        from agent.transcript_repair import transcript_row_snapshot
+        from persistence.sqlite.conversation._store.transcript_repair import transcript_row_snapshot
 
         snapshot = held.get(DB_ROW_SNAPSHOT)
         return isinstance(snapshot, str) and snapshot == transcript_row_snapshot(row)
