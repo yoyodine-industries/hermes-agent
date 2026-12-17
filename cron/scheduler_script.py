@@ -26,9 +26,10 @@ from pathlib import Path
 from typing import Any, Callable, Optional, TYPE_CHECKING
 
 from hermes_cli._subprocess_compat import windows_hide_flags
+from hermes_cli._startup_fast import project_root_str
 
 if TYPE_CHECKING:
-    from cron.scheduler import _CancelEventLike
+    from cron.cancellation import _CancelEventLike
 
 # Log-record parity with the origin module.
 logger = logging.getLogger("cron.scheduler")
@@ -140,6 +141,19 @@ def _get_media_send_timeout() -> int:
     return _DEFAULT_MEDIA_SEND_TIMEOUT if resolved is None else resolved
 
 
+def _media_scaled_timeout(base: float, media_files) -> float:
+    """``base`` widened for the on-disk ``(path, is_voice)`` attachments the way the gateway's own
+    upload deadline grows (``gateway.platforms.helpers.scaled_upload_deadline``): a platform answers
+    an upload only once the file arrived, so a fixed cap reported a delivered file as failed."""
+    from gateway.platforms.helpers import media_upload_seconds, scaled_upload_deadline
+    return scaled_upload_deadline(base, media_upload_seconds(path for path, _voice in media_files or ()))
+
+
+def _media_send_timeout_for(media_path) -> float:
+    """``_get_media_send_timeout()`` for one attachment, widened by its upload time."""
+    return _media_scaled_timeout(_get_media_send_timeout(), [(media_path, False)])
+
+
 def _get_session_db_timeout() -> float:
     """Bound on run_job's SessionDB init: HERMES_CRON_SESSION_DB_TIMEOUT env, then
     ``cron.session_db_timeout_seconds`` (in DEFAULT_CONFIG), then 10s. Unlike sibling timeouts,
@@ -196,7 +210,7 @@ def _posix_cron_script_argv(script: Path) -> tuple[list[str], dict[str, str]]:
     from hermes_cli._launchers import resolve_store_python
     from pm.environments import project_python
 
-    repo = Path(__file__).resolve().parents[1]
+    repo = Path(project_root_str())
     if resolve_store_python(repo) is None:
         return [sys.executable, str(script)], {}
     # project_python, not committed_venv as on Windows: a pre-PM venv selected before the first
@@ -228,7 +242,7 @@ def _windows_cron_python_invocation(python_exe: str) -> tuple[str, dict[str, str
     from hermes_cli._launchers import resolve_store_python
     from pm.environments import committed_venv, site_packages as dependency_site
 
-    repo = Path(__file__).resolve().parents[1]
+    repo = Path(project_root_str())
     managed_python = resolve_store_python(repo)
     if managed_python is not None:
         # Only the committed generation may overlay the store Python: ``selected_venv``
@@ -249,7 +263,7 @@ def _windows_cron_python_invocation(python_exe: str) -> tuple[str, dict[str, str
             interpreter = base_python
             env_overlay["VIRTUAL_ENV"] = str(venv_dir)
             pythonpath_entries = [
-                str(_sched.Path(__file__).resolve().parents[1]), str(site_packages)]
+                project_root_str(), str(site_packages)]
             existing_pythonpath = os.environ.get("PYTHONPATH", "")
             if existing_pythonpath:
                 pythonpath_entries.append(existing_pythonpath)
@@ -496,15 +510,21 @@ def _run_job_script(
     record whose own ``script_timeout_seconds`` bounds THIS run; omitted/None falls back to the
     profile-wide chain.
     """
+    from tools.context import host_feature_refusal
+    if refusal := host_feature_refusal("cron_scripts", "A cron script"):
+        return False, refusal
     path, err = _resolve_script_path(script_path)
     if path is None:
         return False, err
-    script_timeout = _get_script_timeout(job)
+    # Upstream's call shape is ``_get_script_timeout()`` and its stubs are 0-arg; the row's
+    # per-job rung takes an OPTIONAL job. Pass the job only when there is one, so a no-job run
+    # keeps the upstream call shape and both stub signatures hold (t_a97bae7e).
+    script_timeout = _get_script_timeout(job) if job is not None else _get_script_timeout()
     try:
         argv, env_overlay, err = _script_argv(path, interpreter)
         if argv is None:
             return False, err
-        from tools.environments.local import build_subprocess_env
+        from terminal_backends.local import build_subprocess_env
         # The decode pin lives at the READER (the Popen call below), NOT in ``**popen_kwargs``:
         # a splat is invisible to the AST decode guard, and a second ``encoding=`` in the dict
         # would collide with the call's own keyword on win32 (TypeError: multiple values).
@@ -514,6 +534,7 @@ def _run_job_script(
         # the reader thread and fails the whole run, discarding the output (#105582; the
         # Windows branch decodes as lossy UTF-8 per #45099).
         popen_kwargs: dict[str, Any] = {
+            # detached-spawn: ok — awaited; cancel and timeout tree-kill the group
             "start_new_session": True,
         }
         if sys.platform == "win32":
@@ -529,10 +550,11 @@ def _run_job_script(
         # env itself — no raw copy at the spawn site (test_subprocess_env_guard).
         env = build_subprocess_env(strip_launch_profile=True)
         env.update(env_overlay)
-        # The occurrence identity goes on LAST: the sanitizer inside build_subprocess_env
-        # strips Hermes-owned names (HERMES_CRON_*), so an overlay applied before it would
-        # vanish — the same reason env_overlay is applied here. ``identity`` is None for a
-        # caller with no fire (cron/monitor.py), which is not an error.
+        # The occurrence identity goes on LAST so the FIRE's values win over anything the built env
+        # inherited. The child-env sanitizer does NOT strip Hermes-owned names: a stale
+        # HERMES_CRON_* already in the launching process's env survives build_subprocess_env, so an
+        # overlay applied before it would be overwritten. ``identity`` is None for a caller with no
+        # fire (cron/monitor.py), which is not an error.
         env.update(identity or {})
         # Subprocess cwd only (default: scripts-dir parent). NEVER os.chdir() the process.
         # Use the job's workdir as the subprocess cwd when configured, otherwise default to the scripts-dir
@@ -552,7 +574,8 @@ def _run_job_script(
             if cancel_event is not None and cancel_event.is_set():
                 _terminate_cron_script_tree(proc)
                 _drain_script_pipes(proc)
-                return False, "Script cancelled because cron fire ownership was lost"
+                from cron.cancellation import cancel_reason
+                return False, f"Script cancelled: {cancel_reason(cancel_event)}"
             remaining = deadline - time.monotonic()
             if remaining <= 0:
                 _terminate_cron_script_tree(proc)

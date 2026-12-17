@@ -99,6 +99,11 @@ class TestProviderMapping:
         assert PROVIDER_TO_MODELS_DEV["xai"] == "xai"
         assert PROVIDER_TO_MODELS_DEV["xai-oauth"] == "xai"
 
+    def test_google_ai_ultra_uses_google_catalog(self):
+        assert PROVIDER_TO_MODELS_DEV["gemini"] == "google"
+        assert PROVIDER_TO_MODELS_DEV["google"] == "google"
+        assert PROVIDER_TO_MODELS_DEV["google-ai-ultra"] == "google"
+
 
 
 
@@ -883,24 +888,24 @@ class TestModelOverrides:
     def test_provider_key_accepts_either_id_space(self):
         """Override keyed by Hermes id resolves for models.dev id and back."""
         overrides = {
-            "copilot": {
+            "fireworks": {
                 "my-model": {"context_window": 111111},
             },
         }
         with self._setup_overrides(overrides):
             # Caller passes the models.dev id; config keyed by Hermes id.
-            result = _explicit_model_override("github-copilot", "my-model")
+            result = _explicit_model_override("fireworks-ai", "my-model")
         assert result is not None
         assert result["context_window"] == 111111
 
         overrides = {
-            "github-copilot": {
+            "fireworks-ai": {
                 "my-model": {"context_window": 222222},
             },
         }
         with self._setup_overrides(overrides):
             # Caller passes the Hermes id; config keyed by models.dev id.
-            result = _explicit_model_override("copilot", "my-model")
+            result = _explicit_model_override("fireworks", "my-model")
         assert result is not None
         assert result["context_window"] == 222222
 

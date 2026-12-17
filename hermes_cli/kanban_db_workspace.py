@@ -22,7 +22,7 @@ import contextlib
 
 from hermes_cli.worktree_ops import release_lsp_clients
 from hermes_cli.projects_db import sanitize_branch_name
-
+from utils.git import run_git
 if TYPE_CHECKING:
     from hermes_cli.kanban_db import Task
 
@@ -67,15 +67,7 @@ def _git(repo_root: Path, *args: str, timeout: int) -> subprocess.CompletedProce
     env = noninteractive_repo_git_env(repo_root)
     if env is None:
         return subprocess.CompletedProcess(["git", "-C", str(repo_root), *args], 1, "", FILTER_DISCOVERY_FAILED)
-    return subprocess.run(
-        ["git", "-C", str(repo_root), *args],
-        capture_output=True,
-        text=True, encoding='utf-8', errors='replace',
-        timeout=timeout,
-        check=False,
-        stdin=subprocess.DEVNULL,
-        env=env,
-    )
+    return run_git(["-C", str(repo_root), *args], cwd=None, env=env, timeout=timeout)
 
 
 def _has_active_children(conn: sqlite3.Connection, task_id: str) -> bool:
@@ -642,9 +634,10 @@ def _cleanup_worker_tmux(conn: sqlite3.Connection, task_id: str) -> None:
         out = subprocess.run(
             ["tmux", "list-panes", "-t", session, "-F", "#{pane_dead}"],
             capture_output=True, text=True, encoding='utf-8', errors='replace', timeout=5,
+            check=False,
         )
         if out.stdout.strip() == "1":
-            subprocess.run(["tmux", "kill-session", "-t", session], capture_output=True, timeout=5)
+            subprocess.run(["tmux", "kill-session", "-t", session], capture_output=True, timeout=5, check=False)
             _kb._log.debug("Killed stale tmux session: %s", session)
     except Exception:
         pass  # best-effort — never block completion
@@ -775,7 +768,11 @@ def no_repo_refusal(
     return (
         f"{SPAWN_FAILED_NO_REPO_PREFIX}{anchor}; a worktree card materialises "
         f"<repo>/.worktrees/{card}, so its anchor must be inside a git repository and this "
-        f"path is a plain folder.{who} Fix: either {fix_project}, or re-anchor this one card "
+        f"path is a plain folder.{who} Fix, in the order that usually applies: if this "
+        f"project's cards live IN that folder (doc + code projects: no worktree, no clone), "
+        f"anchor the card there instead (hermes kanban create ... --project {slug} "
+        f"--workspace dir:{anchor}) - a plain folder is a legitimate project primary. Only if "
+        f"the cards must carry a worktree: either {fix_project}, or re-anchor this one card "
         f"(hermes kanban retarget {card} --workspace worktree:<git-repo>). A project whose "
         "cards land in SEVERAL repos must name the repo per card rather than declare a "
         "primary folder. Not retried: no retry turns a folder into a repo."

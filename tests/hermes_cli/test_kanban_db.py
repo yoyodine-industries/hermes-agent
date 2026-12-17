@@ -13,7 +13,7 @@ from pathlib import Path
 
 import pytest
 
-import hermes_state_wal
+import sqlite_support
 from hermes_cli import kanban_db as kb
 from hermes_cli import kanban_db_connect as kbc
 from hermes_cli import kanban_db_dispatch as kbd
@@ -496,9 +496,11 @@ def test_storage_locked_exit_requeues_without_counting_failure(
         host = _kb._claimer_id().split(":", 1)[0]
         tid = kb.create_task(conn, title="sl", assignee="a")
 
-        # FAR more lock-stops than DEFAULT_FAILURE_LIMIT (2): if any counted, the
-        # card would be blocked/given up well before the loop ends.
-        for i in range(6):
+        # More lock-stops than DEFAULT_FAILURE_LIMIT (2): if any counted, the card would be
+        # given up well before the loop ends. Five is one under SURVIVAL_ATTEMPT_LIMIT (6):
+        # the survival bound is exercised by its own test below, because at six the card is
+        # PARKED BLOCKED (with the loss class named) -- never given up on the work.
+        for i in range(5):
             pid = 72000 + i
             kb.claim_task(conn, tid, claimer=f"{host}:w{i}")
             conn.execute(
@@ -524,6 +526,9 @@ def test_storage_locked_exit_requeues_without_counting_failure(
                 f"hit {i}: a lock-stop must not count a failure, "
                 f"got {task.consecutive_failures}"
             )
+            assert conn.execute(
+                "SELECT survival_failures FROM tasks WHERE id=?", (tid,)
+            ).fetchone()[0] == i + 1, f"hit {i}: the SURVIVAL budget must count it"
 
         # The stamped notice is what the respawn guard reads, and it must be free of
         # every blocker_auth word: the guard has to see the OUTCOME, not the prose.
@@ -593,17 +598,27 @@ def test_respawn_guard_defers_storage_locked_within_cooldown(
         assert kbd.check_respawn_guard(conn, tid) is None
 
 
-def test_storage_locked_cooldown_defaults_to_the_next_tick(kanban_home, monkeypatch):
-    """Default 0 is the contract's "immediately" and is what makes the fix cheap: the
-    reclaim pass has already re-queued the card on this tick and the dispatcher's own
-    cadence is the spacing, so nothing is consumed and there is no hot loop."""
+def test_storage_locked_cooldown_defaults_to_a_jittered_deferral(kanban_home, monkeypatch):
+    """The default is a real deferral, not "immediately": a worker the store lost must not
+    re-enter the same contention on the next tick. The per-task jitter is deterministic, so
+    every reader computes the same deadline for the same card; an explicit env value is
+    honoured verbatim (0 = next tick, for tests)."""
     import hermes_cli.kanban_db as _kb
 
     monkeypatch.delenv("HERMES_KANBAN_STORAGE_LOCKED_COOLDOWN_SECONDS", raising=False)
-    assert kbd.DEFAULT_STORAGE_LOCKED_COOLDOWN_SECONDS == 0
-    assert _kb._resolve_storage_locked_cooldown_seconds() == 0
+    assert kbd.DEFAULT_STORAGE_LOCKED_COOLDOWN_SECONDS == 120
+    assert kbd.STORAGE_LOCKED_COOLDOWN_JITTER_SECONDS == 30
+    # No task id → the bare base (legacy callers keep a predictable number).
+    assert _kb._resolve_storage_locked_cooldown_seconds() == 120
+    for tid in ("t_one", "t_two", "t_5800fe41"):
+        first = _kb._resolve_storage_locked_cooldown_seconds(tid)
+        assert 120 - 30 <= first <= 120 + 30, (tid, first)
+        # Deterministic across calls and processes: same card, same window.
+        assert _kb._resolve_storage_locked_cooldown_seconds(tid) == first
     monkeypatch.setenv("HERMES_KANBAN_STORAGE_LOCKED_COOLDOWN_SECONDS", "600")
-    assert _kb._resolve_storage_locked_cooldown_seconds() == 600
+    assert _kb._resolve_storage_locked_cooldown_seconds("t_one") == 600
+    monkeypatch.setenv("HERMES_KANBAN_STORAGE_LOCKED_COOLDOWN_SECONDS", "0")
+    assert _kb._resolve_storage_locked_cooldown_seconds("t_one") == 0
 
 
 @pytest.mark.parametrize(
@@ -697,11 +712,11 @@ def test_infrastructure_spawn_refusal_never_charges_the_card(
     never parks the card as a bare ``blocked``, the run is tagged
     ``infrastructure`` and the guard spaces the retries. A control spawn
     failure on the same card still counts."""
-    from tools import process_registry
+    from gateway import systemd_scope
 
-    monkeypatch.setattr(process_registry, "_is_supervised_gateway_process", lambda: True)
+    monkeypatch.setattr(systemd_scope, "_is_supervised_gateway_process", lambda: True)
     monkeypatch.setenv("INVOCATION_ID", "managed-gateway")
-    monkeypatch.setattr(process_registry, "_systemd_run_user_scope_available", lambda: False)
+    monkeypatch.setattr(systemd_scope, "_systemd_run_user_scope_available", lambda: False)
     monkeypatch.setenv("HERMES_KANBAN_RATE_LIMIT_COOLDOWN_SECONDS", "0")
 
     def spawn_via_real_boundary(task, workspace, board=None):
@@ -1324,7 +1339,7 @@ class TestSharedBoardPaths:
 
 
 # ---------------------------------------------------------------------------
-# NFS / network-filesystem fallback (see hermes_state_wal.apply_wal_with_fallback)
+# NFS / network-filesystem fallback (see sqlite_support.apply_wal_with_fallback)
 # ---------------------------------------------------------------------------
 
 def test_connect_falls_back_to_delete_on_locking_protocol(tmp_path, monkeypatch, caplog):
@@ -1354,16 +1369,15 @@ def test_connect_falls_back_to_delete_on_locking_protocol(tmp_path, monkeypatch,
 
     # These tests exercise the WAL-attempt path; assume a fixed SQLite so the
     # WAL-reset vulnerability gate doesn't short-circuit before the pragma.
-    import hermes_state_wal as _hermes_state_wal
     monkeypatch.setattr(
-        _hermes_state_wal, "is_sqlite_wal_reset_vulnerable",
+        sqlite_support, "is_sqlite_wal_reset_vulnerable",
         lambda version_info=None: False,
     )
-    _hermes_state_wal._wal_fallback_warned_paths.clear()
+    sqlite_support._wal_fallback_warned_paths.clear()
 
     # Clear module cache so a fresh connect() is attempted
     kb._INITIALIZED_PATHS.clear()
-    hermes_state_wal._wal_fallback_warned_paths.clear()
+    sqlite_support._wal_fallback_warned_paths.clear()
 
     real_connect = _sqlite3.connect
 
@@ -1414,10 +1428,10 @@ def test_connect_works_when_wal_is_silently_refused(tmp_path, monkeypatch, caplo
     monkeypatch.setattr(Path, "home", lambda: tmp_path)
 
     kb._INITIALIZED_PATHS.clear()
-    hermes_state_wal._wal_fallback_warned_paths.clear()
+    sqlite_support._wal_fallback_warned_paths.clear()
     # Assume a fixed SQLite so the WAL-reset gate doesn't short-circuit.
     monkeypatch.setattr(
-        hermes_state_wal, "is_sqlite_wal_reset_vulnerable",
+        sqlite_support, "is_sqlite_wal_reset_vulnerable",
         lambda version_info=None: False,
     )
 
@@ -1731,7 +1745,6 @@ def test_resolve_hermes_argv_prefers_module_form_over_path_shim(monkeypatch):
 
 
 
-
 def test_resolve_hermes_argv_module_actually_runs():
     """The fallback module name must be importable + runnable.
 
@@ -1753,9 +1766,12 @@ def test_resolve_hermes_argv_module_actually_runs():
     # The dispatcher always pins the install root on a module-form worker's
     # PYTHONPATH (_propagate_module_import_root), and `-P` deliberately keeps
     # cwd off sys.path, so the child must be launched the way it really is.
-    import pathlib
-    env = {**os.environ, "PYTHONPATH": str(pathlib.Path(kbd.__file__).resolve().parents[1])}
-    r = subprocess.run(argv + ["--version"], capture_output=True, text=True, timeout=30, env=env)
+    # A dead proxy keeps the child off the network: `--version` needs none.
+    offline = {**os.environ, "PYTHONPATH": str(Path(kbd.__file__).resolve().parents[1]),
+               "HTTPS_PROXY": "http://127.0.0.1:9", "https_proxy": "http://127.0.0.1:9",
+               "NO_PROXY": "", "no_proxy": ""}
+    r = subprocess.run(argv + ["--version"], capture_output=True, text=True, timeout=30,
+                       check=False, env=offline)
     assert r.returncode == 0, (
         f"`{' '.join(argv)} --version` failed (rc={r.returncode}); "
         f"stderr={r.stderr[:200]!r}"
@@ -1804,15 +1820,15 @@ def test_module_worker_ignores_a_worktree_copy_of_the_install_in_cwd(tmp_path):
 
 
 def test_default_spawn_pins_repo_root_on_module_worker_pythonpath(tmp_path, monkeypatch):
-    """A module-form worker must carry the import context that selected it.
+    """The dispatcher's worker must carry the import context of the install that spawned it.
 
-    ``_resolve_hermes_argv`` proves ``hermes_cli`` importable in the gateway,
-    where a store-python shim has the repo root on ``sys.path`` in-process;
-    the worker env scrub strips Hermes-owned PYTHONPATH entries, so the bare
-    ``sys.executable -m hermes_cli.main`` child died on import and the board
-    auto-blocked (#122299, #122487, #122500). The spawned env must put the
-    running install's root first on PYTHONPATH — and never for a resolved shim
-    path, which owns its own imports.
+    The worker is always ``sys.executable -m hermes_cli.kanban_worker_client`` (it only submits
+    the claim to the profile owner), and the worker env scrub strips Hermes-owned PYTHONPATH
+    entries, so a bare module child died on import and the board auto-blocked (#122299,
+    #122487, #122500). The spawned env must put the running install's root first on
+    PYTHONPATH. Main's carve-out for a resolved ``hermes`` shim path does not apply here: the
+    worker never runs the resolved CLI argv, so a ``$HERMES_BIN``/PATH shim can neither replace
+    the module child nor drop the pin.
     """
     import os
     import sys
@@ -1846,13 +1862,11 @@ def test_default_spawn_pins_repo_root_on_module_worker_pythonpath(tmp_path, monk
         claim_expires=None, tenant=None, branch_name=None,
     )
 
-    monkeypatch.setattr(kbd, "_resolve_hermes_argv", lambda: [sys.executable, "-m", "hermes_cli.main"])
-    kbd._default_spawn(task, str(tmp_path / "ws"))
-    assert captured["env"]["PYTHONPATH"].split(os.pathsep)[0] == root
-
-    monkeypatch.setattr(kbd, "_resolve_hermes_argv", lambda: ["/opt/hermes/bin/hermes"])
-    kbd._default_spawn(task, str(tmp_path / "ws"))
-    assert root not in captured["env"].get("PYTHONPATH", "").split(os.pathsep)
+    for resolved in ([sys.executable, "-m", "hermes_cli.main"], ["/opt/hermes/bin/hermes"]):
+        monkeypatch.setattr(kbd, "_resolve_hermes_argv", lambda resolved=resolved: resolved)
+        kbd._default_spawn(task, str(tmp_path / "ws"))
+        assert captured["cmd"][-3:] == [sys.executable, "-m", "hermes_cli.kanban_worker_client"]
+        assert captured["env"]["PYTHONPATH"].split(os.pathsep)[0] == root
 
 
 # ---------------------------------------------------------------------------

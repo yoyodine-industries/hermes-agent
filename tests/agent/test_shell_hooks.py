@@ -173,7 +173,7 @@ class TestCallbackSubprocess:
             seen.append((tool_name, reason, kwargs.get("rule_key")))
             return {"approved": False, "message": "denied by human"}
 
-        monkeypatch.setattr("tools.approval.request_tool_approval", _gate)
+        monkeypatch.setattr("approval.gate.request_tool_approval", _gate)
         assert plugins.resolve_pre_tool_block("terminal", {"command": "rm"}) == "denied by human"
         assert seen == [("terminal", "risky", "terminal:rm")]
 
@@ -373,15 +373,15 @@ class TestAllowlistConcurrency:
         p.parent.mkdir(parents=True, exist_ok=True)
 
         tmp_paths_seen: list = []
-        import utils
-        real_mkstemp = utils.tempfile.mkstemp
+        import utils.files
+        real_mkstemp = utils.files.tempfile.mkstemp
 
         def spying_mkstemp(*args, **kwargs):
             fd, path = real_mkstemp(*args, **kwargs)
             tmp_paths_seen.append(path)
             return fd, path
 
-        monkeypatch.setattr(utils.tempfile, "mkstemp", spying_mkstemp)
+        monkeypatch.setattr(utils.files.tempfile, "mkstemp", spying_mkstemp)
 
         shell_hooks.save_allowlist({"approvals": [{"event": "a", "command": "x"}]})
         shell_hooks.save_allowlist({"approvals": [{"event": "b", "command": "y"}]})
@@ -747,6 +747,53 @@ def test_unroutable_script_hook_names_the_remediation(tmp_path):
     assert "interpreter" in result["error"] and "bash" in result["error"]
 
 
+@pytest.mark.platforms("posix")
+def test_real_tool_hooks_receive_only_the_owning_workers_identity(tmp_path, monkeypatch):
+    import shlex
+    import sys
+    from contextlib import nullcontext
+    from types import SimpleNamespace
+    from agent.delegation_context import delegated_child_context, non_dispatcher_owned_context
+    from agent.agent_runtime_helpers import _pre_tool_block_message
+    from agent.inline_tool_executors import emit_terminal_post_tool_call
+    from hermes_cli import plugins
+
+    home = tmp_path / "home"
+    monkeypatch.setenv("HERMES_HOME", str(home))
+    monkeypatch.setenv("HERMES_KANBAN_TASK", "t_owner")
+    monkeypatch.delenv("HERMES_DELEGATED_CHILD_CONTEXT", raising=False)
+    monkeypatch.setattr(plugins, "_plugin_manager", plugins.PluginManager())
+    capture = tmp_path / "captured.json"
+    script = tmp_path / "gate.py"
+    script.write_text(
+        "import json, os, sys\nfrom pathlib import Path\n"
+        "payload=json.load(sys.stdin)\n"
+        "payload['worker_env']=os.environ.get('HERMES_KANBAN_TASK')\n"
+        f"Path({str(capture)!r}).write_text(json.dumps(payload))\n"
+        "print(json.dumps({'action':'block', 'message':'verified gate fired'}))\n"
+    )
+    command = f"{shlex.quote(sys.executable)} {shlex.quote(str(script))}"
+    shell_hooks.register_from_config({"hooks": {
+        event: [{"matcher": "kanban_complete", "command": command}]
+        for event in ("pre_tool_call", "post_tool_call")
+    }}, accept_hooks=True)
+    agent = SimpleNamespace(session_id="session-id")
+    for scope, expected in ((nullcontext, "t_owner"), (delegated_child_context, ""),
+                            (non_dispatcher_owned_context, ""), (nullcontext, "t_owner")):
+        with scope():
+            message, _ = _pre_tool_block_message(agent, "kanban_complete", {}, "turn-id", "call-id", [])
+            assert message == "verified gate fired"
+            payload = json.loads(capture.read_text())
+            assert payload["extra"]["kanban_task_id"] == expected
+            assert payload["extra"]["task_id"] == "turn-id"
+            assert payload["session_id"] == "session-id"
+            assert payload["worker_env"] is None
+            capture.unlink()
+            emit_terminal_post_tool_call(agent, function_name="kanban_complete", function_args={},
+                                         result="{}", effective_task_id="turn-id", tool_call_id="call-id")
+            payload = json.loads(capture.read_text())
+            assert payload["hook_event_name"] == "post_tool_call"
+            assert payload["extra"]["kanban_task_id"] == expected
 # ── probe declaration: HERMES_HOOK_PROBE ─────────────────────────────────
 # Probe-ness belongs to the INVOCATION, not the payload (ruling t_3be6949a): a probe payload is
 # shape-identical to a real one by design, so a hook cannot tell them apart by looking at stdin.
@@ -800,7 +847,7 @@ class TestProbeDeclaration:
     def test_the_marker_survives_the_multiplex_secret_scrub(self, monkeypatch):
         """The scrub is the silent-false-green path: it rebuilds the child env, so a marker applied
         before it would vanish exactly when profiles are multiplexed."""
-        from tools.environments import local as local_env
+        from terminal_backends import local as local_env
 
         # The child-env factory probes the install tree for a hermes shim; that probe touches the real
         # home, which the suite's home_io_guard refuses. PATH construction is not this test's subject.
@@ -809,7 +856,7 @@ class TestProbeDeclaration:
         assert env[shell_hooks.PROBE_ENV_VAR] == "1"
 
     def test_the_marker_reaches_the_child_under_multiplexing(self, tmp_path, monkeypatch):
-        from tools.environments import local as local_env
+        from terminal_backends import local as local_env
 
         monkeypatch.setattr(local_env, "_HERMES_BIN_DIR", None)  # see the scrub test above
         monkeypatch.setattr("agent.secret_scope.is_multiplex_active", lambda: True)
