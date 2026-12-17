@@ -11,46 +11,54 @@ The cases below pin the class (and its boundary: a person's ordinary turn still 
 the settle's receipt - the resolution id the census prints, which makes a double-run visible as
 the SAME id rather than a second decision.
 
-Real ``SessionStore`` SQLite; no store monkeypatching.
+Real ``SessionStore`` SQLite through the persistence interface; no store monkeypatching.
 """
+import json
 import sqlite3
-from pathlib import Path
 
 import pytest
 
 from gateway.config import GatewayConfig
 from gateway.session import SessionStore
 from gateway.session_unattended_unknown import (is_unattended, settle_recovered_unattended)
-from hermes_state_runtime import (RuntimeStoreError, admit_session_input, begin_runtime_epoch,
-                                  claim_session_input, get_session_admission)
+from persistence.conversation.sessions import NewSession
+from persistence.core.errors import AuthorityRefusal
+from persistence_assembly import store_location
 
 PERSON = 'uid:502'
 
 
-def _db(tmp_path, monkeypatch):
+def _store(tmp_path, monkeypatch):
     monkeypatch.setenv('HERMES_HOME', str(tmp_path))
     store = SessionStore(tmp_path / 'sessions', GatewayConfig())
-    db = store._db
-    db.create_session('s', source='gateway')
-    return db
+    persistence = store.persistence
+    assert persistence is not None
+    persistence.sessions.create(NewSession(session_id='s', source='gateway'))
+    return persistence
 
 
-def _admit(db, epoch, *, finite, text='pass'):
+def _admit(persistence, epoch, *, finite, text='pass'):
     payload = {'text': text}
     if finite:
         payload['finite'] = True
-    return admit_session_input(db, epoch=epoch, principal_id=PERSON, session_id='s',
-                               request_id='req-%s' % text, payload=payload)
+    row, _created = persistence.admissions.admit(
+        epoch=epoch, principal_id=PERSON, session_id='s',
+        request_id='req-%s' % text, payload=payload)
+    return row
 
 
-def _lose(db, admission_id):
-    """The shape a lost turn leaves: claimed (started) and then fenced unknown by its owner."""
-    db._execute_write(lambda conn: conn.execute(
-        "UPDATE session_admissions SET status='unknown' WHERE admission_id=?", (admission_id,)))
+def _lose_across_restart(persistence, epoch, admission_id):
+    """The shape a lost turn leaves across an owner restart: claimed, then the next owner epoch
+    fences it ``unknown`` through the real boot recovery before any FIFO is scheduled."""
+    persistence.admissions.claim(epoch=epoch, session_id='s')
+    rotated = persistence.runtime.begin_epoch(instance_id='owner-2')
+    assert persistence.admissions.recover(epoch=rotated) == 1
+    assert persistence.admissions.get(admission_id=admission_id).status == 'unknown'
+    return rotated
 
 
-def _resolution(db, admission_id):
-    with db._read_ctx() as conn:
+def _resolution(persistence, admission_id):
+    with sqlite3.connect(store_location(persistence.scope)) as conn:
         row = conn.execute('SELECT value FROM state_meta WHERE key=?',
                            ('session_input.resolution.v1.%s' % admission_id,)).fetchone()
     return row[0] if row else None
@@ -67,33 +75,32 @@ def test_a_persons_ordinary_turn_is_still_attended():
 
 
 def test_the_release_edge_settles_a_lost_finite_pass_and_records_one_resolution(tmp_path, monkeypatch):
-    db = _db(tmp_path, monkeypatch)
-    epoch = begin_runtime_epoch(db, instance_id='owner-1')
-    row = _admit(db, epoch, finite=True)
-    claim_session_input(db, epoch=epoch, session_id='s')
-    _lose(db, row['admission_id'])
+    persistence = _store(tmp_path, monkeypatch)
+    epoch = persistence.runtime.begin_epoch(instance_id='owner-1')
+    row = _admit(persistence, epoch, finite=True)
+    rotated = _lose_across_restart(persistence, epoch, row.admission_id)
 
-    assert settle_recovered_unattended(db, epoch) == 1
-    settled = get_session_admission(db, admission_id=row['admission_id'])
-    assert (settled['status'], settled['outcome']) == ('terminal', 'interrupted')
-    receipt = _resolution(db, row['admission_id'])
-    import json
+    assert settle_recovered_unattended(persistence, rotated) == 1
+    settled = persistence.admissions.get(admission_id=row.admission_id)
+    assert (settled.status, settled.outcome) == ('terminal', 'interrupted')
+    receipt = _resolution(persistence, row.admission_id)
     record = json.loads(receipt)
-    assert record['edge'] == 'boot' and record['seq'] == row['seq'] and record['resolution_id']
+    assert record['edge'] == 'boot' and record['seq'] == row.seq and record['resolution_id']
     # idempotent: nothing left to settle, and the receipt is ONE id, not a second decision
-    assert settle_recovered_unattended(db, epoch) == 0
-    assert _resolution(db, row['admission_id']) == receipt
+    assert settle_recovered_unattended(persistence, rotated) == 0
+    assert _resolution(persistence, row.admission_id) == receipt
 
 
 def test_a_lost_persons_turn_still_pauses_the_claim_and_the_refusal_names_the_row(tmp_path, monkeypatch):
-    db = _db(tmp_path, monkeypatch)
-    epoch = begin_runtime_epoch(db, instance_id='owner-1')
-    row = _admit(db, epoch, finite=False, text='mine')
-    claim_session_input(db, epoch=epoch, session_id='s')
-    _lose(db, row['admission_id'])
+    persistence = _store(tmp_path, monkeypatch)
+    epoch = persistence.runtime.begin_epoch(instance_id='owner-1')
+    row = _admit(persistence, epoch, finite=False, text='mine')
+    rotated = _lose_across_restart(persistence, epoch, row.admission_id)
 
-    assert settle_recovered_unattended(db, epoch) == 0  # a person's row is not ours to settle
-    with pytest.raises(RuntimeStoreError) as caught:
-        claim_session_input(db, epoch=epoch, session_id='s')
+    assert settle_recovered_unattended(persistence, rotated) == 0  # a person's row is not ours to settle
+    with pytest.raises(AuthorityRefusal) as caught:
+        persistence.admissions.claim(epoch=rotated, session_id='s')
     assert caught.value.reason == 'unknown_execution'
-    assert caught.value.detail == 'seq=%d cleared_by=none' % row['seq']
+    assert caught.value.field == 'admission_id'
+    assert row.admission_id in caught.value.detail
+    assert 'seq=%d cleared_by=none' % row.seq in caught.value.detail
