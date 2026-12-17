@@ -8,14 +8,13 @@ the singleton lock and the health telemetry; everything that only needs the
 from __future__ import annotations
 
 import contextlib
-import os
 import sqlite3
 import time
 from dataclasses import asdict, dataclass, field
 from pathlib import Path
 from typing import Any, Optional
 
-from gateway.kanban_watchers_common import _board_slugs, _positive_int_setting, logger
+from gateway.kanban_watchers_common import _board_slugs, _cap_int, _positive_int_setting, logger
 
 # The reserved key of ``kanban.max_spawn_by_board`` that names the ceiling for
 # every board the map does NOT name. One definition lives in the budget module
@@ -224,7 +223,12 @@ _CORRUPT_DB_MARKERS = ("file is not a database", "database disk image is malform
 
 @dataclass
 class _DispatcherSettings:
-    """``kanban.*`` dispatch settings, read once at boot (restart to apply)."""
+    """``kanban.*`` dispatch settings, resolved at boot.
+
+    The concurrency caps (``max_spawn``, ``max_in_progress``,
+    ``max_in_progress_per_profile``) are re-read every tick by
+    :meth:`_KanbanDispatcher.refresh_caps`; everything else needs a restart.
+    """
 
     interval: float
     max_spawn: Any
@@ -364,8 +368,16 @@ def _parse_max_spawn_by_board(kanban_cfg: dict, kb: Any) -> dict:
     return parsed
 
 
-def _resolve_dispatcher_settings(kanban_cfg: dict, kb: Any) -> _DispatcherSettings:
-    """Parse and log the dispatcher settings in their established order."""
+def _resolve_dispatcher_settings(
+    kanban_cfg: dict, kb: Any, host_kanban_cfg: Optional[dict] = None
+) -> _DispatcherSettings:
+    """Parse and log the dispatcher settings in their established order.
+
+    ``kanban_cfg`` is the ``kanban:`` block of the profile this gateway runs
+    under. ``host_kanban_cfg`` overrides the ROOT (host) block read — for tests,
+    and for a caller that already holds it; production leaves it ``None`` so the
+    host block is read from the root config, whoever the gateway runs as.
+    """
     try:
         interval = float(kanban_cfg.get("dispatch_interval_seconds", 60) or 60)
     except (ValueError, TypeError):
@@ -374,25 +386,47 @@ def _resolve_dispatcher_settings(kanban_cfg: dict, kb: Any) -> _DispatcherSettin
         interval = 60.0
     interval = max(interval, 1.0)  # sanity floor — tighter than this is a footgun
 
-    max_spawn = kanban_cfg.get("max_spawn")
-    if max_spawn is not None:
-        logger.info("kanban dispatcher: max_spawn=%s", max_spawn)
+    # THE CEILING IS A HOST PROPERTY (card t_001338fa): the caps resolve from the
+    # ROOT config as the baseline, narrowed per key by the profile this gateway
+    # runs under, and never fall back to None (= unlimited) when that profile
+    # carries no ``kanban:`` block. A dispatcher booted as a lane seat therefore
+    # enforces the same ceiling as one booted as the root profile.
+    #
+    # The per-BOARD ceilings (``kanban.max_spawn_by_board``) are the same class
+    # of property and were the remaining caller-owned arm: they were parsed from
+    # the ACTIVE PROFILE's block and applied verbatim, so a lane seat could raise
+    # one board above the host's ceiling. Both raw maps are parsed here for the
+    # gateway's own warnings and board-inventory check; the narrow-only merge
+    # (profile may lower a board, never raise it) belongs to the resolver, and
+    # both enforcement and measurement read its one resolved map.
+    kbd = _kbd()
+    host_cfg = dict(host_kanban_cfg) if isinstance(host_kanban_cfg, dict) else kbd.host_kanban_config()
+    host_cfg["max_spawn_by_board"] = _parse_max_spawn_by_board(host_cfg, kb)
+    profile_cfg = dict(kanban_cfg) if isinstance(kanban_cfg, dict) else {}
+    profile_cfg["max_spawn_by_board"] = _parse_max_spawn_by_board(profile_cfg, kb)
+    caps = kbd.resolve_dispatch_caps(profile_cfg, host_cfg)
+    max_spawn = caps["max_spawn"]
+    logger.info(
+        "kanban dispatcher: max_spawn=%s (host baseline max_spawn=%s, clamped_from_profile=%s)",
+        max_spawn, caps["host_baseline"]["max_spawn"], caps["clamped_to_host"] or "none",
+    )
 
     # Per-board overrides of the ceiling above (operator ask: skew bandwidth to
-    # one board without a second host-wide dial). Parsed once at boot alongside
-    # the rest; every other board keeps ``max_spawn``. The key is logged by the
-    # parser itself, so a live boot names the board-cap line it resolved.
-    max_spawn_by_board = _parse_max_spawn_by_board(kanban_cfg, kb)
+    # one board without a second host-wide dial), already resolved host-baseline +
+    # profile-narrowed. Every other board keeps ``max_spawn``. The parser above
+    # already named any board-cap line it dropped, so a live boot is not silent.
+    max_spawn_by_board = caps["max_spawn_by_board"]
 
     # Cap simultaneously running tasks so slow workers don't pile up and time
     # out. Explicit config wins; otherwise a memory-derived default (unbounded
-    # fan-out swap-thrashes small hosts), or None where total memory can't be read.
-    max_in_progress = _positive_int_setting(kanban_cfg, "max_in_progress")
-    effective_max_in_progress = _kbd().resolve_max_in_progress(max_in_progress)
-    if max_in_progress is None and effective_max_in_progress is not None:
+    # fan-out swap-thrashes small hosts), or the fail-closed host floor where
+    # total memory can't be read — never None (card t_001338fa).
+    configured_max_in_progress = _positive_int_setting(kanban_cfg, "max_in_progress")
+    effective_max_in_progress = caps["max_in_progress"]
+    if configured_max_in_progress is None:
         logger.info(
-            "kanban dispatcher: kanban.max_in_progress unset; using "
-            "memory-derived default max_in_progress=%d "
+            "kanban dispatcher: kanban.max_in_progress unset for this caller; using "
+            "host-resolved max_in_progress=%d "
             "(set kanban.max_in_progress in config.yaml to override)",
             effective_max_in_progress,
         )
@@ -439,12 +473,77 @@ def _resolve_dispatcher_settings(kanban_cfg: dict, kb: Any) -> _DispatcherSettin
         reconcile_orphans=bool(kanban_cfg.get("reconcile_orphans", True)),
         default_assignee=default_assignee,
         # Per-profile concurrency cap: no single profile's local model / API
-        # quota / browser pool gets overwhelmed by a fan-out.
-        max_in_progress_per_profile=_positive_int_setting(kanban_cfg, "max_in_progress_per_profile"),
+        # quota / browser pool gets overwhelmed by a fan-out. Host baseline,
+        # narrowed by this caller (card t_001338fa).
+        max_in_progress_per_profile=caps["max_in_progress_per_profile"],
         # Per-board overrides of max_spawn (slug -> ceiling); unnamed boards keep
         # max_spawn. Resolved per tick by max_spawn_for_board().
         max_spawn_by_board=max_spawn_by_board,
     )
+
+
+class _UntrustedCapRead(Exception):
+    """This tick's config read cannot replace the live caps; the message names why."""
+
+
+def _spawn_cap(raw: Any) -> Optional[int]:
+    # bool is an int subclass, and ``max_spawn: yes`` is a typo, not a cap of 1.
+    if raw is None or (isinstance(raw, int) and not isinstance(raw, bool)):
+        return raw
+    raise _UntrustedCapRead(f"kanban.max_spawn={raw!r} is not an integer")
+
+
+def _positive_cap(key: str, raw: Any) -> Optional[int]:
+    value = _cap_int(raw)
+    if raw is not None and value is None:
+        raise _UntrustedCapRead(f"kanban.{key}={raw!r} is not an integer >= 1")
+    return value
+
+
+_LIVE_CAP_PARSERS = {
+    "max_spawn": _spawn_cap,
+    "max_in_progress": lambda raw: _kbd().resolve_max_in_progress(_positive_cap("max_in_progress", raw)),
+    "max_in_progress_per_profile": lambda raw: _positive_cap("max_in_progress_per_profile", raw),
+}
+
+
+def _live_caps(load_config) -> dict:
+    """The three caps from a fresh config read; raises ``_UntrustedCapRead`` instead of guessing."""
+    from hermes_cli.config import get_config_path, read_raw_config
+    from hermes_cli.config_backend import config_cache_version_or_none
+    from hermes_cli.config_read_errors import FailedConfigRead
+    path = get_config_path()
+    try:
+        before = config_cache_version_or_none(path)
+        raw, cfg = read_raw_config(), load_config()
+        after = config_cache_version_or_none(path)
+    except Exception as exc:  # health: allow BLE001 -- load_config can raise OSError/YAML/decode mid-write; the last good caps must keep serving
+        raise _UntrustedCapRead(f"cannot load config: {exc}") from exc
+    # Two reads: a save landing between them pairs one file's checks with another file's caps.
+    # The signature catches a save that changed the bytes or the timestamps.
+    if before != after:
+        raise _UntrustedCapRead("config.yaml changed during the read")
+    if isinstance(cfg, FailedConfigRead) or isinstance(raw, FailedConfigRead):
+        raise _UntrustedCapRead("config.yaml could not be read")
+    if not raw:
+        raise _UntrustedCapRead("config.yaml is empty")
+    kanban_cfg = cfg.get("kanban")
+    # The loader ignores a bare ``kanban:`` (a file cut off mid-save), so check the file itself.
+    if not isinstance(kanban_cfg, dict) or ("kanban" in raw and not isinstance(raw["kanban"], dict)):
+        raise _UntrustedCapRead("the kanban section is not a mapping")
+    # A truncate-then-restore of the same bytes inside one coarse-clock tick leaves the signature
+    # unchanged, so the file the checks read must also vouch for the load: the loader never drops
+    # a cap the file sets, and a load that did came from the truncated file. A key the managed
+    # overlay sets (``null`` included) legitimately replaces the file's value, so it is exempt.
+    from hermes_cli.managed_scope import load_managed_config
+    managed_kanban = (load_managed_config() or {}).get("kanban")
+    managed_keys = managed_kanban.keys() if isinstance(managed_kanban, dict) else ()
+    raw_kanban = raw.get("kanban") or {}
+    dropped = [key for key in _LIVE_CAP_PARSERS if key not in managed_keys
+               and raw_kanban.get(key) is not None and kanban_cfg.get(key) is None]
+    if dropped:
+        raise _UntrustedCapRead(f"the load lost kanban.{dropped[0]} that config.yaml sets (a save interleaved it)")
+    return {key: parse(kanban_cfg.get(key)) for key, parse in _LIVE_CAP_PARSERS.items()}
 
 
 class _KanbanDispatcher:
@@ -466,6 +565,40 @@ class _KanbanDispatcher:
         # more boards have work than the host budget has free slots, the board
         # left out this tick is a different board next tick.
         self.rotation_cursor = 0
+        # ``auto_decompose_tick`` hands every board the SAME host-wide allowance,
+        # so its board order needs the same treatment under its OWN cursor: both
+        # ticks run once per gateway tick, and sharing ``rotation_cursor`` would
+        # advance the spawn tie-break twice per tick.
+        self.decompose_rotation_cursor = 0
+        self._cap_read_warned = False
+
+    def refresh_caps(self, load_config) -> None:
+        """Re-read the concurrency caps so a config edit applies on the next tick.
+
+        A frozen boot snapshot meant editing ``kanban.max_in_progress`` needed a
+        gateway restart, and a restart strands in-flight workers. A removed key
+        returns to its boot meaning (``max_spawn`` unset, the memory-derived
+        ``max_in_progress`` default, no per-profile cap). A read that cannot be
+        trusted keeps every current cap: an unreadable or empty file (an editor
+        mid-save truncates before it writes, and the loader's defaults would
+        lift a ``max_spawn: 0`` pause), a ``kanban`` section that is not a
+        mapping, or a cap that is not a valid number (a string ``max_spawn``
+        made every tick raise). Warned once per bad stretch, not per tick.
+        """
+        try:
+            live = _live_caps(load_config)
+        except _UntrustedCapRead as exc:
+            if not self._cap_read_warned:
+                logger.warning("kanban dispatcher: cap re-read skipped (%s); keeping the current caps", exc)
+                self._cap_read_warned = True
+            return
+        self._cap_read_warned = False
+        for key, value in live.items():
+            old = getattr(self.settings, key)
+            if value != old:
+                logger.info("kanban dispatcher: %s %s -> %s (config changed; applies without a restart)",
+                            key, old, value)
+                setattr(self.settings, key, value)
 
     def _board_slugs(self) -> list:
         """Boards the dispatcher may serve — estate/scratch boards are EXCLUDED.
@@ -501,6 +634,29 @@ class _KanbanDispatcher:
             except Exception:
                 continue  # unreadable admission = not admitted
         return out
+
+    def decompose_board_order(self) -> list:
+        """This tick's auto-decompose board order: each board a turn at the head.
+
+        ``auto_decompose_tick`` spends ONE host-wide ``auto_decompose_per_tick``
+        allowance across every board it visits. With a fixed order the first board
+        holding triage work spends that whole allowance on every tick, so a board
+        later in the list is decomposed only once the earlier board's triage queue
+        drains — until then it looks idle rather than starved, with no refusal and
+        no log line to show it. Rotating the starting offset gives every board a
+        turn at the head of the shared budget.
+
+        Nothing else moves: the cap stays host-wide (rotation decides who spends
+        it, never how much), every board is still visited (a board with no triage
+        work is a step in the loop, not a skip), and a single-board host returns
+        its list untouched.
+        """
+        slugs = self._board_slugs()
+        if len(slugs) < 2:
+            return slugs
+        offset = self.decompose_rotation_cursor % len(slugs)
+        self.decompose_rotation_cursor = offset + 1
+        return slugs[offset:] + slugs[:offset]
 
     def board_db_fingerprint(self, slug: str) -> tuple[str, int | None, int | None]:
         from hermes_cli import kanban_db as _kb
@@ -906,6 +1062,7 @@ class _KanbanDispatcher:
         """
         try:
             from hermes_cli import kanban_decompose as _decomp
+            from hermes_cli.kanban_db import scoped_current_board
         except Exception as exc:  # pragma: no cover
             logger.warning("kanban auto-decompose: import failed (%s); skipping", exc)
             return 0
@@ -913,14 +1070,13 @@ class _KanbanDispatcher:
         successes = 0
         from hermes_cli import kanban_db as _kb
         with _default_profile_secret_scope(), _kb.pin_first_board_resolution():
-            for slug in self._board_slugs():
+            for slug in self.decompose_board_order():
                 if attempted >= auto_decompose_per_tick:
                     break
-                # Pin the board via env for the call: the decomposer connects
-                # with no board kwarg (same pattern as the dashboard specify endpoint).
-                prev_env = os.environ.get("HERMES_KANBAN_BOARD")
-                try:
-                    os.environ["HERMES_KANBAN_BOARD"] = slug
+                # The decomposer connects with no board kwarg. Pin the board for this context only: an
+                # env pin is process-wide, so for the whole aux-LLM call every gateway turn, kanban tool
+                # and spawned subprocess that names no board would resolve this one instead.
+                with scoped_current_board(slug):
                     try:
                         triage_ids = _decomp.list_triage_ids()
                     except Exception as exc:
@@ -931,11 +1087,6 @@ class _KanbanDispatcher:
                             break
                         attempted += 1
                         successes += self._decompose_one(_decomp, slug, tid)
-                finally:
-                    if prev_env is None:
-                        os.environ.pop("HERMES_KANBAN_BOARD", None)
-                    else:
-                        os.environ["HERMES_KANBAN_BOARD"] = prev_env
         return successes
 
     @staticmethod

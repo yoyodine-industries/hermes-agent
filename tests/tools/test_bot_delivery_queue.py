@@ -74,10 +74,14 @@ def _settled_path(home, n):
 
 # ---------------------------------------------------------------- vocabulary
 def test_no_target_busy_in_vocabulary():
-    assert len(q.STATUSES) == 7
+    # 8 since t-76be5e4334: `deferred` is a first-class state (a retryable refusal waiting out
+    # its backoff), and `target_busy` is still NOT a status -- contention is expressed as
+    # `queued` + a status_detail, which is why the count is 8 and not 9.
+    assert len(q.STATUSES) == 8
     assert "target_busy" not in q.STATUSES
     assert set(q.STATUSES) == {
         "queued",
+        "deferred",
         "running",
         "delivered",
         "failed",
@@ -165,7 +169,7 @@ def test_capacity_per_profile_is_32(tmp_path):
     with pytest.raises(q.QueueFullError) as excinfo:
         _admit(tmp_path, 99, sender="sender-99")
     assert excinfo.value.reason == "queue_full"
-    assert "queue full (32 per profile" in str(excinfo.value)
+    assert "cap per_profile (32)" in str(excinfo.value)
     assert excinfo.value.retry_after_seconds == 60.0
     # no reservation was taken: the 33rd delivery left nothing behind
     assert q.queue_depth(tmp_path, target_profile="bravo") == 32
@@ -192,7 +196,7 @@ def test_the_refusal_names_its_producer_and_its_measurement(tmp_path):
     assert "at tools.bot_delivery_queue:admit" in text
     assert str(q.delivery_root(tmp_path)) in text
     # the cap is still named, and the retry advice is unchanged for a sender-side refusal
-    assert "32 per profile" in text and "safe to retry" in text
+    assert "cap per_profile (32)" in text and "safe to retry" in text
 
 
 def test_check_capacity_names_itself_not_admit(tmp_path):
@@ -215,7 +219,7 @@ def test_a_bare_detail_prints_no_dangling_evidence():
     """Back-compat: a caller that knows no producer still gets a clean sentence (no ``; `` stub)."""
     text = q.queue_full_detail()
     assert text.startswith("queue full (")
-    assert "measured" not in text and " at " not in text
+    assert "measured" not in text and " at tools." not in text
     assert "; ; " not in text and "();" not in text
 
 
@@ -696,16 +700,19 @@ def test_queue_full_envelope_names_the_cap_that_fired():
         {**base, "limit_kind": q.LIMIT_PER_SENDER, "limit": 8})
     assert per_sender["result"] == q.RESULT_FAILED
     assert per_sender["retryable"] is True
-    assert "8 pending from this sender" in per_sender["detail"]
-    assert "per profile" not in per_sender["detail"]
+    assert "cap per_sender (8)" in per_sender["detail"]
+    assert "per_profile" not in per_sender["detail"]
 
     per_profile = q.build_envelope(
         {**base, "limit_kind": q.LIMIT_PER_PROFILE, "limit": q.max_per_profile()})
-    assert f"{q.max_per_profile()} per profile" in per_profile["detail"]
+    assert f"cap per_profile ({q.max_per_profile()})" in per_profile["detail"]
 
-    # A row that lost the fired cap (an older record) reads as it always did.
+    # A row that lost the fired cap (an older record) must NOT be given the historical
+    # per-profile reading: a specific value derived from absence is what sent the operator to
+    # raise the wrong limit twice (t-37b8e0c562 b/c).
     legacy = q.build_envelope(base)
-    assert f"{q.max_per_profile()} per profile" in legacy["detail"]
+    assert q.CAP_UNKNOWN_LITERAL in legacy["detail"]
+    assert "per_profile" not in legacy["detail"]
 
 # --------------------------------------------------------------------------------------
 # THE OBSERVATION AND THE STORE MUST BE THE SAME OBJECT (evidence from the live host,
@@ -729,7 +736,7 @@ def test_the_observation_carries_THE_INSTANT_it_was_taken(tmp_path):
     assert err.as_of_ns is not None and before <= err.as_of_ns <= q.time.time_ns()
     text = str(err)
     assert "as of " in text and text.rstrip().endswith("Z") is False  # instant sits mid-sentence
-    stamp = text.split("as of ", 1)[1].split()[0].rstrip(";,)")
+    stamp = text.split("as of ", 1)[1].split()[0].rstrip(";, )")
     assert stamp.endswith("Z") and len(stamp) == len("2026-11-11T16:45:40.940Z")
     assert stamp == q.iso_ns(err.as_of_ns), "the printed instant must be the stamped one"
 
