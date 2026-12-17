@@ -31,7 +31,7 @@ import logging
 import time
 from contextlib import contextmanager, nullcontext
 from pathlib import Path
-from typing import Any, ContextManager, Dict, Iterator, Optional, Tuple, cast
+from typing import Any, Callable, ContextManager, Iterator, Optional, cast
 
 from tools import bot_delivery_queue as delivery_queue
 from tools import bot_delivery_strand_alert as strand_alert
@@ -50,15 +50,42 @@ IN_CALL_DRAIN_MIN_SECONDS = 1.0
 SWEEP_DRAIN_BUDGET_SECONDS = 60.0
 
 
-def delivery_run_kwargs(record: dict[str, Any]) -> Dict[str, Any]:
+def delivery_run_kwargs(record: dict[str, Any]) -> dict[str, Any]:
     """Run kwargs for a delivery with no live request behind it (§2.5).
 
     A drained record carries its own message and target session, so the turn is
     replayed into that session with the session's stored runtime selection --
     there is no sender body to re-read and no request-scoped model lock to honour.
+
+    A delivery that was RECOVERED spends one replay, and the announcer tells the
+    reader WHY in exactly one line prefixed to the payload (ruling A7), on the
+    attempt that actually runs -- a per-tick note anywhere else would be either
+    invisible or repeated. The wording follows the evidence, because the two doors
+    that spend that budget leave different histories (review round 1, finding 2):
+
+    * the sweep recovered a claim that provably never started a turn -- the payload
+      was never read, and the line says so;
+    * ``reoffer_ambiguous`` resent a delivery whose earlier attempt DID start a turn
+      and was interrupted before it settled -- the sender has just been told that
+      attempt MAY have been read, so the announcement must not claim otherwise.
     """
+    message = record.get("message") or ""
+    if delivery_queue.recovery_replays(record) >= 1:
+        created_ns = int(record.get("created_at") or 0)
+        minutes = round(max(0.0, (time.time_ns() - created_ns) / 60_000_000_000))
+        if delivery_queue.never_started_a_turn(record):
+            announcement = (
+                f"[delayed {minutes}m: this delivery's claim was orphaned before any turn "
+                f"started; the queue re-offered it once]"
+            )
+        else:
+            announcement = (
+                f"[delayed {minutes}m: this delivery was re-offered once after its "
+                f"earlier attempt was interrupted; that attempt may have been read]"
+            )
+        message = f"{announcement}\n{message}"
     return {
-        "user_message": record.get("message") or "",
+        "user_message": message,
         "ephemeral_system_prompt": None,
         "session_id": record.get("target_session_id"),
         "gateway_session_key": None,
@@ -132,14 +159,136 @@ def target_profile_scope(adapter: Any, record: dict[str, Any]) -> Iterator[None]
         _api_request_profile.reset(token)
 
 
+#: ``status_detail`` on a delivery the Bot Chat's own FIFO owns after this call's budget: the
+#: message is durably admitted there and will run there, so the record must never be re-offered
+#: (a re-offer would deliver it a second time).
+STATUS_DETAIL_CHAT_FIFO = "bot_chat_fifo"
+
+
+async def _bot_chat_turn(
+    adapter: Any, session_id: str, message: str, author: Any
+) -> Optional[dict[str, Any]]:
+    """Admit *message* through the canonical Bot Chat's own FIFO; ``None`` for any other session.
+
+    Under session authority the Bot Chat is a LOCAL session whose only writer is the authority
+    FIFO, so running its turn as an API turn binds the chat as a second writer and the store
+    refuses the admission (``permission_denied``). That is how a ``hermes peer dm`` carrying the
+    delivery headers refused every lane and took the update lane's ``wind_down`` with it
+    (t_850bdf71): the queue record's turn never reached ``_admit_to_live_bot_chat``, which is the
+    door ``peer run`` and the header-less ``peer dm`` already take.
+
+    Returns that admission's receipt -- the reply, or the reason it failed -- or ``None`` when the
+    target is some other session (that turn runs as an ordinary API turn).
+    """
+    admit = cast(Optional[Callable[..., Any]], getattr(adapter, "_admit_to_live_bot_chat", None))
+    wait = cast(Optional[Callable[..., Any]], getattr(adapter, "_await_live_bot_chat_receipt", None))
+    if admit is None or wait is None:
+        return None
+    admitted = await admit(session_id, message, author)
+    if admitted is None:
+        return None
+    return await wait(*admitted)
+
+
+def _settle_bot_chat_turn(
+    adapter: Any,
+    home: Path,
+    delivery_id: str,
+    receipt: dict[str, Any],
+    *,
+    started: float,
+) -> tuple[dict[str, Any], Optional[str]]:
+    """Settle a delivery whose turn the Bot Chat's FIFO answered (or refused)."""
+    status = str(receipt.get("status") or "")
+    if status == "settled":
+        reply = str(receipt.get("reply") or "")
+        settled = delivery_queue.settle(
+            home, delivery_id, status=delivery_queue.STATUS_DELIVERED, reply=reply
+        )
+        adapter._bot_send_record_status(
+            delivery_id, settled, result=delivery_queue.RESULT_DELIVERED, reply=reply
+        )
+        log_delivery_event("turn_end", settled, seconds=round(time.monotonic() - started, 3))
+        return settled, reply
+    if status in ("queued", "claimed"):
+        # Still in the chat's own FIFO when this call's budget ran out: the message IS accepted
+        # and will run there, but the reply was not collected on this call. Settling it delivered
+        # is what forbids a re-offer -- requeueing here would deliver the same text twice.
+        settled = delivery_queue.settle(
+            home,
+            delivery_id,
+            status=delivery_queue.STATUS_DELIVERED,
+            reply="",
+            status_detail=STATUS_DETAIL_CHAT_FIFO,
+        )
+        adapter._bot_send_record_status(
+            delivery_id, settled, result=delivery_queue.RESULT_DELIVERED
+        )
+        log_delivery_event("turn_admitted", settled, status=status)
+        return settled, ""
+    error = str(receipt.get("error") or f"bot chat delivery {status or 'refused'}")
+    reason = str(receipt.get("reason") or "").strip() or _failure_reason(error)
+    if reason in delivery_queue.RETRYABLE_REASONS:
+        # A RETRYABLE refusal is NOT terminal: it defers with backoff and keeps its budget
+        # (t-76be5e4334 ruling). The store carries the gate -- status=deferred, not queued --
+        # so no consumer can offer it early, and a spent budget settles failed AND bounces.
+        settled = delivery_queue.defer_or_fail(
+            home,
+            delivery_id,
+            reason=reason,
+            error=error,
+            limit_kind=receipt.get("limit_kind"),
+            limit=receipt.get("limit"),
+            limit_class=receipt.get("limit_class"),
+        )
+        if settled.get("deferral") == "deferred":
+            adapter._bot_send_record_status(
+                delivery_id, settled, result=delivery_queue.RESULT_RECEIPT, error=error
+            )
+            log_delivery_event(
+                "turn_deferred",
+                settled,
+                seconds=round(time.monotonic() - started, 3),
+                retry_after_seconds=settled.get("retry_after_seconds"),
+            )
+            return settled, None
+        adapter._bot_send_record_status(
+            delivery_id, settled, result=delivery_queue.RESULT_FAILED, error=error
+        )
+        log_delivery_event(
+            "turn_failed", settled, seconds=round(time.monotonic() - started, 3),
+            deferral=settled.get("deferral"), bounced=settled.get("bounced"),
+        )
+        return settled, None
+    settled = delivery_queue.settle(
+        home,
+        delivery_id,
+        status=delivery_queue.STATUS_FAILED,
+        reply=None,
+        error=error,
+        reason=reason,
+        # The cap that fired rides on the receipt, stamped by the refusal site that caught it
+        # (``admit_peer_turn``); settle() persists it so the row can never carry a queue_full
+        # reason with no budget (t-37b8e0c562 a).
+        limit_kind=receipt.get("limit_kind"),
+        limit=receipt.get("limit"),
+        limit_class=receipt.get("limit_class"),
+    )
+    adapter._bot_send_record_status(
+        delivery_id, settled, result=delivery_queue.RESULT_FAILED, error=error
+    )
+    log_delivery_event("turn_failed", settled, seconds=round(time.monotonic() - started, 3))
+    return settled, None
+
+
 async def run_record(
     adapter: Any,
     home: Path,
     record: dict[str, Any],
     *,
-    ctx: Optional[Dict[str, Any]] = None,
+    ctx: Optional[dict[str, Any]] = None,
     waited: float = 0.0,
-) -> Tuple[dict[str, Any], Optional[str]]:
+) -> tuple[dict[str, Any], Optional[str]]:
     """Run one CLAIMED record's turn and settle it. Returns ``(record, reply)``.
 
     ``ctx`` is the live request's context when the record belongs to the caller
@@ -163,8 +312,20 @@ async def run_record(
         scope = nullcontext()
     started = time.monotonic()
     log_delivery_event("turn_start", record, drained=ctx is None)
+    # The queue's own evidence that this claim actually reached a turn (ruling A1). It
+    # goes immediately before the turn has any effect, and it is one direct call -- no
+    # try/except that could skip it, and the call itself never raises. Without it a claim
+    # torn by an unclean exit is indistinguishable from one that never ran, and the
+    # payload would be re-offered after it may already have been read.
+    delivery_queue.note_turn_start(home, delivery_id)
     try:
         with scope:
+            # A turn aimed at the canonical Bot Chat enters through that chat's own admission; the
+            # store refuses to bind it here as a second (API) writer -- see ``_bot_chat_turn``.
+            author = (kwargs.get("turn_author") if ctx is not None else None)
+            chat_receipt = await _bot_chat_turn(adapter, session_id, str(kwargs.get("user_message") or ""), author)
+            if chat_receipt is not None:
+                return _settle_bot_chat_turn(adapter, home, delivery_id, chat_receipt, started=started)
             history = await adapter._conversation_history_for_session(session_id)
             result, _usage = await adapter._run_agent(
                 conversation_history=history,
@@ -174,13 +335,20 @@ async def run_record(
     except Exception as exc:  # noqa: BLE001 - any turn failure settles the record
         logger.exception("[api_server] peer delivery turn failed: %s", delivery_id)
         error = str(exc) or exc.__class__.__name__
+        reason = _failure_reason(error)
         settled = delivery_queue.settle(
             home,
             delivery_id,
             status=delivery_queue.STATUS_FAILED,
             reply=None,
             error=error,
-            reason=_failure_reason(error),
+            reason=reason,
+            # A refusal carries the cap on the exception itself (QueueFullError.limit_kind for a
+            # delivery cap, RuntimeStoreError.field for a session budget); a turn that failed for
+            # any other reason passes neither and settle() persists none.
+            limit_kind=getattr(exc, "limit_kind", None),
+            limit=getattr(exc, "limit", None),
+            limit_class=getattr(exc, "field", None) if reason == "queue_full" else None,
         )
         adapter._bot_send_record_status(
             delivery_id, settled, result=delivery_queue.RESULT_FAILED, error=error
@@ -218,7 +386,7 @@ async def drain_under_lock(
     home: Path,
     target_profile: str,
     delivery_id: str,
-    ctx: Dict[str, Any],
+    ctx: dict[str, Any],
     waited: float,
 ) -> Any:
     """Triggers 1-2: drain the queue under the turn lock this caller just took.
@@ -379,6 +547,19 @@ async def sweep_once(adapter: Any, home: Path) -> int:
     holder / the cap's own wait is exactly what will drain it next (t_43f11055 a).
     """
     lanes = _spooled_lanes(Path(home))
+    # 0. PROMOTE first: a deferred record whose backoff has arrived is queued work, and the
+    #    drain below must see it in the same tick. The promoter is a store transition
+    #    (deferred -> queued) and is idempotent, so a tick that promotes nothing costs a scan.
+    #    It has its own schedule too (tools/bot_delivery_promote.py): this call is the fast
+    #    path, not the only one -- if the schedule dies, records stay VISIBLY deferred rather
+    #    than silently re-offered (t-76be5e4334 a/viii).
+    for _name, lane_home in lanes:
+        try:
+            promoted = delivery_queue.promote_deferred(lane_home)
+            if promoted.get("promoted"):
+                log_delivery_event("deferred_promoted", {}, **promoted)
+        except Exception:  # one unreadable lane must not stop the sweep
+            logger.exception("bot_delivery promoter failed for lane %s", _name)
     for _name, lane_home in lanes:
         delivery_queue.sweep_delivery_queue(lane_home, expire=False)
     drained = await drain_once(adapter, Path(home))

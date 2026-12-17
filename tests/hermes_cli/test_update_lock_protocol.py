@@ -45,6 +45,16 @@ def _wait_for(path: Path, proc: subprocess.Popen | None = None, timeout: float =
     return path.read_text(encoding="utf-8")
 
 
+def _wait_for_pid(path: Path, proc: subprocess.Popen | None = None, timeout: float = 30.0) -> int:
+    """A child's ``write_text(str(pid))`` creates the file before it writes the pid: under load
+    the file can exist and still be empty, so wait for the digits, not just the path."""
+    end = time.monotonic() + timeout
+    while not (text := _wait_for(path, proc, timeout).strip()):
+        assert time.monotonic() < end, f"timed out waiting for a pid in {path}"
+        time.sleep(0.02)
+    return int(text)
+
+
 def _alive(pid: int) -> bool:
     from hermes_cli.update_lock import _pid_alive
 
@@ -238,7 +248,7 @@ def test_an_orphaned_delegate_removes_its_killed_owners_marker(tmp_path):
     (native artifact crash-12db). The delegate's release now removes a claim whose owner died."""
     owner = _python(tmp_path, _HANDOFF_OWNER, tmp_path, _script(tmp_path, _ORPHAN_UPDATE))
     try:
-        child = int(_wait_for(tmp_path / "delegate-written", owner))
+        child = _wait_for_pid(tmp_path / "delegate-written", owner)
         _wait_for(tmp_path / "ready", owner)
         owner.kill()
         owner.wait()
@@ -266,7 +276,14 @@ def test_owner_release_hands_the_claim_to_a_live_delegate(tmp_path):
         marker.write_bytes(marker.read_bytes() + f"delegate:{delegate.pid} ct:{ct}\nrun:desk-1\n".encode())
         started = marker.read_text(encoding="utf-8").splitlines()[1]
         lock.release()
-        assert marker.read_text(encoding="utf-8") == f"{delegate.pid}\n{started}\nct:{ct}\nrun:desk-1\n"
+        lines = marker.read_text(encoding="utf-8").splitlines()
+        assert lines[:3] == [str(delegate.pid), started, f"ct:{ct}"], (
+            "the hand-off rewrites the identity, keeping the run")
+        assert "run:desk-1" in lines
+        # R1 (t_38413d8f): the lease tags ride along with the claim. A hand-off that dropped them
+        # would silently demote the delegate's claim to the age ceiling.
+        assert any(line.startswith("boot:") for line in lines), "the hand-off keeps the boot id"
+        assert any(line.startswith("hb:") for line in lines), "the hand-off keeps the heartbeat"
     finally:
         delegate.kill()
         delegate.wait()
@@ -314,7 +331,7 @@ def test_git_keeps_checkout_custody_after_its_updater_is_killed(tmp_path):
                                            "GIT_CONFIG_GLOBAL": os.devnull})
     contender = UpdateLock(path=tmp_path / "contender-marker", install_root=root)
     try:
-        stalled_pid = int(_wait_for(tmp_path / "stalled", owner))
+        stalled_pid = _wait_for_pid(tmp_path / "stalled", owner)
         owner.kill()
         owner.wait()
         assert _alive(stalled_pid)
@@ -359,7 +376,7 @@ def test_the_source_build_keeps_checkout_custody_after_its_updater_is_killed(tmp
     owner = _python(tmp_path, _BUILD_OWNER, root, bin_dir)
     contender = UpdateLock(path=tmp_path / "contender-marker", install_root=root)
     try:
-        node_pid = int(_wait_for(tmp_path / "node", owner))
+        node_pid = _wait_for_pid(tmp_path / "node", owner)
         owner.kill()
         owner.wait()
         assert _alive(node_pid)

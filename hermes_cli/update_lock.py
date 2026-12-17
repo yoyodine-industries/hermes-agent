@@ -33,6 +33,7 @@ import threading
 import time
 from contextlib import contextmanager, suppress
 from dataclasses import dataclass
+from functools import cache
 from pathlib import Path
 from stat import S_ISREG
 
@@ -44,6 +45,23 @@ UPDATE_MARKER_MAX_AGE_SECONDS = 20 * 60
 
 # Clock skew allowed between a recorded and a probed process creation time (C1 rule 3).
 CREATE_TIME_TOLERANCE_SECONDS = 2.0
+
+# --- the lease (R1, t_38413d8f) --------------------------------------------------------------
+# Liveness is a LEASE, not a one-shot verdict: (pid + create time + boot id alive) OR a heartbeat
+# younger than LEASE_TTL. The heartbeat is what lets a claim outlive a probe that cannot prove
+# an identity, and — the other way round — what bounds a SIGKILLed claim: its pid is dead, so
+# nothing refreshes the heartbeat, and once that goes stale the claim is reclaimable with no
+# human action. LEASE_TTL is deliberately short; every live update refreshes it from a daemon
+# thread, so a fresh heartbeat is proof of life and a stale one is proof of death.
+LEASE_TTL_SECONDS = 45.0
+# How long a checkout FLOCK may still bound a dead claim. The flock carries no owner identity and
+# no age, so it may never decide liveness (R1 item 2): after this grace the claim is reclaimed
+# anyway, by name, so a survivor is visible instead of silently blocking the whole fleet. One
+# drain timeout is the ceiling for this value.
+LEASE_GRACE_SECONDS = 90.0
+# The heartbeat cadence: comfortably inside LEASE_TTL even if one write is refused.
+LEASE_HEARTBEAT_INTERVAL_SECONDS = 10.0
+
 # Our own creation time re-probed by the same clock: only the marker's 3-decimal rounding differs,
 # while two processes are at least one scheduler tick (10 ms) apart.
 _OWN_CREATE_TIME_EPSILON = 0.005
@@ -153,7 +171,10 @@ def _pid_alive(pid: int) -> bool:
 # --- process creation time ---------------------------------------------------------------
 
 
+@cache
 def _windows_kernel32():
+    """kernel32 with OpenProcess/GetProcessTimes/CloseHandle typed, built once: update-fence polls
+    reach it whenever psutil cannot read a marker pid's creation time."""
     import ctypes
     from ctypes import wintypes
 
@@ -165,6 +186,33 @@ def _windows_kernel32():
     kernel32.CloseHandle.argtypes = [wintypes.HANDLE]
     kernel32.CloseHandle.restype = wintypes.BOOL
     return kernel32
+
+
+_LOCKFILE_FAIL_IMMEDIATELY = 0x1
+
+
+@cache
+def _windows_lockfile_api():
+    """kernel32 with LockFileEx/UnlockFileEx typed, plus the OVERLAPPED struct, built once.
+
+    Built per call, each fresh struct's ``ctypes.POINTER`` stays in ctypes' pointer-type cache
+    forever before Python 3.14, so a gateway polling the checkout lock would leak per probe.
+    """
+    import ctypes
+    from ctypes import wintypes
+
+    class _Overlapped(ctypes.Structure):
+        _fields_ = [("Internal", ctypes.c_void_p), ("InternalHigh", ctypes.c_void_p),
+                    ("Offset", wintypes.DWORD), ("OffsetHigh", wintypes.DWORD), ("hEvent", wintypes.HANDLE)]
+
+    kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+    kernel32.LockFileEx.argtypes = [wintypes.HANDLE, wintypes.DWORD, wintypes.DWORD, wintypes.DWORD,
+                                    wintypes.DWORD, ctypes.POINTER(_Overlapped)]
+    kernel32.LockFileEx.restype = wintypes.BOOL
+    kernel32.UnlockFileEx.argtypes = [wintypes.HANDLE, wintypes.DWORD, wintypes.DWORD, wintypes.DWORD,
+                                      ctypes.POINTER(_Overlapped)]
+    kernel32.UnlockFileEx.restype = wintypes.BOOL
+    return kernel32, _Overlapped
 
 
 def _windows_create_filetime(pid: int) -> int | None:
@@ -208,6 +256,7 @@ def _stdlib_create_time(pid: int) -> float | None:
             ["ps", "-o", "lstart=", "-p", str(pid)], capture_output=True, text=True,
             encoding="utf-8", errors="replace", timeout=5, stdin=subprocess.DEVNULL,
             env={"PATH": os.environ.get("PATH") or "/bin:/usr/bin", "LC_ALL": "C", "TZ": "UTC0"},
+            check=False,
         ).stdout.strip()
         if not out:
             return None
@@ -335,11 +384,13 @@ def _handoff_pid() -> int | None:
     return pid if pid > 0 else None
 
 
-def _windows_parent_pid(pid: int) -> int | None:
-    """The parent of ``pid`` from a Toolhelp32 process snapshot (stdlib ctypes).
+@cache
+def _windows_toolhelp_api():
+    """kernel32 with the Toolhelp32 process walk typed, plus PROCESSENTRY32W, built once.
 
-    Windows keeps a dead parent's pid in the snapshot and reuses pids, so, like
-    psutil, a "parent" created after the child is a recycled pid, not our parent.
+    Like :func:`_windows_lockfile_api`: a struct built per call leaves its ``ctypes.POINTER`` in
+    ctypes' pointer-type cache forever before Python 3.14. A private DLL instance, so the walk's
+    prototypes always name the struct class returned with them.
     """
     import ctypes
     from ctypes import wintypes
@@ -353,13 +404,26 @@ def _windows_parent_pid(pid: int) -> int | None:
             ("dwFlags", wintypes.DWORD), ("szExeFile", ctypes.c_wchar * 260),
         ]
 
-    kernel32 = _windows_kernel32()
+    kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
     kernel32.CreateToolhelp32Snapshot.argtypes = [wintypes.DWORD, wintypes.DWORD]
     kernel32.CreateToolhelp32Snapshot.restype = wintypes.HANDLE
     for walk in (kernel32.Process32FirstW, kernel32.Process32NextW):
         walk.argtypes = [wintypes.HANDLE, ctypes.POINTER(PROCESSENTRY32W)]
         walk.restype = wintypes.BOOL
+    kernel32.CloseHandle.argtypes = [wintypes.HANDLE]
+    kernel32.CloseHandle.restype = wintypes.BOOL
+    return kernel32, PROCESSENTRY32W
 
+
+def _windows_parent_pid(pid: int) -> int | None:
+    """The parent of ``pid`` from a Toolhelp32 process snapshot (stdlib ctypes).
+
+    Windows keeps a dead parent's pid in the snapshot and reuses pids, so, like
+    psutil, a "parent" created after the child is a recycled pid, not our parent.
+    """
+    import ctypes
+
+    kernel32, PROCESSENTRY32W = _windows_toolhelp_api()
     snapshot = kernel32.CreateToolhelp32Snapshot(0x2, 0)  # TH32CS_SNAPPROCESS
     if not snapshot or snapshot == ctypes.c_void_p(-1).value:
         return None
@@ -546,6 +610,12 @@ _CT_VALUE = re.compile(r"[0-9]+(?:\.[0-9]+)?", re.ASCII)
 _CT_LINE = re.compile(r"ct:([0-9]+(?:\.[0-9]+)?)", re.ASCII)
 _DELEGATE_LINE = re.compile(r"delegate:([0-9]+) ct:([0-9]+(?:\.[0-9]+)?)", re.ASCII)
 _RUN_LINE = re.compile(r"run:([A-Za-z0-9._-]{1,128})", re.ASCII)
+# The lease tags (R1): the boot the claim was written in, and the epoch of its last heartbeat.
+# Both ride lines 4+ as tagged lines, which every other reader (Rust marker.rs, Electron, the
+# hand-off scripts) already ignores by contract, so the marker stays one format for all of them.
+_BOOT_LINE = re.compile(r"boot:([A-Za-z0-9._:-]{1,96})", re.ASCII)
+_HB_LINE = re.compile(r"hb:([0-9]+(?:\.[0-9]+)?)", re.ASCII)
+
 
 
 @dataclass(frozen=True)
@@ -560,6 +630,8 @@ class _Marker:
     ct_text: str | None = None
     delegate_ct_text: str | None = None
     runs: tuple[str, ...] = ()
+    boot_id: str | None = None      # the boot this claim was written in (R1)
+    heartbeat: float | None = None  # epoch of its last heartbeat (R1)
 
     @property
     def base(self) -> bytes:
@@ -574,13 +646,32 @@ class _Marker:
         now = time.time() if world is None else world.now
         return now - self.started_at if self.started_at is not None else float("inf")
 
+    def heartbeat_age(self, world: _World | None = None) -> float | None:
+        """Seconds since the claim's last heartbeat; ``None`` when it never wrote one."""
+        if self.heartbeat is None:
+            return None
+        now = time.time() if world is None else world.now
+        return now - self.heartbeat
+
+    def lease_live(self, world: _World | None = None) -> bool:
+        """The heartbeat half of the lease: a fresh one proves its run is alive (R1 item 1)."""
+        age = self.heartbeat_age(world)
+        return age is not None and age <= LEASE_TTL_SECONDS
+
+    def boot_matches(self) -> bool:
+        """False when the claim names another BOOT: that identity cannot be alive at all."""
+        recorded, live = self.boot_id, _live_boot_id()
+        return not (recorded and live and recorded != live)
+
     def owner_live(self, world: _World | None = None) -> bool:
-        return self.started_at is not None \
-            and _identity_live(self.pid, self.create_time, self.age(world), world)
+        return self.started_at is not None and self.boot_matches() \
+            and (_identity_live(self.pid, self.create_time, self.age(world), world)
+                 or self.lease_live(world))
 
     def delegate_live(self, world: _World | None = None) -> bool:
-        return self.delegate_pid is not None and self.started_at is not None \
-            and _identity_live(self.delegate_pid, self.delegate_create_time, self.age(world), world)
+        return self.delegate_pid is not None and self.started_at is not None and self.boot_matches() \
+            and (_identity_live(self.delegate_pid, self.delegate_create_time, self.age(world), world)
+                 or self.lease_live(world))
 
     def live_pid(self, world: _World | None = None) -> int | None:
         if self.in_flight:
@@ -589,9 +680,29 @@ class _Marker:
             return self.pid
         return self.delegate_pid if self.delegate_live(world) else None
 
+    def claim_expired(self, world: _World | None = None) -> bool:
+        """The lease on a claim with no live identity has run out: reclaimable without a human.
+
+        A heartbeat bounds it (stale past :data:`LEASE_TTL_SECONDS` + :data:`LEASE_GRACE_SECONDS`);
+        a claim that never wrote one is judged by its age against the same bound, so the flock's
+        grace is the same wherever it applies.
+        """
+        bound = LEASE_TTL_SECONDS + LEASE_GRACE_SECONDS
+        age = self.heartbeat_age(world)
+        return (self.age(world) if age is None else age) > bound
+
     def canonical(self, pid: int, ct_text: str | None) -> bytes:
-        """A rewritten claim (A7 rule 5): ``pid`` owns it from ``started_at`` on; run lines kept."""
+        """A rewritten claim (A7 rule 5): ``pid`` owns it from ``started_at`` on; run lines kept.
+
+        The lease tags ride along: the heartbeat belongs to the RUN — whoever holds the claim
+        refreshes it — so a rewritten claim keeps a fresh lease instead of silently dropping to
+        the age ceiling.
+        """
         body = f"{pid}\n{self.started_at}\n" + (f"ct:{ct_text}\n" if ct_text else "")
+        if self.boot_id:
+            body += f"boot:{self.boot_id}\n"
+        if self.heartbeat is not None:
+            body += f"hb:{self.heartbeat:.3f}\n"
         return (body + "".join(f"run:{run}\n" for run in self.runs)).encode()
 
 
@@ -624,13 +735,16 @@ def _parse_marker(raw: bytes, *, mtime: float | None = None) -> _Marker:
     delegates = ((m, _bounded_int(m.group(1), _U32_MAX)) for m in map(_DELEGATE_LINE.fullmatch, lines[3:]) if m)
     delegate, delegate_pid = next(((m, d) for m, d in delegates if d is not None), (None, None))
     runs = tuple(m.group(1) for m in map(_RUN_LINE.fullmatch, lines[3:]) if m)
+    boots = [m.group(1) for m in map(_BOOT_LINE.fullmatch, lines[3:]) if m]
+    beats = [float(m.group(1)) for m in map(_HB_LINE.fullmatch, lines[3:]) if m]
     in_flight = not raw and mtime is not None and time.time() - mtime < EMPTY_MARKER_GRACE_SECONDS
     return _Marker(
         raw=raw, pid=pid, started_at=started_at, create_time=float(ct.group(1)) if ct else None,
         delegate_pid=delegate_pid,
         delegate_create_time=float(delegate.group(2)) if delegate else None, in_flight=in_flight,
         ct_text=ct.group(1) if ct else None, delegate_ct_text=delegate.group(2) if delegate else None,
-        runs=runs,
+        runs=runs, boot_id=boots[0] if boots else None,
+        heartbeat=beats[-1] if beats else None,
     )
 
 
@@ -867,6 +981,175 @@ def _live_partners(marker: _Marker) -> list[int]:
     return partners
 
 
+# --- the lease: who is alive, and what a dead claim may still hold (R1, t_38413d8f) ----------
+
+def _live_boot_id() -> str | None:
+    """This boot's id (``process_identity`` knows it; unreadable/unsupported → ``None``)."""
+    try:
+        from hermes_cli.process_identity import live_boot_id
+        return live_boot_id()
+    except Exception:  # a partial tree (an -I -S completion child of a stubbed checkout)
+        return None
+
+
+def live_boot_id() -> str | None:
+    """This boot's id as the marker records it (public spelling for probes and tests)."""
+    return _live_boot_id()
+
+
+def _claim_body() -> bytes:
+    """The bytes a claim of OUR process is published with: identity lines, then the lease tags.
+
+    ``boot:`` names the boot the claim was written in — a claim carrying another boot's id
+    cannot be alive, whatever its pid looks like after a reboot. ``hb:`` starts the heartbeat.
+    """
+    body = f"{os.getpid()}\n{int(time.time())}\n{_identity_line()}\n"
+    boot = _live_boot_id()
+    if boot:
+        body += f"boot:{boot}\n"
+    return (body + f"hb:{time.time():.3f}\n").encode()
+
+
+def _names_us(marker: _Marker) -> bool:
+    """This process is (part of) the claim, so it is the one that refreshes the heartbeat."""
+    return marker.pid == os.getpid() or marker.delegate_pid == os.getpid()
+
+
+def touch_heartbeat(path: Path | None = None) -> bool:
+    """Refresh the claim's ``hb:`` line — the lease a live update holds (R1 item 1).
+
+    Only a claim that names this process is touched (owner or delegate): a bystander's probe must
+    never keep a dead update's claim alive. Everything else in the file — lines 1–3, the delegate
+    line, the run ids — is preserved byte-for-byte by the compare-and-swap, so the shared marker
+    contract is untouched. Never raises.
+    """
+    marker = path or update_marker_path()
+    try:
+        raw = _read_bytes(marker)
+        if raw is None:
+            return False
+        parsed = _parse_marker(raw)
+        if not _names_us(parsed):
+            return False
+        text = raw.decode("utf-8", errors="replace")
+        lines = text.splitlines(keepends=True)
+        beat = f"hb:{time.time():.3f}"
+        for index, line in enumerate(lines[3:], start=3):
+            if _HB_LINE.fullmatch(line.strip()):
+                lines[index] = beat + ("\r\n" if line.endswith("\r\n") else "\n")
+                break
+        else:  # a v1/v2 claim adopted by us: append the tag rather than rewriting its identity
+            if lines and not lines[-1].endswith(("\n", "\r")):
+                lines[-1] += "\n"
+            lines.append(beat + "\n")
+        return _compare_and_swap(marker, raw, "".join(lines).encode("utf-8"))
+    except Exception as exc:  # health: allow BLE001 -- a heartbeat is best-effort liveness, never a failure
+        logger.debug("Could not refresh update heartbeat %s: %s", marker, exc)
+        return False
+
+
+def _lock_fd_holders(path: Path) -> list[int]:
+    """Pids the kernel reports as having the checkout lock file open (``lsof``), [] if unknown.
+
+    This is the only identity a FLOCK has: it names no owner and carries no age. Recording these
+    pids is what turns "some descendant still holds it" into evidence a human can act on.
+    """
+    try:
+        done = subprocess.run(["lsof", "-w", "-t", "--", str(path)],
+                              capture_output=True, text=True, timeout=5, check=False)
+        return sorted({int(token) for token in (done.stdout or "").split() if token.isdigit()})
+    except Exception:  # health: allow BLE001 -- lsof is absent on Windows and may be denied elsewhere
+        return []
+
+
+def _emit_reclaim_event(marker: _Marker, install_root: Path | str | None = None) -> dict:
+    """Record a reclaim BY NAME (R1 item 2): ``reclaimed_dead_lease`` with what was seen.
+
+    A reclaim that leaves only "the marker is gone" is the silence that let a dead claim block the
+    fleet: the event names the dead pid, its heartbeat age and the pids still holding the lock fd,
+    so a SURVIVOR is visible in the record while the next window proceeds. Written to the log and
+    appended (fsync'd) to ``hermes-update-events.jsonl`` beside the checkout lock.
+    """
+    import json
+
+    lock_path = checkout_lock_path(install_root)
+    holders = _lock_fd_holders(lock_path)
+    beat_age = marker.heartbeat_age()
+    event = {
+        "event": "reclaimed_dead_lease",
+        "at": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
+        "marker": str(update_marker_path()),
+        "dead_pid": marker.pid,
+        "started_at": marker.started_at,
+        "boot_id": marker.boot_id,
+        "live_boot_id": _live_boot_id(),
+        "heartbeat_age_s": None if beat_age is None else round(beat_age, 3),
+        "checkout_lock": str(lock_path),
+        "lock_fd_holders": holders,
+        "reclaimed_by_pid": os.getpid(),
+    }
+    try:
+        logger.warning("reclaimed_dead_lease %s", json.dumps(event, default=str))
+    except Exception:  # health: allow BLE001 -- logging a forensic event never fails an update
+        pass
+    try:
+        with open(lock_path.parent / "hermes-update-events.jsonl", "a", encoding="utf-8") as fh:
+            fh.write(json.dumps(event, default=str) + "\n")
+            fh.flush()
+            os.fsync(fh.fileno())
+    except OSError as exc:
+        logger.debug("Could not append the reclaim event beside %s: %s", lock_path, exc)
+    return event
+
+
+def _descendant_holder(marker: _Marker, install_root: Path | str | None = None,
+                       *, lock_path: Path | None = None) -> UpdateHolder:
+    """The refusal for a DEAD claim whose checkout flock is still held (R1 item 4: never ``pid=0``).
+
+    The marker's own pid is gone, so the process keeping the checkout busy is one it started. The
+    refusal says exactly that, naming the fd holders and the claim's age, instead of a bare
+    ``held=True`` with ``pid=0`` that told nobody anything.
+    """
+    age = max(marker.age(), 0.0) if marker.started_at is not None else 0.0
+    target = lock_path or checkout_lock_path(install_root)
+    holders = [pid for pid in _lock_fd_holders(target) if pid != os.getpid()]
+    named = ",".join(str(pid) for pid in holders) if holders else "unknown"
+    return UpdateHolder(
+        pid=0, age_seconds=age, held=True,
+        reason=(f"a descendant holds the checkout lock, pids={named}, age={age:.0f}s "
+                f"(the update that wrote this claim, pid {marker.pid}, is gone)"))
+
+
+def reconcile_interrupted_claim(install_root: Path | str | None = None) -> dict | None:
+    """Free the next window BEFORE the lock decides whether it may open (R1 item 3).
+
+    ``reconcile_interrupted_runs()`` already knows the rule — a ``running`` receipt whose owner is
+    dead is ``interrupted`` — but its only caller sits DOWNSTREAM of ``UpdateLock.acquire``, so the
+    one function that would close the dead run and free the window was unreachable exactly while
+    the dead claim refused. This is the pre-lock door: close the dead run, then reclaim the dead
+    claim (under the mutex, with its own re-judge). Returns the reclaim event, if one was written.
+    Never raises.
+    """
+    try:
+        from hermes_cli.update_receipt import reconcile_interrupted_runs
+        reconcile_interrupted_runs()
+    except Exception as exc:  # health: allow BLE001 -- ordering must never fail an update
+        logger.debug("Could not reconcile interrupted update receipts: %s", exc)
+    try:
+        marker_path = update_marker_path()
+        parsed = _read_marker(marker_path)
+        if parsed is None or parsed.live_pid() is not None:
+            return None
+        if not parsed.claim_expired() and read_live_update(install_root=install_root) is not None:
+            return None  # a live claim appeared: not ours to touch
+        if _reclaim_dead(marker_path, install_root) == "reclaimed":
+            return {"event": "reclaimed_dead_lease", "dead_pid": parsed.pid,
+                    "heartbeat_age_s": parsed.heartbeat_age()}
+    except Exception as exc:  # health: allow BLE001 -- see above
+        logger.debug("Could not reconcile the update claim: %s", exc)
+    return None
+
+
 def read_live_update(*, path: Path | None = None, install_root: Path | str | None = None) -> UpdateHolder | None:
     """Return the live update holding the marker, or ``None``.
 
@@ -894,8 +1177,9 @@ def read_live_update(*, path: Path | None = None, install_root: Path | str | Non
                 return UpdateHolder(pid=live, age_seconds=parsed.age() if parsed.started_at is not None else 0.0)
             verdict = _reclaim_dead(marker, install_root)
             if verdict == "held":
-                return UpdateHolder(pid=0, held=True,
-                                    age_seconds=max(parsed.age(), 0.0) if parsed.started_at is not None else 0.0)
+                # Never a bare ``pid=0`` (R1 item 4): the refusal names the descendants that keep
+                # the checkout busy, with the claim's age, so it is actionable evidence.
+                return _descendant_holder(parsed, install_root)
             if verdict != "live":
                 break
     except Exception as exc:  # health: allow BLE001 -- never raises: fails open on the marker only; the kernel lock guards (doc)
@@ -904,8 +1188,14 @@ def read_live_update(*, path: Path | None = None, install_root: Path | str | Non
 
 
 def _reclaim_dead(path: Path, install_root: Path | str | None = None) -> str:
-    """Remove a dead marker under the mutex: ``reclaimed`` | ``held`` (dead, but the checkout lock
-    is held, so it is kept) | ``live`` (a claim appeared) | ``absent`` | ``busy``."""
+    """Remove a dead marker under the mutex: ``reclaimed`` | ``held`` | ``live`` | ``absent`` | ``busy``.
+
+    ``held`` is now BOUNDED (R1 item 2): a checkout flock carries no owner identity and no age, so
+    it may keep a dead claim alive only for :data:`LEASE_GRACE_SECONDS` past its stale heartbeat.
+    After that the claim is reclaimed anyway — by name (``reclaimed_dead_lease``, dead pid +
+    heartbeat age + the fd holders) — so a survivor is visible in the record instead of silently
+    blocking every window that follows.
+    """
     try:
         with marker_mutex(path):
             current = _read_marker(path)
@@ -913,8 +1203,11 @@ def _reclaim_dead(path: Path, install_root: Path | str | None = None) -> str:
                 return "absent"
             if current.live_pid() is not None:
                 return "live"
-            if checkout_lock_held(install_root):
+            if checkout_lock_held(install_root) and not current.claim_expired():
                 return "held"
+            # A reclaim is never silent (R1 item 2): name the dead pid, its heartbeat age and the
+            # pids still holding the lock fd, whatever the flock said.
+            _emit_reclaim_event(current, install_root)
             with suppress(FileNotFoundError):
                 path.unlink()
             return "reclaimed"
@@ -946,6 +1239,17 @@ def legacy_profile_claims(root: Path | None = None) -> list[UpdateHolder]:
 
 def describe_holder(holder: UpdateHolder | None) -> str:
     """One-line, user-facing explanation of who holds the update lock."""
+    if holder is not None and holder.held and holder.reason:
+        # A dead claim whose checkout flock survives (R1 item 4): name the descendants instead of
+        # telling the reader to fix permissions on a path that is perfectly writable.
+        return (
+            "✗ The previous update did not finish: a process it started still holds the checkout.\n"
+            f"  {holder.reason}.\n"
+            "\n"
+            "  That process tree still owns the checkout, so a second update could corrupt the\n"
+            "  install. Wait for it to exit (watch `hermes logs`), or stop the pids named above;\n"
+            "  the claim is reclaimed automatically once its lease expires."
+        )
     if holder is not None and holder.reason:
         return (
             f"✗ Cannot lock this install for the update: {holder.reason}.\n"
@@ -979,6 +1283,11 @@ _JOBS: list = []
 
 
 def _try_lock(fd: int) -> bool:
+    """Take the checkout lock without waiting; False when the owner byte or any lease byte is held.
+
+    Windows keeps the owner byte locked and only test-locks the lease bytes; POSIX flocks the file.
+    The held? probe is :func:`_try_shared_lock`.
+    """
     if sys.platform == "win32":
         if not _lock_bytes(fd, _WINDOWS_LOCK_OFFSET):
             return False
@@ -991,6 +1300,37 @@ def _try_lock(fd: int) -> bool:
 
     try:
         fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except BlockingIOError:
+        return False
+    return True
+
+
+def _try_shared_lock(fd: int) -> bool:
+    """The held? probe (:func:`checkout_lock_held`): a shared try over the owner byte and every
+    lease byte. Holders lock exclusively, so it fails only on a holder, and two Python probes never
+    read each other as one (the marker.sh / marker.ps1 probes still lock exclusively). POSIX drops
+    the shared lock when the caller closes ``fd``; Windows gives it straight back."""
+    if sys.platform == "win32":
+        # msvcrt has no shared mode: LockFileEx without LOCKFILE_EXCLUSIVE_LOCK over the owner byte
+        # and the 16 lease bytes. Any LockFileEx failure answers held, as the exclusive probe did;
+        # an OSError (get_osfhandle on a bad fd) reaches checkout_lock_held, which answers free.
+        import ctypes
+        import msvcrt
+        from ctypes import wintypes
+
+        kernel32, overlapped = _windows_lockfile_api()
+        handle = wintypes.HANDLE(msvcrt.get_osfhandle(fd))
+        span = 1 + _LEASE_SLOTS
+        if not kernel32.LockFileEx(handle, _LOCKFILE_FAIL_IMMEDIATELY, 0, span, 0,
+                                   ctypes.byref(overlapped(Offset=_WINDOWS_LOCK_OFFSET))):
+            return False
+        # The result is ignored: the caller closes fd next, which normally releases the lock too.
+        kernel32.UnlockFileEx(handle, 0, span, 0, ctypes.byref(overlapped(Offset=_WINDOWS_LOCK_OFFSET)))
+        return True
+    import fcntl
+
+    try:
+        fcntl.flock(fd, fcntl.LOCK_SH | fcntl.LOCK_NB)
     except BlockingIOError:
         return False
     return True
@@ -1060,13 +1400,15 @@ def _inherited_lock_fd(path: Path) -> int | None:
 def _lock_holder(fd_or_path) -> UpdateHolder:
     """Who holds the checkout lock, from its holder record. A recorded updater that is gone (its
     incarnation is dead) while the lock stays held means a process it started holds it: that is
-    the ``held`` holder, never the dead pid (the marker reader's wording, R6)."""
+    the ``held`` holder, and the refusal NAMES those descendants (R1 item 4) — a bare ``pid=0``
+    hid the only fact that could free the fleet."""
     raw = _read_bytes(fd_or_path) or b""
     parsed = _parse_marker(raw)
     age = parsed.age() if parsed.started_at else 0.0
     if parsed.pid > 0 and incarnation_live(parsed.pid, parsed.create_time) is False:
-        return UpdateHolder(pid=0, age_seconds=age, held=True)
+        return _descendant_holder(parsed, lock_path=Path(fd_or_path))
     return UpdateHolder(pid=max(parsed.pid, 0), age_seconds=age)
+
 
 
 def _open_lock_file(path: Path) -> tuple[int | None, object]:
@@ -1135,7 +1477,7 @@ def _acquire_checkout(install_root: Path) -> UpdateHolder | None:
             return UpdateHolder(pid=0, age_seconds=0.0,
                                 reason=f"{path} is read-only; delete it or fix its permissions")
         if writable is True:
-            record = f"{os.getpid()}\n{int(time.time())}\n{_identity_line()}\n".encode()
+            record = _claim_body()
             os.lseek(fd, 0, os.SEEK_SET)
             os.ftruncate(fd, 0)
             os.write(fd, record)
@@ -1147,9 +1489,10 @@ def _acquire_checkout(install_root: Path) -> UpdateHolder | None:
     return None
 
 
-# A "held?" probe (marker.sh/marker.ps1 checkout_lock_held, Python checkout_lock_held) takes the
-# lock for microseconds: an updater that collides with one waits this long before "busy" (D17:
-# 257 of 3283 tight-loop acquires failed spuriously with no real holder).
+# A "held?" probe (marker.sh/marker.ps1 checkout_lock_held exclusively, Python checkout_lock_held
+# shared, which still blocks an exclusive take) holds the lock for microseconds: an updater that
+# collides with one waits this long before "busy" (D17: 257 of 3283 tight-loop acquires failed
+# spuriously with no real holder).
 CHECKOUT_CONTENTION_WAIT_SECONDS = 3.0
 
 
@@ -1262,13 +1605,18 @@ def resume_suspended_child(proc: subprocess.Popen) -> None:
 
 
 def _bind_to_kill_on_close_job(proc: subprocess.Popen) -> None:
+    assign_to_job(update_tree_job(), proc)
+
+
+def assign_to_job(job: int, proc: subprocess.Popen) -> None:
+    """Windows: put ``proc`` (created :data:`CREATE_SUSPENDED`) in ``job``; raises ``OSError``."""
     import ctypes
     from ctypes import wintypes
 
     kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
     kernel32.AssignProcessToJobObject.argtypes = [wintypes.HANDLE, wintypes.HANDLE]
     kernel32.AssignProcessToJobObject.restype = wintypes.BOOL
-    if not kernel32.AssignProcessToJobObject(update_tree_job(), int(proc._handle)):
+    if not kernel32.AssignProcessToJobObject(job, int(proc._handle)):
         raise ctypes.WinError(ctypes.get_last_error())
 
 
@@ -1277,6 +1625,14 @@ def update_tree_job() -> int:
     closed: the handle closes when this process dies, killing every process still in it)."""
     if _JOBS:
         return _JOBS[0]
+    job = new_kill_on_close_job(0x0800)  # JOB_OBJECT_LIMIT_BREAKAWAY_OK
+    _JOBS.append(job)  # never closed: the handle closes when this process dies, killing the tree
+    return job
+
+
+def new_kill_on_close_job(limit_flags: int) -> int:
+    """Windows: a new unnamed KILL_ON_JOB_CLOSE job with ``limit_flags`` added; raises ``OSError``.
+    The caller owns the handle; closing it kills every process still in the job."""
     import ctypes
     from ctypes import wintypes
 
@@ -1302,14 +1658,44 @@ def update_tree_job() -> int:
     if not job:
         raise ctypes.WinError(ctypes.get_last_error())
     limits = _Extended()
-    # JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE | JOB_OBJECT_LIMIT_BREAKAWAY_OK
-    limits.BasicLimitInformation.LimitFlags = 0x2000 | 0x0800
+    limits.BasicLimitInformation.LimitFlags = 0x2000 | limit_flags  # JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE
     if not kernel32.SetInformationJobObject(job, 9, ctypes.byref(limits), ctypes.sizeof(limits)):
         error = ctypes.get_last_error()
         kernel32.CloseHandle(job)
         raise ctypes.WinError(error)
-    _JOBS.append(job)  # never closed: the handle closes when this process dies, killing the tree
     return job
+
+
+def call_relaunched(command: list[str]) -> int:
+    """Windows: ``subprocess.call(command)`` for a relaunch, in a job like the one hermes.exe gave us.
+
+    The launcher runs this interpreter in a KILL_ON_JOB_CLOSE | SILENT_BREAKAWAY_OK job, so a plain
+    child silently breaks away into the nearest enclosing job that forbids silent breakaway (an IDE or
+    agent host, the Multica daemon, the logon session). A process whose own job lacks breakaway cannot
+    spawn with CREATE_BREAKAWAY_FROM_JOB, so a relaunched client's detached gateway start failed with
+    WinError 5 (``windows_breakaway_unavailable``) where an un-relaunched one succeeds. An identical job
+    restores what the launcher gives an un-relaunched interpreter (detached spawns work, plain children
+    still escape) and its lifetime: the handle is never closed, so the child ends with this process. If
+    the job cannot be made, the child runs unbound, exactly as ``subprocess.call`` runs it.
+
+    Here, not in ``venv_sync``: the post-restore relaunch (``_early_recovery.relaunch_after_restore``)
+    runs from the recovery closure, which carries this module and not ``venv_sync``.
+    """
+    try:
+        job = new_kill_on_close_job(0x1000)  # JOB_OBJECT_LIMIT_SILENT_BREAKAWAY_OK, as the launcher sets
+    except OSError:
+        job = None
+    with subprocess.Popen(command, creationflags=CREATE_SUSPENDED if job else 0) as proc:
+        try:
+            if job:
+                with suppress(OSError):  # a refusal leaves it unbound, as subprocess.call runs it
+                    assign_to_job(job, proc)
+                resume_suspended_child(proc)
+            # health: allow HX006 -- unbounded by design: the child is this launch's client, as under subprocess.call
+            return proc.wait()
+        except BaseException:
+            proc.kill()
+            raise
 
 
 def holds_checkout_lock(install_root: Path | str | None = None) -> bool:
@@ -1325,15 +1711,20 @@ def update_in_progress(install_root: Path | str | None = None) -> bool:
 def checkout_lock_held(install_root: Path | str | None = None) -> bool:
     """True while some process (this one included) holds the checkout kernel lock.
 
-    A probe takes the lock for the microseconds of one try and drops it (closing the fd), the
-    way ``marker.sh::checkout_lock_held`` does; an updater acquiring at that instant waits
-    :data:`CHECKOUT_CONTENTION_WAIT_SECONDS` instead of failing (R6/D17).
+    A probe takes a SHARED lock on the owner byte and every lease byte for the microseconds of one
+    try and drops it (closing the fd). Holders lock exclusively, so the probe fails only on a real
+    holder, while two Python probes never read each other as one (``marker.sh`` / ``marker.ps1``
+    still probe exclusively): a client polling ``ensure`` and the gateway it just started both
+    probe while a killed update's dead marker is still there. An
+    updater acquiring at that instant waits :data:`CHECKOUT_CONTENTION_WAIT_SECONDS` instead of
+    failing (R6/D17).
 
     Only a missing lock file is free. One that exists but cannot be opened answers held, the same
     verdict ``marker.sh`` / ``marker.ps1`` and the Desktop probes give, so no reader admits a
-    launch the others would park. A lock call that fails outright (ENOLCK on NFS without lockd,
-    EOPNOTSUPP on some SMB shares) means nothing can hold it: free, so the interrupted-pull repair
-    runs unguarded there as designed."""
+    launch the others would park. A POSIX lock call that fails outright (ENOLCK on NFS without
+    lockd, EOPNOTSUPP on some SMB shares) means nothing can hold it: free, so the interrupted-pull
+    repair runs unguarded there as designed. On Windows any ``LockFileEx`` failure answers held;
+    only a descriptor with no OS handle answers free."""
     if holds_checkout_lock(install_root):
         return True
     path = checkout_lock_path(install_root)
@@ -1344,10 +1735,7 @@ def checkout_lock_held(install_root: Path | str | None = None) -> bool:
     except OSError:
         return True
     try:
-        if not _try_lock(fd):
-            return True
-        _unlock(fd)
-        return False
+        return not _try_shared_lock(fd)
     except OSError:
         return False
     finally:
@@ -1373,7 +1761,7 @@ def _publish_exclusive(path: Path, body: bytes) -> bool:
             return True
         except FileExistsError:
             return False
-        except OSError as exc:
+        except (OSError, AttributeError) as exc:
             logger.debug("No hard link for the update marker (%s); exclusive create instead", exc)
     finally:
         with suppress(OSError):
@@ -1411,6 +1799,39 @@ def _marker_unwritable(path: Path, exc: OSError) -> str:
 # in-process, venv_sync finishing a tail) share one claim, released by the outermost.
 _CLAIMS: dict[str, int] = {}
 
+# One lease-heartbeat thread per claimed marker path in this process (R1 item 1). It refreshes the
+# claim's ``hb:`` line while we hold it, so a live update is provably alive even when its pid
+# cannot be proved, and a killed one goes stale within LEASE_TTL with no help from anyone.
+_HEARTBEATS: dict[str, threading.Event] = {}
+
+
+def _start_heartbeat(path: Path) -> None:
+    """Start (idempotently) the lease heartbeat for ``path``; it stops when the claim is released."""
+    key = str(path)
+    if key in _HEARTBEATS:
+        return
+
+    def _beat() -> None:
+        stop = _HEARTBEATS.get(key)
+        while stop is not None and not stop.wait(LEASE_HEARTBEAT_INTERVAL_SECONDS):
+            touch_heartbeat(path)
+
+    stop = threading.Event()
+    _HEARTBEATS[key] = stop
+    try:
+        threading.Thread(target=_beat, daemon=True,
+                         name=f"update-lease-heartbeat-{os.getpid()}").start()
+    except Exception:  # health: allow BLE001 -- a thread we cannot start must not fail the update
+        _HEARTBEATS.pop(key, None)
+
+
+def _stop_heartbeat(path: Path) -> None:
+    """Stop the heartbeat of ``path`` (the claim it refreshes is gone or no longer ours)."""
+    stop = _HEARTBEATS.pop(str(path), None)
+    if stop is not None:
+        stop.set()
+
+
 
 class UpdateLock:
     """Context manager owning the shared update marker (and, with ``install_root``, the
@@ -1431,15 +1852,28 @@ class UpdateLock:
 
     def __init__(self, *, path: Path | None = None, install_root: Path | str | None = None,
                  checkout_first: bool = True) -> None:
-        self.path = path or update_marker_path()
+        self.path = Path(path) if path is not None else update_marker_path()
         self.install_root = None if install_root is None else Path(install_root)
         self.checkout_first = checkout_first
         self.acquired = False
         self.holder: UpdateHolder | None = None
         self._claimed = False
         self._checkout = False
+        self._reconciled = False
+
+    def _reconcile_before_deciding(self) -> None:
+        """R1 item 3, at the one door every caller passes: close a dead run and reclaim a dead
+        claim BEFORE the lock decides whether this window may open. Without it the function that
+        frees the next window sits behind the very refusal it would lift, and a killed update
+        parks the whole fleet until a human deletes a file."""
+        if self._reconciled:
+            return
+        self._reconciled = True
+        reconcile_interrupted_claim(self.install_root)
 
     def acquire(self) -> bool:
+        if _CLAIMS.get(str(self.path)) is None:
+            self._reconcile_before_deciding()
         if self.install_root is not None and self.checkout_first \
                 and not self.acquire_checkout(self.install_root):
             return False
@@ -1454,6 +1888,7 @@ class UpdateLock:
         key = str(self.path)
         _CLAIMS[key] = _CLAIMS.get(key, 0) + 1
         self._claimed = True
+        _start_heartbeat(self.path)
         return True
 
     def acquire_checkout(self, install_root: Path | str) -> bool:
@@ -1461,6 +1896,7 @@ class UpdateLock:
         that will mutate the checkout under a marker it adopted or claimed calls this first."""
         if self._checkout:
             return True
+        self._reconcile_before_deciding()
         refused = _acquire_checkout(Path(install_root))
         if refused is not None:
             self.holder = refused
@@ -1481,7 +1917,7 @@ class UpdateLock:
             if legacy:
                 self.holder = legacy[0]
                 return False
-        body = f"{os.getpid()}\n{int(time.time())}\n{_identity_line()}\n".encode()
+        body = _claim_body()
         try:
             for _attempt in range(3):
                 # A7 rule 2: an exclusive create needs no mutex — it only succeeds on no marker.
@@ -1494,14 +1930,17 @@ class UpdateLock:
                         continue  # vanished between publish and read: retry
                     if _live_partners(existing):
                         return self._adopt_or_refuse(existing)
-                    if self._checkout_held_elsewhere():
-                        # R6: the marker's owner is dead but a process it started (completion,
-                        # build, git) still holds the checkout. The update is not over: keep
-                        # its marker and refuse as ``held``.
-                        self.holder = UpdateHolder(
-                            pid=0, held=True,
-                            age_seconds=max(existing.age(), 0.0) if existing.started_at is not None else 0.0)
+                    if self._checkout_held_elsewhere() and not existing.claim_expired():
+                        # R6, BOUNDED (R1 item 2): the marker's owner is dead but a process it
+                        # started (completion, build, git) still holds the checkout. The update is
+                        # not over — so the flock may keep the claim for the lease grace, and no
+                        # longer: after that it bounds, it does not decide.
+                        self.holder = _descendant_holder(existing, self.install_root)
                         return False
+                    if self._checkout_held_elsewhere():
+                        # The grace ran out: record what still holds the checkout, by name, and
+                        # take the window anyway rather than blocking the fleet on a dead claim.
+                        _emit_reclaim_event(existing, self.install_root)
                     # Dead or malformed, judged under the mutex: reclaim and claim in one hold.
                     with suppress(FileNotFoundError):
                         self.path.unlink()
@@ -1568,6 +2007,7 @@ class UpdateLock:
                 _CLAIMS[key] = _CLAIMS.get(key, 1) - 1
                 if _CLAIMS[key] <= 0:
                     _CLAIMS.pop(key, None)
+                    _stop_heartbeat(self.path)
                     _release_marker(self.path)
         except OSError as exc:
             logger.debug("Could not release update marker %s: %s", self.path, exc)
