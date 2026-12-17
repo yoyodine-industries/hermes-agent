@@ -110,6 +110,10 @@ _CAMEL_ALIASES: dict[str, str] = {
     "rateLimitDelay": "rate_limit_delay",
     "sessionAffinityHeader": "session_affinity_header"}
 
+# Every field a provider entry may store its address under (v12 migrations write ``api``).
+ENDPOINT_ADDRESS_FIELDS = ("base_url", "url", "api",
+                           *(camel for camel, snake in _CAMEL_ALIASES.items() if snake == "base_url"))
+
 
 _KNOWN_PROVIDER_KEYS = {
     # ``provider`` duplicates the ``providers.<name>`` mapping key and is unused here, but Hermes'
@@ -117,9 +121,11 @@ _KNOWN_PROVIDER_KEYS = {
     "provider",
     "name", "api", "url", "base_url", "api_key", "key_env", "api_key_env", "key_cmd",
     "api_mode", "transport", "model", "default_model", "models", "models_discovered",
-    "context_length", "rate_limit_delay", "request_timeout_seconds", "stale_timeout_seconds",
+    "context_length", "max_tokens", "max_output_tokens",
+    "rate_limit_delay", "request_timeout_seconds", "stale_timeout_seconds",
     "discover_models", "extra_body", "extra_headers", "capabilities", "ssl_ca_cert", "ssl_verify",
-    "catalog_provider", "session_affinity_header"}
+    "catalog_provider", "session_affinity_header",
+    "gemini_api"}  # read by the gemini provider plugin (which Gemini API a model's calls use)
 
 
 def _pick_provider_base_url(entry: dict[str, Any], provider_key: str) -> str:
@@ -570,6 +576,49 @@ def get_custom_provider_context_length(
         ctx = _positive_int(entry.get("context_length"))
         if ctx is not None:
             return ctx
+    return None
+
+
+def get_custom_provider_max_output_tokens(
+    model: str,
+    base_url: str,
+    custom_providers: Optional[list[dict[str, Any]]] = None,
+    config: Optional[dict[str, Any]] = None) -> Optional[int]:
+    """Per-model or entry-level ``max_output_tokens`` / ``max_tokens`` cap for a custom route."""
+    from hermes_cli.config import get_compatible_custom_providers, load_config_readonly
+    if not model or not base_url:
+        return None
+    if custom_providers is None:
+        try:
+            custom_providers = get_compatible_custom_providers(load_config_readonly() if config is None else config)
+        except Exception:
+            if config is None:
+                return None
+            raw = config.get("custom_providers")
+            custom_providers = raw if isinstance(raw, list) else []
+
+    def _cap(mapping: dict[str, Any]) -> Optional[int]:
+        caps = []
+        for key in ("max_output_tokens", "max_tokens"):
+            raw = mapping.get(key)
+            if isinstance(raw, bool) or raw is None:
+                continue
+            try:
+                val = int(raw)
+            except (TypeError, ValueError):
+                continue
+            if val > 0:
+                caps.append(val)
+        return min(caps) if caps else None
+
+    for model_cfg in _route_model_cfgs(model, base_url, custom_providers, config):
+        cap = _cap(model_cfg)
+        if cap is not None:
+            return cap
+    for entry in _entries_for_route(base_url, custom_providers, config):
+        cap = _cap(entry)
+        if cap is not None:
+            return cap
     return None
 
 
