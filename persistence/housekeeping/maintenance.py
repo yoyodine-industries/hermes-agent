@@ -324,6 +324,10 @@ class SessionMaintenance(Protocol):
         """Delete the ended rows the whole-lineage selection matches, in one write: a compression ancestor is kept while any continuation after it is not selected; with ``exclude_active_write_guards`` a row under a live turn lease or compression lock is skipped (expired guards are reclaimed); a row whose ledger holds work is skipped; deleted ids are retired. Children of deleted rows are detached, never cascaded. ``criteria.include_open`` raises ``ValueError``. ``media_root`` as for ``SessionRepository.delete``."""
         ...
 
+    def cap_session_messages(self, cap: int = 5000, chunk_rows: int = 2000) -> dict:
+        """Apply the per-session ceiling ``sessions.message_cap`` to stored message rows, oldest-first, preserving evidence rows and skipping sessions under a live turn lease; return the ``capped_*`` counters plus ``skipped_guarded`` and ``max_lock_hold_ms``."""
+        ...
+
     def prune_empty_ghost_sessions(self, *, media_root: str) -> tuple[SessionId, ...]:
         """Delete every ended, untitled ``GHOST_SESSION_SOURCE`` row that started more than ``GHOST_SESSION_MIN_AGE`` ago and holds no message row, skipping rows whose ledger holds work, in one write; return the deleted ids. ``media_root`` as for ``SessionRepository.delete``."""
         ...

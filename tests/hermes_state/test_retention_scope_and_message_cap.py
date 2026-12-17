@@ -261,19 +261,27 @@ def test_cli_carrier_forwards_the_configured_cap(monkeypatch, tmp_path):
 def test_gateway_carrier_forwards_the_configured_cap(monkeypatch, tmp_path):
     from unittest.mock import MagicMock
     import gateway.run as gateway_run
+    import gateway.session_ingress_media
     import hermes_cli.config
-    import hermes_state_registry
+    import persistence_assembly
+    import session_retention
 
-    session_db = MagicMock()
+    scope = MagicMock()
+    scope.profile_dir = tmp_path
+    store = MagicMock()
+    run = MagicMock()
     monkeypatch.setattr(
         hermes_cli.config, "load_config",
         lambda: {"sessions": {"auto_prune": True, "retention_days": 14, "message_cap": 700}})
-    monkeypatch.setattr(hermes_state_registry, "acquire", lambda *a, **k: session_db)
-    monkeypatch.setattr(hermes_state_registry, "release_or_close", lambda *a, **k: None)
+    monkeypatch.setattr(gateway.session_ingress_media, "native_inputs_root", lambda: tmp_path)
+    monkeypatch.setattr(persistence_assembly, "profile_scope", lambda: scope)
+    monkeypatch.setattr(persistence_assembly, "open_persistence", lambda *a, **k: store)
+    monkeypatch.setattr(persistence_assembly, "open_store_admin", lambda *a, **k: MagicMock())
+    monkeypatch.setattr(session_retention, "run_auto_prune_and_vacuum", run)
 
     gateway_run._housekeeping_state_db_maintenance()
 
-    assert session_db.maybe_auto_prune_and_vacuum.call_args.kwargs["message_cap"] == 700
+    assert run.call_args.kwargs["message_cap"] == 700
 
 
 # ── the maintenance pass: ordering, admission and the recorded fields ──────────────────────
