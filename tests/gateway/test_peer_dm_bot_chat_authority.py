@@ -16,13 +16,15 @@ from aiohttp.test_utils import TestClient, TestServer
 
 from gateway.config import PlatformConfig
 from gateway.platforms.api_server import APIServerAdapter
-from gateway.session_contract import Principal
+from gateway.session_contract import SessionActor
+from tests.fixtures.storage_holder import raw_holder
+from tests.fixtures.storage_seed import seed_session
 
 AUTHOR = {"id": "bot:cto", "name": "cto", "is_bot": True}
 
 
 @pytest_asyncio.fixture
-async def peer(tmp_path, monkeypatch):
+async def peer(tmp_path, monkeypatch, api_store):
     from gateway import run
     from gateway.config import GatewayConfig
     from gateway.session import SessionStore
@@ -32,21 +34,19 @@ async def peer(tmp_path, monkeypatch):
 
     monkeypatch.setenv('HERMES_HOME', str(tmp_path))
     monkeypatch.setattr(run, '_load_gateway_config', lambda: {'platform_toolsets': {'cli': []}})
-    monkeypatch.setattr('tools.bot_mode_dm._LIVE_WAIT_SECONDS', 2.0)
-    from hermes_state import SessionDB
+    monkeypatch.setattr('bots.dm_delivery._LIVE_WAIT_SECONDS', 2.0)
     store = SessionStore(tmp_path / 'sessions', GatewayConfig())
-    store._db = SessionDB(db_path=tmp_path / 'state.db')
-    runner = SimpleNamespace(session_store=store, _session_db=store._db, adapters={}, _draining=False,
-                             _evict_cached_agent=lambda route: None)
+    runner = SimpleNamespace(session_store=store, _session_db=store.persistence, adapters={}, _draining=False,
+                             _evict_cached_agent=lambda route: None, persistence=api_store(store.persistence))
     authority = await initialize_session_authority(runner, profile_id='default', instance_id='fixture')
-    owner = Principal('uid:1000', 'default', frozenset({'session:create', 'session:read', 'session:submit'}), 'native')
+    owner = SessionActor('uid:1000', 'default', frozenset({'session:create', 'session:read', 'session:submit'}), 'native')
     chat = create_local_session(authority, owner, {'request_id': 'bot', 'source': 'gui', 'cwd': str(tmp_path),
                                                     'model': 'fixture', 'toolsets': []})
     title_new_session(authority, chat, 'Bot Chat')
-    authority.db.create_session('scratch', 'api_server')
+    seed_session(authority.persistence, 'scratch', 'api_server')
     adapter = APIServerAdapter(PlatformConfig(enabled=True))
     adapter.gateway_runner = runner
-    adapter._session_db = authority.db
+    adapter._home_stores[str(tmp_path)] = authority.persistence
     from gateway.config import Platform
     runner.adapters[Platform.API_SERVER] = adapter
     runner._adapter_for_source = lambda source: runner.adapters.get(source.platform)
@@ -72,7 +72,7 @@ async def peer(tmp_path, monkeypatch):
     finally:
         adapter._response_store.close()
         adapter._run_idempotency_store.close()
-        store._db.close()
+        store.close_all_db_handles()
 
 
 @pytest.mark.asyncio
@@ -85,8 +85,62 @@ async def test_peer_dm_into_the_bot_chat_is_the_chats_own_admission(peer):
     # The receipt is durable and exact: the same delivery reads back settled, no re-execution.
     record = json.loads((peer.home / 'runtime' / 'bot_live_delivery' / f"{body['delivery_id']}.json").read_text())
     assert record['status'] == 'settled' and record['session_id'] == peer.chat
-    rows = peer.authority.db._read_all("SELECT principal_id FROM session_admissions WHERE principal_id='api'")
+    rows = raw_holder(peer.authority.persistence)._read_all("SELECT principal_id FROM session_admissions WHERE principal_id='api'")
     assert rows == [], 'the Bot Chat was never bound as an API conversation'
+
+
+@pytest.mark.asyncio
+async def test_a_peer_dm_carrying_delivery_headers_is_also_the_chats_own_admission(peer):
+    """``hermes peer dm`` ALWAYS sends the delivery headers (``peer.py``), so this — not the bare
+    body above — is the request the fleet's wind_down gate makes. The queue record's turn must
+    enter the chat's FIFO; running it here as an API turn is a second writer the store refuses
+    (``permission_denied``, t_850bdf71) and it took the whole update lane down with it.
+    """
+    headers = {'Idempotency-Key': 'wind_down-' + 'a' * 24, 'X-Hermes-Sender-Profile': 'default',
+               'X-Hermes-Wait-Seconds': '5'}
+    resp = await peer.cli.post(f"/api/sessions/{peer.chat}/chat", json={"message": "ping", "author": AUTHOR},
+                               headers=headers)
+    body = await resp.json()
+    assert resp.status == 200, body
+    assert body['object'] == 'hermes.peer.send_result', body
+    assert body['result'] == 'delivered', body
+    assert body['reply'] == 'pong', body
+    assert peer.executed == [(peer.chat, 'automation:' + peer.authority.sessions[peer.chat].route, 'ping', AUTHOR)]
+    assert peer.authority.db._read_all("SELECT 1 FROM session_admissions WHERE principal_id='api'") == [], \
+        'the Bot Chat was never bound as an API conversation'
+
+    # The queue's own idempotency still holds: the same key replays the settled receipt and the
+    # chat never runs the message a second time.
+    again = await peer.cli.post(f"/api/sessions/{peer.chat}/chat", json={"message": "ping", "author": AUTHOR},
+                                headers=headers)
+    replay = await again.json()
+    assert again.status == 200 and replay['replayed'] is True, replay
+    assert replay['result'] == 'delivered' and replay['reply'] == 'pong', replay
+    assert len(peer.executed) == 1
+
+
+@pytest.mark.asyncio
+async def test_a_cli_labelled_bot_chat_takes_the_same_door_as_a_local_one(peer):
+    """The door selects the chat by title/lineage, never by the row's ``source`` label (t_850bdf71).
+
+    Measured on the host: ``profiles/platform-coder/state.db`` holds a ``Bot Chat`` titled
+    ``20260915_162222_002795`` with ``source='cli'`` (``created_source='api_server'``), and the other
+    lanes hold ``source='local'`` rows. That label is the *serving surface*, so it is never
+    ``api_server``/``bot_room`` -- keying the door on it would leave every lane refused. Rewriting the
+    rows would be a lie about provenance, so the door must not read it.
+    """
+    peer.authority.db._execute_write(
+        lambda conn: conn.execute('UPDATE sessions SET source=? WHERE id=?', ('cli', peer.chat))
+    )
+    headers = {'Idempotency-Key': 'wind_down-' + 'b' * 24, 'X-Hermes-Sender-Profile': 'default',
+               'X-Hermes-Wait-Seconds': '5'}
+    resp = await peer.cli.post(f"/api/sessions/{peer.chat}/chat", json={"message": "ping", "author": AUTHOR},
+                               headers=headers)
+    body = await resp.json()
+    assert resp.status == 200, body
+    assert body['result'] == 'delivered', body
+    assert body['reply'] == 'pong', body
+    assert [text for _, _, text, _ in peer.executed] == ['ping']
 
 
 @pytest.mark.asyncio
@@ -109,4 +163,4 @@ async def test_streamed_peer_dm_and_peer_run_ride_the_same_door(peer):
     # A turn into any other session still runs as an ordinary API admission.
     resp = await peer.cli.post("/api/sessions/scratch/chat", json={"message": "elsewhere"})
     assert resp.status == 200 and [text for _, _, text, _ in peer.executed][-1] == 'elsewhere'
-    assert peer.authority.db._read_all("SELECT 1 FROM session_admissions WHERE principal_id='api'")
+    assert raw_holder(peer.authority.persistence)._read_all("SELECT 1 FROM session_admissions WHERE principal_id='api'")
