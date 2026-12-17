@@ -11,6 +11,7 @@ from types import SimpleNamespace
 import pytest
 
 from gateway import status
+from gateway.status_scoped_locks import release_all_scoped_locks, release_scoped_lock
 from datetime import UTC
 
 
@@ -265,7 +266,10 @@ class TestScopedGatewayPidQuery:
         monkeypatch.setattr(status, "_pid_exists", lambda pid: False)
         assert status.get_running_pid(pid_path) is None
         assert not pid_path.exists()
-        assert not (profile_dir / "gateway.lock").exists()
+        # gateway.lock is an ownership inode (gateway/runtime_ownership.py): a stale record
+        # is cleared through the PID file only; unlinking the lock would let a contender that
+        # already opened it become a second owner.
+        assert (profile_dir / "gateway.lock").exists()
 
 
 class TestGatewayRuntimeStatus:
@@ -346,6 +350,108 @@ class TestGatewayRuntimeStatus:
         status.write_runtime_status(clear_profile_platforms=True)
 
         assert status.read_runtime_status()["platforms"] == {}
+
+
+    def test_platform_verdict_does_not_survive_a_life_boundary(self, tmp_path, monkeypatch):
+        """t_bca1c81e B1 (writer, negative control).
+
+        The first write of a NEW gateway life (gateway/run_startup.py: ``gateway_state="starting"``,
+        ``clear_profile_platforms=True``, ``reload_existing=True``) used to keep every key WITHOUT a
+        colon — the default profile's OWN adapters, ``api_server`` included — while restamping
+        ``pid``/``start_time``/``updated_at`` for the new process. The file then certified a dead API
+        server as ``connected`` beside a live pid and a fresh timestamp. Every inherited entry that
+        cannot prove it was written by THIS life must be re-stamped ``starting`` (not healthy), its old
+        verdict parked under ``stale_*``.
+        """
+        monkeypatch.setenv("HERMES_HOME", str(tmp_path))
+        (tmp_path / "gateway_state.json").write_text(
+            json.dumps({
+                "pid": 4001, "start_time": 1000, "kind": "hermes-gateway",
+                "gateway_state": "running",
+                "platforms": {
+                    "api_server": {"state": "connected", "writer_pid": 4001,
+                                   "writer_start_time": 1000},
+                    # Colon-keyed entries keep their existing meaning: clear_profile_platforms
+                    # still drops them (the new rule is additive, not a replacement).
+                    "reviewer:discord": {"state": "connected", "writer_pid": 4001,
+                                         "writer_start_time": 1000},
+                    # Legacy entry, no writer stamps — fail closed at a life boundary.
+                    "legacy_flat": {"state": "connected"},
+                    # Flat key from a previous life with a non-healthy verdict.
+                    "reviewer_fatal": {"state": "fatal", "error_code": "missing_credentials",
+                                       "writer_pid": 4001, "writer_start_time": 1000},
+                },
+            }),
+            encoding="utf-8",
+        )
+
+        status.write_runtime_status(
+            gateway_state="starting", clear_profile_platforms=True, reload_existing=True)
+
+        payload = status.read_runtime_status()
+        assert payload["pid"] == os.getpid(), "the new life's pid must be stamped"
+        # clear_profile_platforms keeps its current meaning.
+        assert "reviewer:discord" not in payload["platforms"]
+        for key in ("api_server", "legacy_flat", "reviewer_fatal"):
+            entry = payload["platforms"][key]
+            assert entry["state"] == "starting", key
+            # The old verdict is retained for diagnosis, never as current state.
+            assert entry["needs_attention"] is False, key
+            assert entry["error_code"] is None, key
+            assert entry["error_message"] is None, key
+        assert payload["platforms"]["api_server"]["stale_state"] == "connected"
+        assert payload["platforms"]["reviewer_fatal"]["stale_state"] == "fatal"
+        assert payload["platforms"]["api_server"]["stale_writer_pid"] == 4001
+        assert payload["platforms"]["api_server"]["stale_writer_start_time"] == 1000
+        # The downgraded entry now belongs to the CURRENT life (so it is not re-downgraded and
+        # readers serve it as ``starting``) — the old identity lives only under ``stale_*``.
+        assert payload["platforms"]["api_server"]["writer_pid"] == os.getpid()
+
+    def test_colon_and_flat_platform_keys_are_downgraded_identically(self, tmp_path, monkeypatch):
+        """The new rule is key-agnostic: a ``<profile>:`` entry crosses the life boundary too."""
+        monkeypatch.setenv("HERMES_HOME", str(tmp_path))
+        (tmp_path / "gateway_state.json").write_text(
+            json.dumps({
+                "pid": 4001, "start_time": 1000, "kind": "hermes-gateway",
+                "gateway_state": "running",
+                "platforms": {
+                    "api_server": {"state": "connected", "writer_pid": 4001,
+                                   "writer_start_time": 1000},
+                    "reviewer:discord": {"state": "connected", "writer_pid": 4001,
+                                         "writer_start_time": 1000},
+                },
+            }),
+            encoding="utf-8",
+        )
+
+        status.write_runtime_status(gateway_state="starting", reload_existing=True)
+
+        platforms = status.read_runtime_status()["platforms"]
+        assert platforms["api_server"]["state"] == "starting"
+        assert platforms["reviewer:discord"]["state"] == "starting"
+        assert platforms["reviewer:discord"]["stale_state"] == "connected"
+
+    def test_platform_entry_stamped_by_the_current_life_is_untouched(self, tmp_path, monkeypatch):
+        """t_bca1c81e B1 (writer, no regression): the rule only fires across a life boundary."""
+        monkeypatch.setenv("HERMES_HOME", str(tmp_path))
+        start = status._get_process_start_time(os.getpid())
+        (tmp_path / "gateway_state.json").write_text(
+            json.dumps({
+                "pid": os.getpid(), "start_time": start, "kind": "hermes-gateway",
+                "gateway_state": "running",
+                "platforms": {
+                    "api_server": {"state": "connected", "writer_pid": os.getpid(),
+                                   "writer_start_time": start},
+                },
+            }),
+            encoding="utf-8",
+        )
+
+        status.write_runtime_status(gateway_state="running", reload_existing=True)
+
+        entry = status.read_runtime_status()["platforms"]["api_server"]
+        assert entry["state"] == "connected"
+        assert "stale_state" not in entry
 
 
     def test_write_runtime_status_overwrites_stale_pid_on_restart(self, tmp_path, monkeypatch):
@@ -738,6 +844,27 @@ class TestPidExistsZombieProbe:
         assert status._pid_exists(os.getpid()) is True
         assert calls == []
 
+    @pytest.mark.platforms("windows")
+    def test_windows_never_touches_psutil_at_all(self, monkeypatch):
+        """#142085: the Windows branch goes straight to the ctypes probe and never calls psutil, so
+        the liveness check carries no psutil dependency on this hot path. (The measured GIL stall is
+        ``Process.status()``, covered in test_process_identity; ``pid_exists`` itself is ~4 us.)"""
+        psutil = pytest.importorskip("psutil")
+        calls = []
+        real_pid_exists = psutil.pid_exists
+
+        def spy(pid):
+            calls.append(pid)
+            return real_pid_exists(pid)
+
+        monkeypatch.setattr(psutil, "pid_exists", spy)
+        # Also assert Process.status was never reached (the zombie probe is POSIX-only anyway).
+        self._spy_status(monkeypatch)
+
+        assert status._pid_exists(os.getpid()) is True
+        assert status._pid_exists(999999) is False
+        assert calls == []
+
     @pytest.mark.platforms("linux")
     def test_posix_still_probes_zombie_status(self, monkeypatch):
         # Control: on POSIX a zombie still answers pid_exists(), so the probe must survive.
@@ -886,7 +1013,7 @@ class TestScopedLocks:
         }))
         monkeypatch.setattr(status, "_get_process_start_time", lambda pid: 987654321)
 
-        status.release_scoped_lock("discord-bot-token", "secret")
+        release_scoped_lock("discord-bot-token", "secret")
 
         assert not lock_path.exists()
 
@@ -1004,7 +1131,7 @@ class TestScopedLocks:
             "kind": "hermes-gateway",
         }))
 
-        removed = status.release_all_scoped_locks(
+        removed = release_all_scoped_locks(
             owner_pid=111,
             owner_start_time=222,
         )
@@ -1101,6 +1228,16 @@ class TestScopedLockOwnerLabel:
         assert status.scoped_lock_owner_label({"pid": 99999}) is None
         assert status.scoped_lock_owner_label(None) is None
         assert status.scoped_lock_owner_label("not-a-dict") is None
+
+    def test_conflict_with_unresolvable_holder_home_reads_foreign(self, tmp_path, monkeypatch):
+        # A home stamp that cannot be resolved proves nothing: foreign, exactly like no stamp.
+        from gateway.status_scoped_locks import scoped_lock_conflict
+        monkeypatch.setenv("HERMES_HOME", str(tmp_path))
+        loop = tmp_path / "loop"
+        loop.symlink_to(loop)
+        for home in (str(loop), "/bad\0home"):
+            assert scoped_lock_conflict({"pid": 4242, "hermes_home": home}, "Telegram bot token") == (
+                "Telegram bot token already in use (PID 4242). Stop the other gateway first.", False)
 
 
 class TestTakeoverMarker:
@@ -1248,6 +1385,10 @@ class TestScopedLockTakeover:
             "_read_process_cmdline",
             lambda _pid: "python -m hermes_cli.main gateway run",
         )
+        # Fake PID 4242 can be a live ancestor of this worker on CI; a real
+        # psutil snapshot of its descendants would include pytest itself and
+        # reap_gateway_children would SIGTERM the test process.
+        monkeypatch.setattr(status, "_snapshot_gateway_children", lambda _pid: [])
         calls = []
 
         def terminate(pid, *, force=False):
@@ -1442,6 +1583,29 @@ class TestActiveAgentsTurnBoundaryWrite:
         # _persist_active_agents helper safe to call on every turn.
         assert rec["gateway_state"] == "running"
 
+    def test_status_writes_never_restore_a_stale_desired_state(self, tmp_path, monkeypatch):
+        monkeypatch.setenv("HERMES_HOME", str(tmp_path))
+        state = tmp_path / "gateway_state.json"
+        state.write_text(json.dumps({"gateway_state": "running", "desired_state": "running"}), encoding="utf-8")
+        status.write_runtime_status(gateway_state="running")  # snapshot now holds desired_state=running
+
+        state.write_text(json.dumps({**json.loads(state.read_text(encoding="utf-8")), "desired_state": "stopped"}),
+                         encoding="utf-8")  # an operator stop, written out of process
+        status.write_runtime_status(gateway_state="stopped")
+
+        assert status.read_runtime_status()["desired_state"] == "stopped"
+
+    def test_status_writes_never_add_back_a_desired_state_the_file_no_longer_has(self, tmp_path, monkeypatch):
+        monkeypatch.setenv("HERMES_HOME", str(tmp_path))
+        state = tmp_path / "gateway_state.json"
+        state.write_text(json.dumps({"gateway_state": "running", "desired_state": "running"}), encoding="utf-8")
+        status.write_runtime_status(gateway_state="running")
+        state.write_text(json.dumps({"gateway_state": "running"}), encoding="utf-8")
+
+        status.write_runtime_status(gateway_state="stopped")
+
+        assert "desired_state" not in status.read_runtime_status()
+
 
 class TestGatewayBusyDerivation:
     """Pure contract for derive_gateway_busy / derive_gateway_drainable — the
@@ -1515,84 +1679,35 @@ class TestLaunchdPlistRespawnGovernance:
 
 
 class TestPermissionErrorOnLockFile:
-    """Stale root-owned lock files from launchd Background sessions must not
-    crash the gateway on restart (issue #42685)."""
-
-    def test_permission_error_on_lock_file_returns_false_and_removes(self, tmp_path, monkeypatch):
-        """When the lock file is not writable (root-owned), the function should
-        remove the stale file and report the lock as inactive."""
+    @pytest.mark.platforms("linux")
+    def test_inaccessible_lock_is_not_deleted_or_treated_as_absence(self, tmp_path, monkeypatch):
         monkeypatch.setenv("HERMES_HOME", str(tmp_path))
-        lock_path = tmp_path / "gateway.lock"
-        lock_path.write_text("stale", encoding="utf-8")
-
-        real_open = open
-
-        def deny_write(path, *args, **kwargs):
-            if str(path) == str(lock_path):
-                raise PermissionError(13, "Permission denied", str(path))
-            return real_open(path, *args, **kwargs)
-
-        monkeypatch.setattr("builtins.open", deny_write)
-
-        result = status.is_gateway_runtime_lock_active(lock_path)
-        assert result is False
-        assert not lock_path.exists(), "stale root-owned lock file should be removed"
-
-    def test_permission_error_unlink_failure_still_returns_false(self, tmp_path, monkeypatch):
-        """Even if unlinking the stale lock file fails (e.g. directory not writable),
-        the function should still return False to allow startup."""
-        monkeypatch.setenv("HERMES_HOME", str(tmp_path))
-        lock_path = tmp_path / "gateway.lock"
-        lock_path.write_text("stale", encoding="utf-8")
-
-        real_open = open
-
-        def deny_write(path, *args, **kwargs):
-            if str(path) == str(lock_path):
-                raise PermissionError(13, "Permission denied", str(path))
-            return real_open(path, *args, **kwargs)
-
-        real_unlink = Path.unlink
-
-        def deny_unlink(self, *args, **kwargs):
-            if str(self) == str(lock_path):
-                raise OSError(13, "Permission denied", str(self))
-            return real_unlink(self, *args, **kwargs)
-
-        monkeypatch.setattr("builtins.open", deny_write)
-        monkeypatch.setattr(Path, "unlink", deny_unlink)
-
-        result = status.is_gateway_runtime_lock_active(lock_path)
-        assert result is False
-
-    def test_acquire_gateway_runtime_lock_recovers_from_permission_error(self, tmp_path, monkeypatch):
-        """acquire_gateway_runtime_lock must survive a stale root-owned lock
-        file: unlink it and retry with a fresh file instead of crashing."""
-        monkeypatch.setenv("HERMES_HOME", str(tmp_path))
-        lock_path = status._get_gateway_lock_path()
-        lock_path.parent.mkdir(parents=True, exist_ok=True)
-        lock_path.write_text("stale", encoding="utf-8")
-
-        real_open = open
-
-        def deny_write(path, *args, **kwargs):
-            # Simulate a root-owned file: opening fails while the ORIGINAL
-            # stale file is still on disk; after unlink, the fresh file the
-            # retry creates opens fine.
-            if (
-                str(path) == str(lock_path)
-                and lock_path.exists()
-                and lock_path.read_text(encoding="utf-8") == "stale"
-            ):
-                raise PermissionError(13, "Permission denied", str(path))
-            return real_open(path, *args, **kwargs)
-
-        monkeypatch.setattr("builtins.open", deny_write)
-
+        lock = tmp_path / "gateway.lock"
+        lock.write_text("existing owner")
+        # The owner is live (its gateway.pid names a running process). Without one, an unreadable
+        # lock is refused with the sudo recovery (test_foreign_stale_gateway_lock).
+        (tmp_path / "gateway.pid").write_text(json.dumps({"pid": os.getpid()}), encoding="utf-8")
+        inode = lock.stat().st_ino
+        lock.chmod(0)
         try:
-            assert status.acquire_gateway_runtime_lock() is True
+            assert status.is_gateway_runtime_lock_active(lock) is True
+            assert status.acquire_gateway_runtime_lock() is False
+            assert lock.stat().st_ino == inode
         finally:
-            status.release_gateway_runtime_lock()
+            lock.chmod(0o600)
+        assert lock.read_text() == "existing owner"
+        assert status.acquire_gateway_runtime_lock() is True
+        status.release_gateway_runtime_lock()
+        assert lock.stat().st_ino == inode
+
+    @pytest.mark.platforms("linux")
+    def test_runtime_lock_does_not_follow_symlink(self, tmp_path, monkeypatch):
+        monkeypatch.setenv("HERMES_HOME", str(tmp_path))
+        target = tmp_path / "unrelated"
+        target.write_text("unchanged")
+        (tmp_path / "gateway.lock").symlink_to(target)
+        assert status.acquire_gateway_runtime_lock() is False
+        assert target.read_text() == "unchanged"
 
 
 class TestNormalizeUpdatedAt:
@@ -1852,3 +1967,82 @@ def test_retained_gateway_state_keeps_watchdog_degraded_like_startup_failed():
     assert status.retained_gateway_state({**watchdog, "desired_state": "stopped"}) == "stopped"
     assert status.retained_gateway_state({"gateway_state": "degraded", "exit_reason": None}) == "stopped"
     assert status.retained_gateway_state({"gateway_state": "startup_failed", "exit_reason": "x"}) == "startup_failed"
+
+
+# A REAL gateway life: the child stamps the runtime record with its own (pid, start_time) and a
+# healthy api_server verdict, then holds the life open until the parent kills it. No fixtures, no
+# synthetic pid — this is the production write path from an actual process.
+_LIFE_WRITER = r"""
+import json, os, sys
+repo, home = sys.argv[1], sys.argv[2]
+sys.path.insert(0, repo)
+from gateway.status import _get_process_start_time
+pid = os.getpid()
+start = _get_process_start_time(pid)
+os.makedirs(home, exist_ok=True)
+payload = {
+    "pid": pid, "start_time": start, "kind": "hermes-gateway",
+    "gateway_state": "running",
+    "platforms": {"api_server": {"state": "connected",
+                                 "writer_pid": pid, "writer_start_time": start}},
+}
+with open(os.path.join(home, "gateway_state.json"), "w", encoding="utf-8") as fh:
+    json.dump(payload, fh)
+print("%s %s" % (pid, start), flush=True)
+sys.stdin.read()
+"""
+
+
+class TestGatewayLifeBoundaryLifecycle:
+    """t_bca1c81e: a platform verdict may not survive a REAL gateway life boundary.
+
+    The STL's acceptance is behavioural, not a fixture: one gateway life writes a platform verdict,
+    that life is killed, a new life boots, and the stale platform must not read ``connected`` to any
+    reader afterwards.
+    """
+
+    @pytest.mark.spawns_gateway_lookalike
+    def test_killed_life_platform_verdict_is_not_connected_after_the_next_boot(
+            self, tmp_path, monkeypatch):
+        import subprocess
+
+        home = tmp_path / "home"
+        repo = str(Path(status.__file__).resolve().parents[1])
+        env = {**os.environ, "HERMES_HOME": str(home), "PYTHONPATH": repo}
+        life1 = subprocess.Popen(
+            [sys.executable, "-c", _LIFE_WRITER, repo, str(home)],
+            stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True, env=env)
+        assert life1.stdout is not None
+        assert life1.stdin is not None
+        try:
+            pid_text, start_text = life1.stdout.readline().split()
+            life1_pid = int(pid_text)
+            # The life really wrote a healthy verdict for a platform it served.
+            record = json.loads((home / "gateway_state.json").read_text(encoding="utf-8"))
+            assert record["pid"] == life1_pid
+            assert record["platforms"]["api_server"]["state"] == "connected"
+        finally:
+            life1.kill()          # the life DIES; its api_server no longer exists
+            life1.wait(timeout=10)
+            life1.stdin.close()
+
+        # The next life boots exactly as gateway/run_startup.py does: first write of the new
+        # process, clear_profile_platforms=True, reload_existing=True.
+        monkeypatch.setenv("HERMES_HOME", str(home))
+        status.write_runtime_status(
+            gateway_state="starting", clear_profile_platforms=True,
+            reload_existing=True, wait_timeout=5)
+
+        after = status.read_runtime_status()
+        assert after["pid"] == os.getpid(), "the new life owns the record"
+        entry = after["platforms"]["api_server"]
+        assert entry["state"] == "starting", (
+            "the killed life's platform verdict survived the boot write")
+        assert entry["stale_state"] == "connected"
+        assert entry["stale_writer_pid"] == life1_pid
+        # ...and no reader counts it healthy: the own-profile predicate (used by /api/status and
+        # /api/messaging/platforms) sees a non-healthy state, never the dead life's "connected".
+        owned = status.own_profile_platforms_owned_by(after, os.getpid())
+        assert owned["api_server"]["state"] != "connected"
+        assert owned["api_server"]["state"] == "starting"
+

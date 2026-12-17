@@ -33,6 +33,7 @@ from hermes_cli.update_lock import (
     checkout_lock_fds,
     checkout_lock_path,
     describe_holder,
+    live_boot_id,
     process_create_time,
     read_live_update,
     update_in_progress,
@@ -61,6 +62,16 @@ def other_pid():
     yield proc.pid
     proc.kill()
     proc.wait()
+
+
+@pytest.fixture(autouse=True)
+def _no_runtime_host_above_the_runner(monkeypatch):
+    """Judge hand-offs as if no Hermes gateway/serve/dashboard ran this test process.
+
+    A hand-off is refused when such a host sits above us (cli §7 V9), and that walk reads the real
+    process ancestry: run from a terminal that a ``hermes gateway run`` agent opened, every hand-off
+    test was refused. A test that wants a host above it patches ``_is_runtime_host`` to answer True."""
+    monkeypatch.setattr(update_lock, "_is_runtime_host", lambda cmdline: False)
 
 
 def _claim(marker, pid, started_at=None):
@@ -100,7 +111,18 @@ def test_acquire_writes_pid_and_start_time(marker):
     assert float(lines[2].removeprefix("ct:")) == pytest.approx(process_create_time(), abs=0.01), (
         "line 3 is our creation time: readers tell a reused pid from us by it"
     )
-    assert len(lines) == 3
+    # Lines 4+ are the LEASE tags (R1, t_38413d8f). They are tagged lines every existing reader
+    # ignores, and they are what makes liveness a lease: the boot this claim was written in, and a
+    # heartbeat that goes stale on its own when this process dies.
+    rest = lines[3:]
+    boot_tags = [line for line in rest if line.startswith("boot:")]
+    assert boot_tags == ([f"boot:{live_boot_id()}"] if live_boot_id() else []), (
+        "the claim names ITS boot: after a reboot the recorded pid can never be this claim's"
+    )
+    beats = [float(line[3:]) for line in rest if line.startswith("hb:")]
+    assert beats and beats[0] == pytest.approx(time.time(), abs=10), (
+        "a fresh claim carries a heartbeat: a live update proves it is alive without a pid probe"
+    )
 
 
 def test_second_acquire_is_refused_while_the_first_is_live(marker, other_pid):
@@ -644,6 +666,17 @@ class TestHandoffFromOrchestratingUpdater:
         assert marker.exists(), "the parent still needs its marker after our stage ends"
         assert int(marker.read_text(encoding="utf-8-sig").splitlines()[0]) == other_pid
 
+    def test_handoff_below_a_runtime_host_is_refused(self, marker, monkeypatch, other_pid):
+        """V9: an update a gateway's agent starts is its own update, never run under another
+        update's claim, even when the hand-off variable names that claim's owner."""
+        _claim(marker, other_pid)
+        monkeypatch.setenv(HANDOFF_PID_ENV, str(other_pid))
+        monkeypatch.setattr(update_lock, "_is_runtime_host", lambda cmdline: True)
+
+        lock = UpdateLock(path=marker)
+        assert lock.acquire() is False
+        assert lock.holder is not None and lock.holder.pid == other_pid
+
     def test_handoff_pid_that_is_not_the_live_holder_grants_nothing(
         self, marker, monkeypatch, other_pid
     ):
@@ -756,6 +789,7 @@ class TestAncestryHandoff:
         result = subprocess.run(
             [sys.executable, "-I", "-B", "-c", middle],
             capture_output=True, text=True, timeout=120,
+            check=False,
         )
         assert result.returncode == 0, result.stderr
         assert "ADOPTED" in result.stdout
@@ -793,6 +827,7 @@ class TestAncestryHandoff:
             result = subprocess.run(
                 [sys.executable, "-I", "-S", "-B", "-c", leaf],
                 capture_output=True, text=True, timeout=120,
+                check=False,
             )
             assert result.returncode == 0, result.stderr
             assert "REFUSED" in result.stdout
@@ -941,6 +976,7 @@ def test_unwritable_lock_file_still_locks_the_checkout(tmp_path):
          "sys.exit(0 if UpdateLock(path=__import__('pathlib').Path(sys.argv[1]), install_root=sys.argv[2]).acquire() else 3)",
          str(tmp_path / "b" / ".hermes-update-in-progress"), str(root)],
         cwd=REPO_ROOT, env={**os.environ, "PYTHONPATH": str(REPO_ROOT)}, stdin=subprocess.DEVNULL, timeout=60,
+        check=False,
     )
     first.release()
     assert second.returncode == 3, "a second update ran while the read-only-locked checkout was held"
@@ -1000,3 +1036,24 @@ def test_whole_second_creation_time_in_our_own_second_is_us(marker):
     assert update_lock.judge_marker(marker.read_bytes())[0] == "ours"
     # A whole second from an EARLIER second is a killed update's pid reused: still not us.
     assert update_lock.incarnation_live(os.getpid(), float(math.floor(own)) - 1) is False
+
+
+@pytest.mark.platforms("windows")
+def test_repeated_windows_process_probes_build_no_new_ctypes_objects(monkeypatch):
+    """Fence polls read a marker pid's creation time through GetProcessTimes whenever psutil
+    cannot, and the psutil-free takeover child walks Toolhelp32 for its parent. Once warm, neither
+    builds a DLL wrapper or a pointer type again (before Python 3.14 a pointer type to a fresh
+    struct stays in ctypes' cache forever)."""
+    import ctypes
+
+    created = update_lock._windows_create_filetime(os.getpid())
+    parent = update_lock._windows_parent_pid(os.getpid())
+    assert created and parent
+    built = []
+    real_pointer, real_dll = ctypes.POINTER, ctypes.WinDLL
+    monkeypatch.setattr(ctypes, "POINTER", lambda cls: built.append(cls) or real_pointer(cls))
+    monkeypatch.setattr(ctypes, "WinDLL", lambda *a, **k: built.append(a) or real_dll(*a, **k))
+    for _ in range(20):
+        assert update_lock._windows_create_filetime(os.getpid()) == created
+        assert update_lock._windows_parent_pid(os.getpid()) == parent
+    assert built == []

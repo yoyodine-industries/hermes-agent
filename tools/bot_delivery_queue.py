@@ -33,10 +33,16 @@ import tempfile
 import time
 import uuid
 from contextlib import contextmanager
+from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any, Iterator
 
 from hermes_cli.active_sessions import _FileLock
+from tools.bot_delivery_lease import (
+    recover_unstarted_claim as _recover_unstarted_claim,
+    settle_ambiguous_lease as _settle_ambiguous_lease,
+    settle_lost_lease as _settle_lost_lease,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -47,6 +53,12 @@ SETTLED_DIR = "settled"
 
 # --- ENUM B: durable record lifecycle (7 values, no "target_busy").
 STATUS_QUEUED = "queued"
+#: A record whose refusal was RETRYABLE waits here, in the queue DIRECTORY but not in the
+#: queued STATE: every consumer selects on status, so a deferred record cannot be offered
+#: early by any consumer -- ours, the Desktop's, or one written next year by someone who never
+#: read the card (platform-stl's ruling on t-76be5e4334). ``not_before_ns`` carries the instant
+#: it becomes eligible again; :func:`promote_deferred` is the only writer of the transition.
+STATUS_DEFERRED = "deferred"
 STATUS_RUNNING = "running"
 STATUS_DELIVERED = "delivered"
 STATUS_FAILED = "failed"
@@ -56,6 +68,7 @@ STATUS_AMBIGUOUS = "ambiguous"
 
 STATUSES = (
     STATUS_QUEUED,
+    STATUS_DEFERRED,
     STATUS_RUNNING,
     STATUS_DELIVERED,
     STATUS_FAILED,
@@ -160,10 +173,11 @@ DETAIL_HELD_LIVE = (
 STATUS_DETAIL_TARGET_BUSY = "target_busy: turn slot held by another turn; delivery queued"
 STATUS_DETAIL_LIVE_OWNER = "live_owner_present"
 STATUS_DETAIL_LEASE_CONTENDED = "lease_contended"
-#: A claim recovered as a LOST LEASE, dead-lettered: the turn that took the claim
+#: A claim recovered as a LOST LEASE and dead-lettered: the turn that took the claim
 #: never ended it, ``2 x`` the queue TTL has passed with no live process holding the
 #: seat, and by then the record's own delivery deadline is gone too -- so it is
-#: settled ``failed`` and its sender told, never re-offered.
+#: settled ``failed`` and its sender told. This is the LACK-OF-EVIDENCE arm now: a
+#: claim that provably never started a turn is re-offered instead (ruling A3).
 STATUS_DETAIL_LEASE_DEAD_LETTER = (
     "lease_lost: the claim outlived 2x the queue TTL with no live holder; not delivered"
 )
@@ -181,19 +195,53 @@ STATUS_DETAIL_ADMISSION_CAP = (
     "admission_cap: gateway agent-work concurrency cap reached; "
     "delivery queued for the drainer"
 )
+#: An orphaned claim that PROVABLY never started a turn was re-offered (A3). It is a
+#: live queued record, not a failure: the sender's receipt is still true, so it files
+#: no notice and the reader is told exactly once, on the attempt that closed.
+STATUS_DETAIL_RECOVERED = (
+    "recovered: the earlier claim was orphaned before any turn started; re-offered once"
+)
+#: A lost lease whose turn DID start: the payload may have been read, so the honest
+#: terminal state is the ``ambiguous`` one the sender replay path already consumes (A5).
+STATUS_DETAIL_AMBIGUOUS_LEASE = (
+    "lease_lost: the turn started and never settled; the payload MAY have been "
+    "read — outcome unknown"
+)
 
 #: Which cap :func:`check_capacity`/:func:`admit` refused on (VERIFICATION D6).
 LIMIT_PER_PROFILE = "per_profile"
 LIMIT_PER_SENDER = "per_sender"
 
+#: The version a queue_full refusal row declares in its own ``schema`` key (t-37b8e0c562 a).
+#: v1 is EVERY row written before this change: it carries no ``limit_kind``, so the cap that
+#: refused it is unrecoverable and no reader may re-derive one -- the census counts those rows
+#: as the pre-fix window and the envelope names them ``cap unknown``.
+REFUSAL_SCHEMA_V2 = "bot_delivery/refusal/2"
+
+#: The kinds an ENVELOPE may name. Exactly these two: a refusal that names any other budget
+#: (the admission FIFO classes ``automation_fifo``/``interactive_fifo``, which a session budget
+#: caps, not a delivery cap) is recorded under ``limit_class`` and renders ``cap unknown`` --
+#: naming it a delivery cap would send the operator to raise the wrong limit, twice.
+RENDERABLE_LIMIT_KINDS = (LIMIT_PER_PROFILE, LIMIT_PER_SENDER)
+
+#: The three literals the queue_full envelope may print, and nothing else (t-37b8e0c562 b).
+#: The third says what is TRUE of the row: no ``limit_kind`` was persisted when it was written.
+CAP_UNKNOWN_LITERAL = "cap unknown (field not persisted at write)"
+
+#: The census's name for a queue_full row that persisted NO kind at all -- i.e. every v1 row,
+#: and any v2 row whose writer named neither a delivery cap nor a class.
+REFUSAL_SCHEMA_V1_UNKINDED = "unrecorded"
+
 REASON_QUEUED_EXPIRED = "queued_expired"
 #: A claim whose lease ran out: the turn it was taken for never
-#: settled it and no live process holds the seat. Terminal only -- a lost lease is
-#: past its delivery deadline by construction, so it is dead-lettered under this
-#: reason, never re-offered.
+#: settled it and no live process holds the seat. Terminal only where the claim's own
+#: evidence cannot clear it -- a claim that provably never started a turn is re-offered
+#: once under a different detail (ruling A3); one whose turn started, or one that carries
+#: no evidence at all, is dead-lettered under this reason.
 REASON_LEASE_LOST = "lease_lost"
 
-#: An over-age record whose expiry found it NEVER OFFERED to a turn (``attempts == 0``).
+#: An over-age record whose expiry found it NEVER OFFERED to a turn (no attempt ever
+#: recorded the start of a turn -- see :func:`never_started_a_turn`).
 #: t_43f11055 (b): such a record was dead-lettered by the expiry gate while the DRAIN
 #: gate was deferring it -- 112 of the fleet's 116 expired records carry attempts=0.
 #: Calling that ``queued_expired`` blames the lane's queue for the drain's own
@@ -201,6 +249,10 @@ REASON_LEASE_LOST = "lease_lost"
 #: files no notice for (c), so an unoffered expiry can never feed a notice back into
 #: the same busy spool.
 REASON_NEVER_OFFERED = "never_offered"
+#: A retryable refusal (``queue_full`` / ``runtime_offline``) whose retry budget is spent. The
+#: record settles ``failed`` with this reason and the sender is told once, by a bounce written
+#: straight into its settled store (never re-queued: t-76be5e4334 ruling c).
+REASON_REFUSED_EXHAUSTED = "refused_exhausted"
 
 #: `retryable(envelope)` is derived from the *envelope reason* only. It is
 #: unrelated to ``retry_action()`` (agent auto-retry) -- never derive one from
@@ -208,6 +260,19 @@ REASON_NEVER_OFFERED = "never_offered"
 RETRYABLE_REASONS = frozenset({"queue_full", "runtime_offline"})
 
 QUEUE_FULL_RETRY_AFTER_SECONDS = 60.0
+#: The retry budget of a retryable refusal, and the shape of its backoff (ruling on
+#: t-76be5e4334). ``not_before = now + min(60 * 2**reoffer_count, 900)``: a FLAT 60 s against a
+#: saturated drainer is a spin at one revolution per minute against a queue that is still full --
+#: the delay's job is to REDUCE LOAD so the drainer catches up, and only growth does that. After
+#: ``MAX_REOFFER`` attempts the refusal is terminal and the sender is told, once, by a bounce.
+DEFERRAL_CAP_SECONDS = 900.0
+MAX_REOFFER = 5
+
+
+def deferral_delay_seconds(reoffer_count: int) -> float:
+    """The delay before the next offer: 60 s, doubling per re-offer, capped at 900 s."""
+    count = max(0, int(reoffer_count))
+    return min(QUEUE_FULL_RETRY_AFTER_SECONDS * float(2 ** min(count, 16)), DEFERRAL_CAP_SECONDS)
 
 _DELIVERY_ID_RE = re.compile(r"[0-9a-f]{32,64}")
 
@@ -253,6 +318,35 @@ def receipt_after_seconds() -> float:
 
 def queue_ttl_seconds() -> float:
     return float(_cfg("delivery_queue_ttl_seconds"))
+
+
+#: The ACTIONABLE window for settled ``expired`` records (card t_330bee02, platform-stl
+#: ruling 2026-11-14). ``expired`` is a settled TERMINAL status: the record is closed,
+#: nothing can drain it and no retention sweep removes it, so counting the total made
+#: ``stranded`` monotonic by construction -- the count could never return to zero, which
+#: made recovery unreachable and the recurrence guard one-shot. Only an expiry whose
+#: TERMINAL WRITE falls inside this window is an actionable strand; everything older is
+#: HISTORY: still counted in ``expired``, printed beside the window, and never added to
+#: ``stranded``.
+EXPIRE_WINDOW_SECONDS = 86400
+
+
+def expire_window_seconds() -> float:
+    """The expire window in seconds: ``HERMES_STRAND_EXPIRE_WINDOW_SECONDS`` or 24 h.
+
+    Read at call time so the meter can be re-measured with a different window without
+    re-importing the module, and so the window every printed number names is the one
+    that produced it. A malformed or negative override falls back to the default: a
+    broken knob must never be able to silence the meter.
+    """
+    raw = os.environ.get("HERMES_STRAND_EXPIRE_WINDOW_SECONDS")
+    if raw is None or not str(raw).strip():
+        return float(EXPIRE_WINDOW_SECONDS)
+    try:
+        value = float(str(raw).strip())
+    except (TypeError, ValueError):
+        return float(EXPIRE_WINDOW_SECONDS)
+    return value if value >= 0 else float(EXPIRE_WINDOW_SECONDS)
 
 
 def max_per_profile() -> int:
@@ -408,15 +502,39 @@ def agent_cap_has_room(probe: Any = None) -> bool:
 #: A claim is a lease with an EXPIRY: ``2 x`` the queue TTL. Past it, with no live
 #: holder naming the seat, the claim is unauthorised -- the freeze it bought is void
 #: (``queued_seconds``), the census counts it as ``claimed_stuck``, and the sweep
-#: recovers it: dead-lettered and its sender told (never re-offered, since a lost
-#: lease is past its delivery deadline by construction). Not a config key: the
+#: recovers it. WHAT IT DID then decides (ruling A2): a claim that provably never started
+#: a turn is re-offered once; one whose turn started settles ``ambiguous``; one with no
+#: evidence at all is dead-lettered and its sender told. A provably DEAD claimer (A8)
+#: makes the lease lost at once instead of after the full hour. Not a config key: the
 #: ruling derives it from the TTL so the two can never drift apart.
 LEASE_TTL_MULTIPLIER = 2.0
+
+#: The attempt-entry EVIDENCE VERSION (ruling A1). An entry written by this code carries
+#: ``marker: 2``; an entry without it is a LEGACY claim -- no evidence of anything, and it
+#: keeps the shipped lost-lease treatment unchanged (:data:`LEGACY_CLAIM`).
+CLAIM_MARKER_VERSION = 2
+
+#: The three cases of a lost lease (ruling A2). The lease PREDICATE (``lease_lost``) is
+#: unchanged and answers "is this claim unauthorised?"; ``lost_lease_kind`` answers the
+#: separate question "what did that claim actually do?", which decides the outcome.
+CLAIM_NEVER_STARTED = "claim_never_started"
+TURN_STARTED_UNKNOWN = "turn_started_unknown"
+LEGACY_CLAIM = "legacy_claim"
+
+#: How old a never-started claim may be and still be worth re-offering (ruling A7).
+#: Derived from the TTL like the lease itself -- never a config key -- so the two cannot
+#: drift and no knob can be set to resurrect arbitrarily old peer work.
+RECOVERY_MAX_AGE_MULTIPLIER = 4.0
 
 
 def lease_expiry_seconds() -> float:
     """A claim's own expiry: ``LEASE_TTL_MULTIPLIER x`` the queue TTL (3600s at 1800s)."""
     return LEASE_TTL_MULTIPLIER * queue_ttl_seconds()
+
+
+def recovery_max_age_seconds() -> float:
+    """The oldest never-started claim still worth re-offering: ``4 x`` the TTL (7200s)."""
+    return RECOVERY_MAX_AGE_MULTIPLIER * queue_ttl_seconds()
 
 
 def claim_age_seconds(record: dict[str, Any], *, now_ns: int | None = None) -> float | None:
@@ -472,24 +590,107 @@ def lease_holder_alive(home: str | os.PathLike[str], profile: str) -> bool:
     return bool(holder) and holder.get("alive") is True
 
 
+def _claimer_alive(entry: dict[str, Any]) -> bool | None:
+    """Whether the pid that took ``entry``'s claim is still running: True/False/None.
+
+    ``None`` (unknown -- no pid, a torn value, an OS that refuses the probe) is NOT
+    evidence of a dead claimer: it falls back to the lease rule exactly as before, so a
+    recycled pid costs latency and can never buy a wrong recovery (ruling A8). Imported
+    lazily because :mod:`tools.bot_relay` imports this module at module level.
+    """
+    try:
+        from tools.bot_relay import _pid_alive
+
+        return _pid_alive(entry.get("pid"))
+    except (ImportError, OSError, TypeError, ValueError):  # pragma: no cover - unknown, not dead
+        return None
+
+
 def lease_lost(record: dict[str, Any], *, home: str | os.PathLike[str],
                now_ns: int | None = None) -> bool:
     """Whether an open attempt is an UNAUTHORISED claim (a lost lease).
 
-    All three must hold: the record is not terminal, it carries an attempt with no
-    ``ended_at`` (a claim nobody closed), that claim is older than
-    :func:`lease_expiry_seconds`, and no live process holds the target's turn. A live
-    holder keeps the record exactly as it is, however old (ruling (c)); an attempt
-    under the expiry is never touched either.
+    All of these must hold: the record is not terminal, it carries an attempt with no
+    ``ended_at`` (a claim nobody closed), that claim is past
+    :func:`lease_probe_seconds` (never race a fresh claim) and no live process holds the
+    target's turn, and EITHER the claim is older than :func:`lease_expiry_seconds` (the
+    fallback rule) OR the pid that took it is provably dead (the guardrail, ruling A8 --
+    an unclean gateway exit is repaired on the next 30s tick, not after 60 minutes).
+
+    A live holder keeps the record exactly as it is, however old (ruling (c)); an attempt
+    under the probe window is never touched either. A claimer pid that cannot be probed
+    (``None``) falls back to the lease rule.
     """
     if record.get("status") in TERMINAL_STATUSES:
         return False
-    if _open_attempt(record) is None:
+    entry = _open_attempt(record)
+    if entry is None:
         return False
     age = claim_age_seconds(record, now_ns=now_ns)
-    if age is None or age <= lease_expiry_seconds():
+    if age is None or age < lease_probe_seconds():
+        return False
+    if not (age > lease_expiry_seconds() or _claimer_alive(entry) is False):
         return False
     return not lease_holder_alive(home, record.get("target_profile") or "")
+
+
+def recovery_replays(record: dict[str, Any]) -> int:
+    """Attempts closed as :data:`CLAIM_NEVER_STARTED`: recoveries this delivery has spent.
+
+    The replay budget is DERIVED from recovery events, never from ``reoffer_count`` --
+    that counter also carries lease contention (measured: 9 of 20 live lost-lease records
+    sat at 12..216), so reading the budget off it would refuse the one replay to exactly
+    the records that need it (ruling A4/F2).
+    """
+    return sum(
+        1
+        for entry in (record.get("attempts_log") or [])
+        if entry.get("reason") == CLAIM_NEVER_STARTED
+    )
+
+
+def never_started_a_turn(record: dict[str, Any]) -> bool:
+    """Whether NO attempt on this record ever recorded the start of a turn.
+
+    Replaces the ``attempts <= 0`` proxy in :func:`expiry_classification` (ruling A6): a
+    claim that was recovered before it started a turn and then expired was still never
+    read, and ``attempts`` alone cannot say that. ``attempts == 0`` is the no-attempt case
+    of this predicate, so every existing reading is preserved.
+    """
+    return not any(
+        entry.get("turn_started_at") for entry in (record.get("attempts_log") or [])
+    )
+
+
+def lost_lease_kind(record: dict[str, Any], *, home: str | os.PathLike[str],
+                    now_ns: int | None = None) -> str | None:
+    """Which CASE a lost lease is, or ``None`` when it is not a lost lease at all.
+
+    * :data:`LEGACY_CLAIM` -- an entry with no ``marker`` (written before this change),
+      a never-started claim whose replay budget is spent (a second orphan is not a
+      recovery, it is evidence the lane's drain keeps dying with this record in hand),
+      or a never-started claim older than :func:`recovery_max_age_seconds`. Today's
+      terminal treatment, unchanged.
+    * :data:`CLAIM_NEVER_STARTED` -- marker present, ``turn_started_at`` absent, budget
+      available, within the age bound: the payload provably never reached a turn, so it
+      is re-offered once (:func:`_recover_unstarted_claim`).
+    * :data:`TURN_STARTED_UNKNOWN` -- marker present AND ``turn_started_at`` set: the turn
+      began, so the payload may have been read; terminal ``ambiguous``
+      (:func:`_settle_ambiguous_lease`).
+    """
+    if not lease_lost(record, home=home, now_ns=now_ns):
+        return None
+    entry = _open_attempt(record) or {}
+    if entry.get("marker") != CLAIM_MARKER_VERSION:
+        return LEGACY_CLAIM
+    if entry.get("turn_started_at"):
+        return TURN_STARTED_UNKNOWN
+    if recovery_replays(record) >= 1:
+        return LEGACY_CLAIM
+    age = claim_age_seconds(record, now_ns=now_ns)
+    if age is None or age > recovery_max_age_seconds():
+        return LEGACY_CLAIM
+    return CLAIM_NEVER_STARTED
 
 
 # --------------------------------------------------------------------------
@@ -515,36 +716,68 @@ def expiry_classification(
     """The ONE classifier for an over-age record: ``(reason, status_detail)``.
 
     Both expiry paths ask this -- :func:`mark_expired` and the sweep -- so a record
-    that was accepted and never OFFERED to a turn (``attempts == 0``) is
-    ``never_offered`` on either path, never ``queued_expired`` (t_43f11055 b).
+    that was accepted and never OFFERED to a turn is ``never_offered`` on either path,
+    never ``queued_expired`` (t_43f11055 b). "Offered" is the record's own evidence
+    (:func:`never_started_a_turn`), not the ``attempts`` counter: a claim that was
+    recovered before it started a turn charged an attempt and was still never read.
     """
-    if int(record.get("attempts") or 0) <= 0:
+    if never_started_a_turn(record):
         return REASON_NEVER_OFFERED, never_offered_detail(ttl_seconds)
     return REASON_QUEUED_EXPIRED, expired_detail(ttl_seconds)
+
+
+def queue_full_cap_literal(record: dict[str, Any] | None = None, *,
+                           limit_kind: str | None = None,
+                           limit: int | None = None) -> str:
+    """The ONE cap phrase a queue_full surface may print (t-37b8e0c562 b).
+
+    Exactly three literals, and none is derived from ABSENCE:
+
+      * ``cap per_profile (<n>)``  — the record persisted ``limit_kind = per_profile``
+      * ``cap per_sender (<n>)``   — the record persisted ``limit_kind = per_sender``
+      * ``cap unknown (field not persisted at write)`` — it persisted no ``limit_kind``
+
+    An old row carries no kind, and defaulting it to ``per_profile`` is the defect this
+    replaces: a specific value is worse than "unknown" because it is actionable, and it sent
+    the operator to raise the wrong limit. A row whose refusal names a NON-delivery budget
+    (the admission FIFO classes) is ``cap unknown`` too, by design: that budget is not the
+    per-profile or per-sender delivery cap, and naming it as one would misdirect the same way.
+    ``limit`` is the cap VALUE: taken from the record when it persisted one, else the live
+    configured cap for that kind -- the kind itself is never inferred.
+    """
+    source = record or {}
+    kind = limit_kind if limit_kind is not None else source.get("limit_kind")
+    kind = "" if kind is None else str(kind).strip()
+    value = limit if limit is not None else source.get("limit")
+    if kind == LIMIT_PER_PROFILE:
+        cap = max_per_profile() if value is None else int(value)
+        return f"cap per_profile ({cap})"
+    if kind == LIMIT_PER_SENDER:
+        cap = max_per_sender() if value is None else int(value)
+        return f"cap per_sender ({cap})"
+    return CAP_UNKNOWN_LITERAL
 
 
 def queue_full_detail(
     per_profile: int | None = None,
     retry_after: float | None = None,
     *,
-    limit_kind: str = LIMIT_PER_PROFILE,
+    limit_kind: str | None = None,
     limit: int | None = None,
 ) -> str:
     """Name the cap that actually refused the send (VERIFICATION D6).
 
     A send refused by the per-sender cap was previously reported as
-    ``queue full (32 per profile)`` -- an operator would raise the wrong limit.
+    ``queue full (32 per profile)`` -- an operator would raise the wrong limit. The KIND now
+    has no default either: a caller that does not know it renders the ``cap unknown`` literal
+    rather than the historical per-profile one (t-37b8e0c562 b).
     """
-    if limit is not None:
-        cap = int(limit)
-    elif per_profile is None:
-        cap = max_per_profile()
-    else:
-        cap = int(per_profile)
+    if limit is None and per_profile is not None and limit_kind == LIMIT_PER_PROFILE:
+        limit = int(per_profile)
+    cap = queue_full_cap_literal(limit_kind=limit_kind, limit=limit)
     after = QUEUE_FULL_RETRY_AFTER_SECONDS if retry_after is None else retry_after
-    scope = "per profile" if limit_kind == LIMIT_PER_PROFILE else "pending from this sender"
     return (
-        f"queue full ({cap} {scope}); no reservation was taken — "
+        f"{cap}; no reservation was taken — "
         f"safe to retry with the same idempotency_key after {int(after)}s"
     )
 
@@ -905,7 +1138,7 @@ def claim_next(
             record
             for record in _list(root, QUEUE_DIR)
             if record.get("target_profile") == target_profile
-            and record.get("status") == STATUS_QUEUED
+            and _offered_now(record, now_ns)
         ]
         if not queued:
             return None
@@ -937,6 +1170,11 @@ def claim_next(
                 "ended_at": None,
                 "status": STATUS_RUNNING,
                 "reason": None,
+                # The queue's OWN evidence of what this claim is (ruling A1/A8): the
+                # marker says "this entry can prove whether a turn started", the pid says
+                # which process took it -- so a dead claimer is a lost lease at once.
+                "marker": CLAIM_MARKER_VERSION,
+                "pid": os.getpid(),
             }
         )
         updated["attempts_log"] = log
@@ -991,6 +1229,226 @@ def requeue(
         return dict(updated)
 
 
+def _offered_now(record: dict[str, Any], now_ns: int) -> bool:
+    """Whether a record may be offered to a turn AT ``now_ns``.
+
+    Belt and braces beside the store's gate (ruling on t-76be5e4334): a deferred record is not
+    in :data:`STATUS_QUEUED`, so no consumer can see it early -- this predicate ALSO refuses a
+    queued record whose ``not_before_ns`` is still in the future, which is the state a promoter
+    killed mid-write leaves behind. An unparseable stamp is treated as eligible: a malformed
+    field must never freeze a delivery, it must merely fail to gate one.
+    """
+    if record.get("status") != STATUS_QUEUED:
+        return False
+    not_before = record.get("not_before_ns")
+    if not_before is None:
+        return True
+    try:
+        return int(not_before) <= int(now_ns)
+    except (TypeError, ValueError):
+        return True
+
+
+def defer_or_fail(
+    home: str | os.PathLike[str],
+    delivery_id: str,
+    *,
+    reason: str,
+    now_ns: int | None = None,
+    error: str = "",
+    limit_kind: str | None = None,
+    limit: int | None = None,
+    limit_class: str | None = None,
+) -> dict[str, Any]:
+    """The ONE door a retryable refusal takes: DEFER with backoff, or settle FAILED and bounce.
+
+    A ``queue_full`` (or any :data:`RETRYABLE_REASONS`) refusal used to settle ``failed`` at
+    ``attempts=1`` with nothing said to the sender -- a silent loss. Now the record goes back
+    into the queue DIRECTORY with ``status = deferred`` and ``not_before_ns = now + backoff``:
+    it is not in the queued STATE, so no consumer -- ours, the Desktop's, or one written next
+    year -- can offer it early. ``attempts`` is NOT charged (the turn never ran: it was refused
+    admission), ``reoffer_count`` is the retry budget, and after :data:`MAX_REOFFER` the refusal
+    is terminal: it settles ``failed`` and :func:`tools.bot_delivery_notices.bounce_to_sender`
+    tells the sender once, by its own door, never by re-entering the queue.
+
+    The terminal arm settles OUTSIDE the store lock, because ``settle`` takes the same lock.
+    Returns the record as written plus ``deferral`` = ``deferred`` / ``exhausted`` / ``terminal``.
+    """
+    key_id = validate_delivery_id(delivery_id)
+    now_ns = time.time_ns() if now_ns is None else int(now_ns)
+    named = str(reason or "")
+    retryable_reason = named in RETRYABLE_REASONS
+    with _locked(home) as root:
+        claimed_path = root / CLAIMED_DIR / f"{key_id}.json"
+        queued_path = root / QUEUE_DIR / f"{key_id}.json"
+        record = _read(claimed_path) or _read(queued_path)
+        if record is None:
+            raise FileNotFoundError(f"no claimed or queued record for {key_id}")
+        count = int(record.get("reoffer_count") or 0)
+        if retryable_reason and count < MAX_REOFFER:
+            delay = deferral_delay_seconds(count)
+            updated = dict(record)
+            updated["status"] = STATUS_DEFERRED
+            updated["status_detail"] = named
+            updated["reason"] = named
+            updated["deferred_at_ns"] = now_ns
+            updated["reoffer_count"] = count + 1
+            updated["not_before_ns"] = now_ns + int(delay * 1_000_000_000)
+            updated["retry_after_seconds"] = delay
+            updated["updated_at"] = now_ns
+            # The turn never ran: it was refused admission, so the attempt the claim charged is
+            # REFUNDED and the entry is closed as deferred. `reoffer_count` is the retry budget;
+            # `attempts` counts turns that actually ran (acceptance ix: two requeues -> 0).
+            entry = _open_attempt(updated)
+            if entry is not None:
+                entry["ended_at"] = now_ns
+                entry["status"] = STATUS_DEFERRED
+                entry["reason"] = named
+                entry["charged"] = False
+                if int(updated.get("attempts") or 0) > 0:
+                    updated["attempts"] = int(updated["attempts"]) - 1
+            if limit_kind is not None:
+                updated["limit_kind"] = str(limit_kind) if str(limit_kind) in RENDERABLE_LIMIT_KINDS else None
+                if str(limit_kind) not in RENDERABLE_LIMIT_KINDS:
+                    updated["limit_class"] = str(limit_kind)
+            if limit_class:
+                updated["limit_class"] = str(limit_class)
+            if limit is not None:
+                updated["limit"] = int(limit)
+            if claimed_path.exists():
+                os.replace(claimed_path, queued_path)
+                _fsync_dir(root / CLAIMED_DIR)
+            updated["queue_position"] = None
+            _write(queued_path, updated)
+            _log("deferred", updated, reason=named, retry_after_seconds=delay,
+                 reoffer_count=updated.get("reoffer_count"))
+            return dict(updated, deferral="deferred")
+        outcome = "exhausted" if retryable_reason else "terminal"
+        from_claimed = claimed_path.exists()
+    if not from_claimed:
+        raise FileNotFoundError(f"no claimed record for {key_id}")
+    settled = settle(
+        home,
+        key_id,
+        status=STATUS_FAILED,
+        reply=None,
+        error=error,
+        reason=named or None,
+        status_detail=STATUS_DETAIL_QUEUE_FULL if retryable_reason else None,
+        limit_kind=limit_kind,
+        limit=limit,
+        limit_class=limit_class,
+        now_ns=now_ns,
+    )
+    bounced = None
+    try:
+        from tools import bot_delivery_notices
+
+        bounced = bot_delivery_notices.bounce_to_sender(
+            settled, fallback_home=home, now_ns=now_ns, outcome=outcome
+        )
+    except Exception:  # a bounce must never turn a refusal into a crash
+        logger.exception("bot_delivery bounce failed: %s", key_id)
+    _log("refusal_terminal", settled, outcome=outcome, reason=named,
+         reoffer_count=int(settled.get("reoffer_count") or 0),
+         bounced=bool(bounced))
+    return dict(settled, deferral=outcome, bounced=bool(bounced))
+
+
+def promote_deferred(
+    home: str | os.PathLike[str], *, now_ns: int | None = None
+) -> dict[str, Any]:
+    """Move every DEFERRED record whose ``not_before_ns`` has arrived back to ``queued``.
+
+    The ONLY writer of ``deferred -> queued``. It is a store operation on purpose: a deferral
+    that lived in a reader would let the real consumer (which is not our code -- ``claim_next``
+    has no production caller) keep re-offering the record immediately. Returns counts ONLY, so a
+    caller can print ``promoted`` and, crucially, the records still deferred.
+    """
+    now_ns = time.time_ns() if now_ns is None else int(now_ns)
+    promoted = 0
+    still = 0
+    oldest: float | None = None
+    next_eligible: int | None = None
+    with _locked(home) as root:
+        for record in _list(root, QUEUE_DIR):
+            if record.get("status") != STATUS_DEFERRED:
+                continue
+            try:
+                not_before = int(record.get("not_before_ns") or 0)
+            except (TypeError, ValueError):
+                not_before = 0
+            if not_before > now_ns:
+                still += 1
+                age = max(0.0, (now_ns - int(record.get("deferred_at_ns") or now_ns)) / 1e9)
+                oldest = age if oldest is None else max(oldest, age)
+                next_eligible = not_before if next_eligible is None else min(next_eligible, not_before)
+                continue
+            updated = dict(record)
+            updated["status"] = STATUS_QUEUED
+            updated["promoted_at_ns"] = now_ns
+            updated["updated_at"] = now_ns
+            updated["status_detail"] = STATUS_DETAIL_TARGET_BUSY
+            updated["queue_position"] = _queue_position(root, updated) or 1
+            _write(root / QUEUE_DIR / f"{updated['delivery_id']}.json", updated)
+            _log("promoted", updated, deferred_seconds=round(
+                max(0.0, (now_ns - int(record.get("deferred_at_ns") or now_ns)) / 1e9), 1))
+            promoted += 1
+    return {"promoted": promoted, "deferred": still,
+            "oldest_deferred_age_seconds": oldest, "next_eligible_ns": next_eligible}
+
+
+def deferred_census(
+    home: str | os.PathLike[str], *, now_ns: int | None = None
+) -> dict[str, Any]:
+    """``deferred`` as a FIRST-CLASS countable state: count, oldest age, next eligible instant.
+
+    Printed BESIDE ``queued`` (never folded into it): "0 queued" reads as healthy while N records
+    sit frozen, which is exactly the failure a promoter that died would produce.
+    """
+    now_ns = time.time_ns() if now_ns is None else int(now_ns)
+    root = delivery_root(home)
+    count = 0
+    oldest: float | None = None
+    oldest_id: str | None = None
+    next_eligible: int | None = None
+    for record in _list(root, QUEUE_DIR):
+        if record.get("status") != STATUS_DEFERRED:
+            continue
+        count += 1
+        age = max(0.0, (now_ns - int(record.get("deferred_at_ns") or now_ns)) / 1e9)
+        if oldest is None or age > oldest:
+            oldest = age
+            oldest_id = str(record.get("delivery_id") or "")
+        try:
+            not_before = int(record.get("not_before_ns") or 0)
+        except (TypeError, ValueError):
+            not_before = 0
+        if not_before and (next_eligible is None or not_before < next_eligible):
+            next_eligible = not_before
+    return {"deferred": count, "oldest_deferred_age_seconds": oldest,
+            "oldest_deferred_delivery_id": oldest_id, "next_eligible_ns": next_eligible}
+
+
+def promote_deferred_all(
+    root_home: str | os.PathLike[str], *, now_ns: int | None = None
+) -> dict[str, Any]:
+    """Run the promoter across every live seat's spool; the fleet's own deferred census."""
+    now_ns = time.time_ns() if now_ns is None else int(now_ns)
+    seats: dict[str, dict[str, Any]] = {}
+    for seat, seat_home in spool_homes(root_home):
+        try:
+            seats[seat] = promote_deferred(seat_home, now_ns=now_ns)
+        except Exception:  # one unreadable seat must not stop the promoter
+            logger.exception("bot_delivery promoter failed for seat %s", seat)
+            seats[seat] = {"promoted": 0, "deferred": None, "error": True}
+    totals = {"promoted": 0, "deferred": 0}
+    for row in seats.values():
+        totals["promoted"] += int(row.get("promoted") or 0)
+        totals["deferred"] += int(row.get("deferred") or 0)
+    return {"now_ns": now_ns, "seats": seats, "totals": totals}
+
+
 def requeue_unstarted(
     home: str | os.PathLike[str], delivery_id: str, *, now_ns: int | None = None
 ) -> dict[str, Any]:
@@ -1034,6 +1492,44 @@ def requeue_unstarted(
         return dict(updated)
 
 
+def note_turn_start(
+    home: str | os.PathLike[str], delivery_id: str, *, now_ns: int | None = None
+) -> dict[str, Any] | None:
+    """Record, ON THE OPEN ATTEMPT, that this claim actually started a turn (ruling A1).
+
+    This is the only evidence that separates "the claim was orphaned before anything ran"
+    (re-offer it: nothing consumed the payload) from "the turn began and died" (the
+    payload may have been read: ``ambiguous``). It is not derivable from ``attempts_log``
+    as it stood -- a claim's ``started_at`` is stamped at CLAIM time, so both cases left
+    an identical record -- and it must not live in a log file, whose retention the record
+    cannot depend on.
+
+    Called by the gateway's ``run_record`` immediately before the turn runs. Returns the
+    stored record; ``None`` when there is nothing to stamp (a missing or already-terminal
+    record), and never raises.
+    """
+    key_id = validate_delivery_id(delivery_id)
+    now_ns = time.time_ns() if now_ns is None else int(now_ns)
+    try:
+        with _locked(home) as root:
+            path = root / CLAIMED_DIR / f"{key_id}.json"
+            record = _read(path)
+            if record is None or record.get("status") in TERMINAL_STATUSES:
+                return None
+            entry = _open_attempt(record)
+            if entry is None:
+                return None
+            entry["turn_started_at"] = now_ns
+            entry["pid"] = os.getpid()
+            record["updated_at"] = now_ns
+            _write(path, record)
+            _log("turn_start_noted", record, attempt=entry.get("attempt"))
+            return dict(record)
+    except Exception:  # a note must never break the turn it annotates
+        logger.debug("bot_delivery turn-start note failed: %s", key_id, exc_info=True)
+        return None
+
+
 def settle(
     home: str | os.PathLike[str],
     delivery_id: str,
@@ -1043,11 +1539,28 @@ def settle(
     error: str | None = "",
     reason: str | None = "",
     status_detail: str | None = None,
+    limit_kind: str | None = None,
+    limit: int | None = None,
+    limit_class: str | None = None,
     now_ns: int | None = None,
 ) -> dict[str, Any]:
-    """Move a claimed record to ``settled/`` with a terminal status."""
+    """Move a claimed record to ``settled/`` with a terminal status.
+
+    A ``queue_full`` settlement is a REFUSAL ROW and must say which budget refused it
+    (t-37b8e0c562 a): one of ``limit_kind`` (a delivery cap: ``per_profile`` / ``per_sender``)
+    or ``limit_class`` (a session budget's own class field, e.g. ``automation_fifo``) has to be
+    given -- neither the record's absence nor this signature supplies a default, because a
+    refusal row that names the wrong cap is worse than one that names none. The row is stamped
+    ``schema = bot_delivery/refusal/2`` so a reader can count v1 (no kind, unrecoverable) apart
+    from v2 rows.
+    """
     if status not in TERMINAL_STATUSES:
         raise ValueError(f"status must be terminal, got {status!r}")
+    if reason == STATUS_DETAIL_QUEUE_FULL and not (limit_kind or limit_class):
+        raise ValueError(
+            "a queue_full settlement must persist the cap that fired: pass limit_kind "
+            "(per_profile/per_sender) or limit_class (the refusal's own class field)"
+        )
     key_id = validate_delivery_id(delivery_id)
     now_ns = time.time_ns() if now_ns is None else int(now_ns)
     with _locked(home) as root:
@@ -1076,6 +1589,20 @@ def settle(
             updated["error"] = error
         if reason not in (None, ""):
             updated["reason"] = reason
+        if reason == STATUS_DETAIL_QUEUE_FULL:
+            # The refusal's own facts, taken from the caller or from the record the refusal
+            # site stamped -- never inferred from which one is missing.
+            kind = limit_kind if limit_kind is not None else record.get("limit_kind")
+            klass = limit_class if limit_class is not None else record.get("limit_class")
+            cap = limit if limit is not None else record.get("limit")
+            updated["limit_kind"] = kind if kind in RENDERABLE_LIMIT_KINDS else None
+            if kind and kind not in RENDERABLE_LIMIT_KINDS:
+                updated["limit_class"] = str(kind)
+            if klass:
+                updated["limit_class"] = str(klass)
+            if cap is not None:
+                updated["limit"] = int(cap)
+            updated["schema"] = REFUSAL_SCHEMA_V2
         entry = _open_attempt(updated)
         if entry is not None:
             entry["ended_at"] = now_ns
@@ -1154,9 +1681,14 @@ def reoffer_ambiguous(
 
     The crash-mid-turn rule permits exactly ONE recovery replay, only under the
     same idempotency key, and never a second one. Returns the re-queued record, or
-    ``None`` when the delivery is not re-offerable (already re-offered once, not
+    ``None`` when the delivery is not re-offerable (already recovered once, not
     ``ambiguous``, or unknown). ``attempts`` is incremented by the claim that
     follows, never by the re-offer itself.
+
+    The budget is :func:`recovery_replays` -- the recoveries this delivery actually
+    spent -- NOT ``reoffer_count``, which also counts lease contention (ruling A4): the
+    same budget, and the same ``claim_never_started`` close, is shared with the sweep's
+    orphaned-claim recovery so one record can never be recovered twice, once per door.
     """
     key_id = validate_delivery_id(delivery_id)
     now_ns = time.time_ns() if now_ns is None else int(now_ns)
@@ -1165,18 +1697,23 @@ def reoffer_ambiguous(
         record = _read(settled_path)
         if record is None or record.get("status") != STATUS_AMBIGUOUS:
             return None
-        if int(record.get("reoffer_count", 0)) >= 1:
+        if recovery_replays(record) >= 1:
             return None
         updated = dict(record)
         updated["status"] = STATUS_QUEUED
         updated["reoffer_count"] = int(record.get("reoffer_count", 0)) + 1
         updated["status_detail"] = STATUS_DETAIL_TARGET_BUSY
         updated["updated_at"] = now_ns
-        entry = _open_attempt(updated)
+        # The recovery is recorded ON the attempt it recovers: a settled ``ambiguous``
+        # record's last entry is already closed, so that entry IS the recovery -- closing
+        # it again with ``claim_never_started`` is what makes ``recovery_replays`` (the
+        # budget both doors read) count this replay. An entry still open is closed here.
+        log = updated.get("attempts_log") or []
+        entry = _open_attempt(updated) or (log[-1] if log else None)
         if entry is not None:
-            entry["ended_at"] = now_ns
+            entry["ended_at"] = entry.get("ended_at") or now_ns
             entry["status"] = STATUS_QUEUED
-            entry["reason"] = "recovery_replay"
+            entry["reason"] = CLAIM_NEVER_STARTED
         updated["queue_position"] = 0
         queued_path = root / QUEUE_DIR / f"{key_id}.json"
         _write(queued_path, updated)
@@ -1219,31 +1756,6 @@ def cleanup_bot_delivery_queue(max_age_hours: float | None = None) -> int:
     except Exception:  # pragma: no cover - housekeeping must not raise
         logger.debug("bot_delivery sweep failed", exc_info=True)
         return 0
-
-
-def _settle_lost_lease(root: Path, record: dict[str, Any], *, now_ns: int) -> dict[str, Any]:
-    """Dead-letter a leaked claim as ``failed`` / ``lease_lost`` (caller holds the lock).
-
-    The open attempt is CLOSED with the same reason: an attempt left open is the thing
-    the census cannot see, so this recovery must not leave the very shape it repairs.
-    """
-    updated = dict(record)
-    delivery_id = updated["delivery_id"]
-    updated["status"] = STATUS_FAILED
-    updated["reason"] = REASON_LEASE_LOST
-    updated["status_detail"] = STATUS_DETAIL_LEASE_DEAD_LETTER
-    updated["updated_at"] = now_ns
-    updated["queue_position"] = None
-    entry = _open_attempt(updated)
-    if entry is not None:
-        entry["ended_at"] = now_ns
-        entry["status"] = STATUS_FAILED
-        entry["reason"] = REASON_LEASE_LOST
-    settled_path = root / SETTLED_DIR / f"{delivery_id}.json"
-    os.replace(root / CLAIMED_DIR / f"{delivery_id}.json", settled_path)
-    _write(settled_path, updated)
-    _fsync_dir(root / CLAIMED_DIR)
-    return dict(updated)
 
 
 #: Sentinel for ``on_lease_lost``: by default the sweep FILES the sender's notice. A
@@ -1295,16 +1807,22 @@ def sweep_delivery_queue(
 
     A CLAIM IS A LEASE WITH AN EXPIRY: a record in ``claimed/``
     whose attempt never ended, whose claim is older than
-    :func:`lease_expiry_seconds` (= ``2 x`` the queue TTL), and whose seat has no
-    LIVE holder is a lost lease. It is dead-lettered ``failed`` / ``lease_lost``,
-    its open attempt is closed, and its sender is told.
+    :func:`lease_expiry_seconds` (= ``2 x`` the queue TTL) -- or whose claiming pid is
+    provably dead (ruling A8) -- and whose seat has no LIVE holder is a lost lease. WHAT
+    IT DID then decides (ruling A2/A3/A5):
 
-    A lost lease is PAST ITS OWN DELIVERY DEADLINE BY CONSTRUCTION: the lease is
-    only lost once the claim is older than ``2 x`` TTL, so the waiting has accrued
-    past the TTL (see :func:`queued_seconds`, which voids the freeze past the
-    lease) and pass 2 would reap the record in this same tick anyway. So it is
-    NEVER re-offered -- resurrecting it would deliver hours- or days-old peer work,
-    and the truthful outcome is the terminal one.
+    * :data:`CLAIM_NEVER_STARTED` -- the claim carries evidence (``marker``) that no turn
+      ever started, the replay budget is unspent and it is younger than
+      :func:`recovery_max_age_seconds`: the payload was never read, so the record is
+      RE-OFFERED once, closed ``claim_never_started``, with no notice (the sender's
+      receipt is still true). This is the ONE arm where the old "never re-offered" rule
+      is superseded, and only for a claim that provably never started a turn.
+    * :data:`TURN_STARTED_UNKNOWN` -- the turn started and never settled: the payload MAY
+      have been read, so it settles ``ambiguous`` (the status the sender's replay path
+      already consumes) and its sender is told so, truthfully.
+    * :data:`LEGACY_CLAIM` -- no marker, a spent budget, or an over-age never-started
+      claim: the shipped terminal arm, unchanged -- dead-lettered ``failed`` /
+      ``lease_lost``, attempt closed, sender told.
 
     A record with a live holder, or a young claim, is untouched: a turn that is
     genuinely running keeps its record exactly as it is.
@@ -1322,6 +1840,7 @@ def sweep_delivery_queue(
     actions = 0
     expired: list[dict[str, Any]] = []
     lost: list[dict[str, Any]] = []
+    recovered: list[dict[str, Any]] = []
     with _locked(home) as root:
         # 1. a claim renamed the file but crashed before rewriting it
         for record in _list(root, CLAIMED_DIR):
@@ -1337,17 +1856,41 @@ def sweep_delivery_queue(
 
         # 1b. a claim whose LEASE ran out: no lived attempt, no live holder.
         # Read AFTER pass 1, so a torn claim recovered above is never judged twice.
+        # WHICH case it is decides the outcome (ruling A2): a claim that provably never
+        # started a turn is RE-OFFERED once (nothing read the payload); a claim whose turn
+        # started is settled ``ambiguous`` (the payload may have been read); a legacy or
+        # over-age or already-recovered claim keeps the terminal lost-lease treatment.
         for record in _list(root, CLAIMED_DIR):
-            if not lease_lost(record, home=home, now_ns=now_ns):
+            kind = lost_lease_kind(record, home=home, now_ns=now_ns)
+            if kind is None:
                 continue
-            # A lost lease is PAST ITS OWN DEADLINE BY CONSTRUCTION (lease = 2 x TTL,
-            # and the lease is only lost once the waiting has accrued past the TTL),
-            # so resurrection is never on the table: delivering hours-old peer work,
-            # or re-offering it for pass 2 to reap in this same tick with a notice
-            # saying it was never read, are both wrong. Dead-letter it, and tell the
-            # sender -- the terminal reason is the truthful one.
+            if kind == CLAIM_NEVER_STARTED:
+                # The claim never reached a turn, so the payload was never read: put it
+                # back in line (same delivery_id, same sequence) and tell nobody -- the
+                # sender's receipt is still true. No notice is owed, and none is filed.
+                updated = _recover_unstarted_claim(root, record, now_ns=now_ns)
+                _log("claim_recovered", updated, action="reoffered",
+                     reason=CLAIM_NEVER_STARTED,
+                     claim_age_seconds=round(claim_age_seconds(record, now_ns=now_ns) or 0, 1),
+                     recovery_replays=recovery_replays(updated))
+                recovered.append(updated)
+                actions += 1
+                continue
+            if kind == TURN_STARTED_UNKNOWN:
+                # The turn began and never settled: the payload MAY have been read, so the
+                # truthful terminal state is ``ambiguous`` -- which the sender's replay path
+                # already consumes, giving that case exactly one deterministic recovery.
+                updated = _settle_ambiguous_lease(root, record, now_ns=now_ns)
+                _log("lease_lost", updated, action="ambiguous",
+                     reason=REASON_LEASE_LOST, kind=kind,
+                     claim_age_seconds=round(claim_age_seconds(record, now_ns=now_ns) or 0, 1))
+                lost.append(updated)
+                actions += 1
+                continue
+            # LEGACY_CLAIM: no evidence either way, so today's terminal arm stands
+            # unchanged -- dead-letter, close the attempt, and tell the sender.
             updated = _settle_lost_lease(root, record, now_ns=now_ns)
-            _log("lease_lost", updated, action="failed", reason=REASON_LEASE_LOST,
+            _log("lease_lost", updated, action="failed", reason=REASON_LEASE_LOST, kind=kind,
                  reoffer_count=int(record.get("reoffer_count", 0)),
                  claim_age_seconds=round(claim_age_seconds(record, now_ns=now_ns) or 0, 1))
             lost.append(updated)
@@ -1356,6 +1899,17 @@ def sweep_delivery_queue(
         # 2. expire records that waited past the TTL
         if expire and ttl > 0:
             for record in _list(root, QUEUE_DIR):
+                if record.get("status") == STATUS_DEFERRED:
+                    # DEFERRED IS EXEMPT FROM THE OVER-TTL SWEEP (ruling on t-76be5e4334 b).
+                    # Its age is measured from ``not_before_ns``, not from ``created_at``: the
+                    # backoff IS the wait this record was told to have, so expiring it for being
+                    # old would destroy the delivery the deferral just saved. A deferred record's
+                    # staleness is reported by ``deferred_census`` and by the promoter, never by
+                    # this sweep -- if the promoter dies the record freezes as ``deferred``, which
+                    # is visible, and the promoter's own failure node CARDS.
+                    _log("deferred_kept_from_ttl", record,
+                         not_before_ns=record.get("not_before_ns"))
+                    continue
                 if record.get("status") != STATUS_QUEUED:
                     continue
                 if queued_seconds(record, now_ns=now_ns) <= ttl:
@@ -1425,9 +1979,11 @@ def queued_target_profiles(home: str | os.PathLike[str]) -> list[str]:
 #: lease ran out is a strand that ``pending_over_ttl`` structurally could not see
 #: (an open attempt froze its reading), so it is counted on its own -- never merely
 #: inferred from the over-TTL term.
-_CENSUS_COUNT_KEYS = ("queued", "pending_over_ttl", "claimed_stuck", "expired", "ambiguous",
+_CENSUS_COUNT_KEYS = ("queued", "deferred", "pending_over_ttl", "claimed_stuck", "expired",
+                      "expired_within_window", "expired_undated", "ambiguous",
                       "failed", "delivered", "stranded")
-_CENSUS_AGE_KEYS = ("oldest_age_seconds", "oldest_delivery_id", "oldest_path")
+_CENSUS_AGE_KEYS = ("oldest_age_seconds", "oldest_delivery_id", "oldest_path",
+                    "oldest_deferred_age_seconds")
 
 
 def _empty_census_seat() -> dict[str, Any]:
@@ -1458,14 +2014,46 @@ def _note_oldest(seat: dict[str, Any], record: dict[str, Any], path: Path, *,
         seat["oldest_path"] = str(path)
 
 
+def _terminal_write_ns(record: dict[str, Any]) -> int | None:
+    """When a settled record was CLOSED, in ns: ``updated_at`` then ``created_at``.
+
+    ``None`` means the record carries no clock at all. That is not treated as "just
+    now" (which would hide a decades-old record inside the window) and not as "old"
+    by assumption (which would hide it outside it): the census reports it as
+    ``expired_undated`` so a missing clock is visible rather than swallowed.
+    """
+    for key in ("updated_at", "created_at"):
+        raw = record.get(key)
+        if raw is None:
+            continue
+        try:
+            value = int(raw)
+        except (TypeError, ValueError):
+            continue
+        if value > 0:
+            return value
+    return None
+
+
 def seat_strand_census(home: str | os.PathLike[str], *, now_ns: int | None = None) -> dict[str, Any]:
     """One home's stranded-delivery census, read WITHOUT taking the spool lock.
 
-    The count is the rule the peer-delivery project ruled (card t_703af8d1):
+    The count is the rule the peer-delivery project ruled (card t_703af8d1) as
+    amended by the monotonicity fix (card t_330bee02, platform-stl 2026-11-14):
 
         stranded = queued records that waited past the queue TTL
-                 + settled ``expired`` records (accepted and never delivered)
                  + CLAIMS WHOSE LEASE WAS LOST (``claimed_stuck``)
+                 + settled ``expired`` records whose TERMINAL WRITE is inside the
+                   expire window (``expired_within_window``)
+
+    The window is why recovery is reachable at all. ``expired`` is a SETTLED
+    terminal status: the record is closed, nothing can drain it and no retention
+    sweep removes it, so adding the total made ``stranded`` monotonic by
+    construction -- 1192 dead records on 2026-11-14, 973 of them over a week old --
+    and ``stranded == 0`` could never happen. Only an expiry that is still recent
+    enough to describe a live failure is actionable; the rest is HISTORY, reported
+    as ``expired`` (and, when it carries no clock, ``expired_undated``) and never
+    added to ``stranded``. Window size: :func:`expire_window_seconds`.
 
     ``claimed_stuck`` is a claim recovered by :func:`lease_lost`: an attempt nobody
     ended, older than ``2 x`` the TTL, with no live holder. It is counted there and
@@ -1482,10 +2070,23 @@ def seat_strand_census(home: str | os.PathLike[str], *, now_ns: int | None = Non
     now_ns = time.time_ns() if now_ns is None else int(now_ns)
     root = delivery_root(home)
     ttl = queue_ttl_seconds()
+    window_ns = int(expire_window_seconds() * 1e9)
     seat = _empty_census_seat()
     for sub in (QUEUE_DIR, CLAIMED_DIR):
         for record in _list(root, sub):
             if record.get("status") in TERMINAL_STATUSES:
+                continue
+            if record.get("status") == STATUS_DEFERRED:
+                # A DEFERRED record is NOT a strand and NOT a queued record (ruling on
+                # t-76be5e4334 b/vi): its age is measured from ``deferred_at_ns``, its next
+                # offer from ``not_before_ns``, and the over-TTL term structurally must not see
+                # it. It is counted on its own so "0 queued" can never read as healthy while N
+                # records wait out a backoff.
+                seat["deferred"] += 1
+                age = max(0.0, (now_ns - int(record.get("deferred_at_ns") or now_ns)) / 1e9)
+                current = seat.get("oldest_deferred_age_seconds")
+                if current is None or age > float(current):
+                    seat["oldest_deferred_age_seconds"] = age
                 continue
             seat["queued"] += 1
             path = root / sub / f"{record.get('delivery_id')}.json"
@@ -1501,12 +2102,18 @@ def seat_strand_census(home: str | os.PathLike[str], *, now_ns: int | None = Non
         if status in seat:
             seat[status] += 1
         if status == STATUS_EXPIRED:
+            write_ns = _terminal_write_ns(record)
+            if write_ns is None:
+                seat["expired_undated"] += 1
+            elif now_ns - write_ns <= window_ns:
+                seat["expired_within_window"] += 1
             _note_oldest(
                 seat, record,
                 root / SETTLED_DIR / f"{record.get('delivery_id')}.json", now_ns=now_ns,
             )
     seat["stranded"] = (
-        int(seat["pending_over_ttl"]) + int(seat["expired"]) + int(seat["claimed_stuck"])
+        int(seat["pending_over_ttl"]) + int(seat["claimed_stuck"])
+        + int(seat["expired_within_window"])
     )
     return seat
 
@@ -1534,6 +2141,10 @@ def _sum_census_seats(seats: dict[str, dict[str, Any]]) -> dict[str, Any]:
             totals["oldest_age_seconds"] = float(age)
             totals["oldest_delivery_id"] = seat.get("oldest_delivery_id")
             totals["oldest_path"] = seat.get("oldest_path")
+        deferred_age = seat.get("oldest_deferred_age_seconds")
+        current = totals.get("oldest_deferred_age_seconds")
+        if deferred_age is not None and (current is None or float(deferred_age) > float(current)):
+            totals["oldest_deferred_age_seconds"] = float(deferred_age)
     return totals
 
 
@@ -1550,10 +2161,101 @@ def strand_census(root_home: str | os.PathLike[str], *,
     return {
         "root": str(Path(root_home)),
         "ttl_seconds": queue_ttl_seconds(),
+        "window_seconds": expire_window_seconds(),
         "now_ns": now_ns,
         "seats": seats,
         "totals": _sum_census_seats(seats),
     }
+
+
+def refusal_kind_census(home: str | os.PathLike[str]) -> dict[str, Any]:
+    """The queue_full REFUSAL population of one spool, counted by what its rows persisted.
+
+    ``schema = bot_delivery/refusal/2`` rows carry the cap that fired; every row written before
+    that version carries none and can never be recovered, so it is counted as the PRE-FIX
+    WINDOW with its own first/last instants. Persisting the field reaches none of them -- which
+    is exactly why this is a permanent line and not a migration (t-37b8e0c562 d).
+    """
+    root = delivery_root(home)
+    rows = [r for r in _list(root, SETTLED_DIR) if r.get("reason") == STATUS_DETAIL_QUEUE_FULL]
+    by_kind: dict[str, int] = {}
+    persisted = 0
+    window: list[int] = []
+    for record in rows:
+        kind = record.get("limit_kind")
+        if kind in RENDERABLE_LIMIT_KINDS:
+            persisted += 1
+            by_kind[str(kind)] = by_kind.get(str(kind), 0) + 1
+        else:
+            klass = record.get("limit_class")
+            key = f"class:{klass}" if klass else REFUSAL_SCHEMA_V1_UNKINDED
+            by_kind[key] = by_kind.get(key, 0) + 1
+            window.append(int(record.get("updated_at") or record.get("created_at") or 0))
+    return {
+        "queue_full": len(rows),
+        "limit_kind_persisted": persisted,
+        "cap_unknown": len(rows) - persisted,
+        "pre_fix_first_ns": min(window) if window else None,
+        "pre_fix_last_ns": max(window) if window else None,
+        "by_kind": dict(sorted(by_kind.items())),
+    }
+
+
+def refusal_kind_census_line(census: dict[str, Any]) -> str:
+    """The PERMANENT one-line census (t-37b8e0c562 d), never a bare total.
+
+    ``queue_full N · limit_kind persisted k · cap-unknown (pre-fix window) N-k, first .. last``
+    -- so the reader can always tell how much of N is a fact and how much is a window.
+    """
+    total = int(census.get("queue_full") or 0)
+    persisted = int(census.get("limit_kind_persisted") or 0)
+    unknown = int(census.get("cap_unknown") or 0)
+    if unknown:
+        first = _iso_instant(census.get("pre_fix_first_ns"))
+        last = _iso_instant(census.get("pre_fix_last_ns"))
+        window = f"first {first} .. last {last}"
+    else:
+        window = "no window"
+    return (f"queue_full {total} · limit_kind persisted {persisted} · "
+            f"cap-unknown (pre-fix window) {unknown}, {window}")
+
+
+def _iso_instant(ns: Any) -> str:
+    if not ns:
+        return "unknown"
+    return datetime.fromtimestamp(int(ns) / 1e9, UTC).strftime("%Y-%m-%dT%H:%M:%S.%f")[:-3] + "Z"
+
+
+def fleet_refusal_census(root_home: str | os.PathLike[str]) -> dict[str, Any]:
+    """Every spool's refusal census, summed -- the numbers the permanent line prints."""
+    total = 0
+    persisted = 0
+    firsts: list[int] = []
+    lasts: list[int] = []
+    by_kind: dict[str, int] = {}
+    for _seat, home in spool_homes(root_home):
+        seat = refusal_kind_census(home)
+        total += int(seat["queue_full"])
+        persisted += int(seat["limit_kind_persisted"])
+        if seat.get("pre_fix_first_ns"):
+            firsts.append(int(seat["pre_fix_first_ns"]))
+        if seat.get("pre_fix_last_ns"):
+            lasts.append(int(seat["pre_fix_last_ns"]))
+        for key, count in (seat.get("by_kind") or {}).items():
+            by_kind[key] = by_kind.get(key, 0) + int(count)
+    return {
+        "queue_full": total,
+        "limit_kind_persisted": persisted,
+        "cap_unknown": total - persisted,
+        "pre_fix_first_ns": min(firsts) if firsts else None,
+        "pre_fix_last_ns": max(lasts) if lasts else None,
+        "by_kind": dict(sorted(by_kind.items())),
+    }
+
+
+def fleet_refusal_census_line(root_home: str | os.PathLike[str]) -> str:
+    """The PERMANENT fleet-wide refusal census line (t-37b8e0c562 d)."""
+    return refusal_kind_census_line(fleet_refusal_census(root_home))
 
 
 def stranded_breakdown(census: dict[str, Any]) -> str:
@@ -1609,225 +2311,25 @@ def queue_depth(home: str | os.PathLike[str], target_profile: str | None = None)
 #: to it, and the drainer never files a notice about a notice.
 EXPIRED_NOTICE_SENDER = "bot-delivery-drainer"
 
-#: Why the notice itself was queued -- it is a fresh delivery, not a backlog one.
-STATUS_DETAIL_UNDELIVERED_NOTICE = (
-    "undelivered: the peer delivery this notice reports expired before any turn read it"
-)
 
+def notice_expired_to_sender(record, **kwargs):
+    """The ONE failure notice owed to a sender for an expired record.
 
-def expired_notice_key(delivery_id: str) -> str:
-    """The idempotency key of the ONE failure notice owed for ``delivery_id``."""
-    return f"expired-notice:{delivery_id}"
-
-
-def _profile_home(profile: str) -> Path | None:
-    """The home of ``profile`` on this install, or None when it is not a profile."""
-    try:
-        from hermes_cli.profiles import get_profile_dir
-
-        return Path(get_profile_dir(profile))
-    except Exception:  # an unknown sender is not a sweep failure
-        return None
-
-
-def _never_offered_failure_message(
-    record: dict[str, Any], delivery_id: str, target: str, now_ns: int | None
-) -> str:
-    """What the sender is told when its delivery expired without ever being offered."""
-    waited = int(queued_seconds(record, now_ns=now_ns))
-    return (
-        f"[peer-delivery FAILED] your delivery {delivery_id} to {target} was NEVER read: "
-        f"it waited {waited}s queued and expired without ever being offered to a turn "
-        f"(the drain never offered it). The earlier 'queued' receipt is NOT a pending "
-        f"promise and nothing is still in flight. Escalate (the escalate tool) or resend "
-        f"if this still matters."
-    )
-
-
-def _deliver_into_live_context(
-    home: str | os.PathLike[str], message: str, *, record: dict[str, Any]
-) -> bool:
-    """Hand a failure notice to the sender's live session -- its next turn context.
-
-    Deliberately NOT a queued turn (t_43f11055 c): a live-mailbox delivery is claimed by
-    the session that is already running, so it can never grow the queue it reports on and
-    can never itself expire. Returns False -- never raises -- when the sender has no
-    advertised live consumer; the caller then keeps the failure in the log.
+    Filed by :mod:`tools.bot_delivery_notices`, which owns the message text, the
+    idempotency key and the live-context fallback. The name stays HERE as a thin seam:
+    the gateway's expiry hook and the tests resolve -- and monkeypatch -- it on this
+    module, and the notices module keeps this one inside its line cap.
     """
-    try:
-        from tools.bot_live_delivery import (
-            deliver_to_live_owner,
-            find_canonical_live_owner,
-        )
+    from tools import bot_delivery_notices
 
-        owner = find_canonical_live_owner(Path(home))
-        if owner is None:
-            return False
-        raw = str(record.get("delivery_id") or "")
-        notice_id = hashlib.sha256(f"{raw}:never-offered".encode()).hexdigest()
-        deliver_to_live_owner(
-            Path(home), owner, message, delivery_id=notice_id,
-            notification_category="diagnostic",
-        )
-        return True
-    except Exception:  # a notice must never break the sweep
-        logger.debug("bot_delivery never-offered live delivery failed", exc_info=True)
-        return False
+    return bot_delivery_notices.notice_expired_to_sender(record, **kwargs)
 
 
-def notice_expired_to_sender(
-    record: dict[str, Any],
-    *,
-    home: str | os.PathLike[str] | None = None,
-    now_ns: int | None = None,
-) -> dict[str, Any] | None:
-    """File a FAILURE notice in the SENDER's own spool for an expired record.
+def notice_lease_lost_to_sender(record, **kwargs):
+    """The ONE truth-telling notice owed to a sender for a lost lease (ruling A5)."""
+    from tools import bot_delivery_notices
 
-    Card t_8a7a47d7 (b): a sender's receipt said "queued -- the receiver re-offers
-    it". When the record expires unread that promise was false and the sender had
-    no way to learn it; the receipt is long gone, so the text sat invisible until a
-    human read the queue by hand. File ONE delivery into the sender's own lane so
-    the failure is READ by that lane's turn -- deterministically, with no LLM in
-    the loop -- which is the sender's cue to escalate.
-
-    ``home`` is the sender's own home. Resolve it by profile only when omitted, and
-    only from outside any lane's runtime scope (``get_profile_dir`` resolves against
-    the ambient default home). Idempotent on the expired record: one notice per
-    delivery. Returns the admitted record, or None when no notice is owed -- no
-    sender, a notice about a notice, an unknown profile, or a full sender queue.
-
-    An expiry of a record that was NEVER OFFERED to a turn files NO queued notice
-    (t_43f11055 c): that failure is the drain's, and queueing a fresh turn behind the
-    same busy lane is how a notice-of-a-notice loop forms -- 5 such notice records sat
-    in platform-stl's settled set. The failure is logged here with the sender, the
-    target and the delivery id, and the record itself settles as ``never_offered``,
-    which is the reason the strand census counts and escalates from the board. No new
-    queue record is ever created on that path, so the loop cannot form.
-    """
-    delivery_id = str(record.get("delivery_id") or "")
-    sender = str(record.get("sender_profile") or "")
-    target = str(record.get("target_profile") or "")
-    if not delivery_id or not sender or sender == EXPIRED_NOTICE_SENDER:
-        return None
-    if int(record.get("attempts") or 0) <= 0 or record.get("reason") == REASON_NEVER_OFFERED:
-        # (c) An UNOFFERED expiry owes no queued turn: queueing one behind the same busy
-        # lane is how the notice-of-a-notice loop formed. The sender still learns the
-        # delivery died -- in its NEXT TURN CONTEXT if it has a live session, otherwise
-        # in the gateway log where the failure is searchable by sender and id. Either
-        # way nothing new can be queued, so nothing new can expire.
-        failure_home = Path(home) if home is not None else _profile_home(sender)
-        message = _never_offered_failure_message(record, delivery_id, target, now_ns)
-        delivered = (
-            failure_home is not None
-            and _deliver_into_live_context(failure_home, message, record=record)
-        )
-        _log(
-            "expired_never_offered_failure",
-            record,
-            sender=sender,
-            target=target,
-            waited_seconds=int(queued_seconds(record, now_ns=now_ns)),
-            delivered_to="live_context" if delivered else "log",
-            notice="none",
-        )
-        return None
-    if home is None:
-        home = _profile_home(sender)
-        if home is None:
-            _log("expired_notice_skipped", record, reason="unknown_sender_profile")
-            return None
-    waited = int(queued_seconds(record, now_ns=now_ns))
-    message = (
-        f"[peer-delivery FAILED] your delivery {delivery_id} to {target} was NEVER read: "
-        f"it waited {waited}s queued and expired still unread after "
-        f"{int(record.get('attempts') or 0)} turn attempt(s). "
-        f"The earlier 'queued' receipt is NOT a pending promise. Escalate (the escalate "
-        f"tool) or resend if this still matters."
-    )
-    key = expired_notice_key(delivery_id)
-    # A deterministic id keeps the notice single-writer: a re-run of the sweep
-    # re-admits nothing.
-    notice_id = hashlib.sha256(key.encode("utf-8")).hexdigest()[:32]
-    try:
-        admitted = admit(
-            home,
-            sender_profile=EXPIRED_NOTICE_SENDER,
-            target_profile=sender,
-            target_session_id=None,
-            idempotency_key=key,
-            fingerprint=hashlib.sha256(message.encode("utf-8")).hexdigest(),
-            delivery_id=notice_id,
-            message=message,
-            status_detail=STATUS_DETAIL_UNDELIVERED_NOTICE,
-        )
-    except QueueFullError:
-        _log("expired_notice_refused", record, reason=STATUS_DETAIL_QUEUE_FULL, target=sender)
-        return None
-    _log("expired_notice", record, notice_id=admitted.get("delivery_id"), target=sender)
-    return admitted
-
-
-def lease_lost_notice_key(delivery_id: str) -> str:
-    """The idempotency key of the ONE failure notice owed for a lost lease."""
-    return f"lease-lost-notice:{delivery_id}"
-
-
-def notice_lease_lost_to_sender(
-    record: dict[str, Any],
-    *,
-    home: str | os.PathLike[str] | None = None,
-    now_ns: int | None = None,
-) -> dict[str, Any] | None:
-    """File a FAILURE notice in the SENDER's own spool for a dead-lettered claim.
-
-    A claim whose lease ran out is a delivery that was accepted and
-    never made -- eleven of them sat for up to 181h with nobody told. The receipt the
-    sender holds said "queued -- the receiver re-offers it", which stopped being true
-    when the lease was lost, and a ``settled/failed`` file nobody reads is a silent
-    failure. So the repair tells the SENDER, deterministically and with no LLM in the
-    loop, through the same door the expiry notice uses: ONE delivery into the sender's
-    own lane, read by that lane's next turn, which is the sender's cue to resend.
-
-    Idempotent on the delivery (one notice per lost lease). Returns the admitted
-    record, or ``None`` when no notice is owed -- no sender, a notice about a notice,
-    an unknown profile, or a full sender queue.
-    """
-    delivery_id = str(record.get("delivery_id") or "")
-    sender = str(record.get("sender_profile") or "")
-    target = str(record.get("target_profile") or "")
-    if not delivery_id or not sender or sender == EXPIRED_NOTICE_SENDER:
-        return None
-    if home is None:
-        home = _profile_home(sender)
-        if home is None:
-            _log("lease_lost_notice_skipped", record, reason="unknown_sender_profile")
-            return None
-    claimed = int(claim_age_seconds(record, now_ns=now_ns) or 0)
-    message = (
-        f"[peer-delivery FAILED] your delivery {delivery_id} to {target} was NEVER delivered: "
-        f"it was claimed for {claimed}s, the claim's lease was lost (no live holder) and the "
-        f"record was dead-lettered as lease_lost. The earlier 'queued' receipt is NOT a "
-        f"pending promise. Resend if this still matters."
-    )
-    key = lease_lost_notice_key(delivery_id)
-    notice_id = hashlib.sha256(key.encode("utf-8")).hexdigest()[:32]
-    try:
-        admitted = admit(
-            home,
-            sender_profile=EXPIRED_NOTICE_SENDER,
-            target_profile=sender,
-            target_session_id=None,
-            idempotency_key=key,
-            fingerprint=hashlib.sha256(message.encode("utf-8")).hexdigest(),
-            delivery_id=notice_id,
-            message=message,
-            status_detail=STATUS_DETAIL_UNDELIVERED_NOTICE,
-        )
-    except QueueFullError:
-        _log("lease_lost_notice_refused", record, reason=STATUS_DETAIL_QUEUE_FULL, target=sender)
-        return None
-    _log("lease_lost_notice", record, notice_id=admitted.get("delivery_id"), target=sender)
-    return admitted
+    return bot_delivery_notices.notice_lease_lost_to_sender(record, **kwargs)
 
 
 # --------------------------------------------------------------------------
@@ -1881,13 +2383,13 @@ def build_envelope(
     elif status == STATUS_AMBIGUOUS:
         detail = unknown_detail(record.get("idempotency_key"))
     elif reason == "queue_full":
-        # Report the cap that ACTUALLY refused the send (VERIFICATION D6): the
-        # per-sender cap (8) used to be reported as the per-profile cap (32), so an
-        # operator would raise the wrong limit. Absent the fired limit, the
-        # per-profile reading is the historical one.
+        # Report the cap that ACTUALLY refused the send (VERIFICATION D6), and ONLY from what
+        # the record persisted: a row with no ``limit_kind`` renders ``cap unknown (field not
+        # persisted at write)``. It used to fall back to the per-profile reading -- a specific
+        # value derived from absence, and the reason an operator raised the wrong limit twice
+        # (t-37b8e0c562).
         detail = queue_full_detail(
-            limit_kind=str(record.get("limit_kind") or LIMIT_PER_PROFILE),
-            limit=record.get("limit"))
+            limit_kind=record.get("limit_kind"), limit=record.get("limit"))
     elif result == RESULT_RECEIPT:
         detail = DETAIL_RECEIPT
     else:

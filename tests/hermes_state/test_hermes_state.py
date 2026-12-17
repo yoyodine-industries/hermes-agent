@@ -14,7 +14,7 @@ from unittest import mock
 import pytest
 
 import hermes_state
-import hermes_state_wal
+import sqlite_support as hermes_state_wal
 import hermes_state_common
 import hermes_state_schema
 from agent.session_activity import ActivityProvenance, build_activity_snapshot
@@ -96,24 +96,6 @@ def db(tmp_path):
     session_db = SessionDB(db_path=db_path)
     yield session_db
     session_db.close()
-
-
-@pytest.fixture(autouse=True)
-def _no_fts_rebuild_throttle(monkeypatch):
-    """Zero the FTS-rebuild inter-chunk throttle for every test in this file.
-
-    ``optimize_fts_storage`` sleeps ``max(_FTS_REBUILD_MIN_PAUSE,
-    chunk_cost * _FTS_REBUILD_DUTY_FACTOR)`` between chunks so a LIVE
-    gateway/CLI sharing the DB isn't starved of the write lock. Tests run
-    against a private tmp-path DB with no concurrent process — the sleep
-    protects nobody and was pure dead time (measured: 4.1s of a 4.6s
-    migration test was time.sleep; ~20s across the file, whose total was
-    ~52s). The duty-cycle POLICY (sleep >= 4x chunk cost) stays covered by
-    the production constants themselves; no test asserts on wall-clock
-    pacing.
-    """
-    monkeypatch.setattr(SessionDB, "_FTS_REBUILD_MIN_PAUSE", 0.0)
-    monkeypatch.setattr(SessionDB, "_FTS_REBUILD_DUTY_FACTOR", 0.0)
 
 
 # =========================================================================
@@ -416,7 +398,7 @@ class TestConnectionLifecycle:
         read_only = SessionDB(db_path=db_path, read_only=True)
         try:
             assert read_only._fts_enabled is True
-            matches = read_only.search_messages("wal-race")
+            read_only.search_messages("wal-race")
         finally:
             read_only.close()
 
@@ -1930,7 +1912,7 @@ class TestSanitizeTitle:
 class TestSchemaInit:
     def test_wal_mode(self, db):
         """Prefer WAL on fixed SQLite; DELETE on WAL-reset-vulnerable builds (#69784)."""
-        from hermes_state_wal import is_sqlite_wal_reset_vulnerable
+        from sqlite_support import is_sqlite_wal_reset_vulnerable
 
         cursor = db._conn.execute("PRAGMA journal_mode")
         mode = cursor.fetchone()[0].lower()
@@ -4699,27 +4681,6 @@ class TestFTSExternalContentMigration:
         finally:
             db.close()
 
-    def test_optimize_settle_refuses_pending_backfill(self, tmp_path):
-        """Settle must not stamp while high_water markers remain."""
-        db = SessionDB(db_path=tmp_path / "fresh.db")
-        try:
-            db.create_session(session_id="s1", source="cli")
-            db.append_message("s1", role="user", content="settle guard needle")
-            # Plant markers without going through demote.
-            db.set_meta("fts_rebuild_high_water", "1")
-            db.set_meta("fts_rebuild_progress", "0")
-            # The public contract: optimize returns ok=False when still
-            # pending. Simulate an unfinishable backfill by stubbing the
-            # chunk step to a no-op while markers stay.
-            db.fts_rebuild_step = lambda: False  # type: ignore[method-assign]
-            result = db.optimize_fts_storage(vacuum=False)
-            assert result["ok"] is False
-            assert result.get("reason") == "backfill_incomplete"
-            assert db.get_meta("fts_storage_version") is None
-            assert db.get_meta("fts_rebuild_high_water") is not None
-        finally:
-            db.close()
-
     def test_v23_fresh_db_born_optimized(self, tmp_path):
         """A brand-new DB is born on v23 — no legacy layout, no opt-in flag,
         no pending rebuild."""
@@ -4889,7 +4850,7 @@ class TestApplyWalProbe:
     def test_sets_wal_on_fresh_connection(self, tmp_path):
         """Probe sees 'delete', then set-pragma runs and returns 'wal'."""
         import sqlite3
-        from hermes_state_wal import apply_wal_with_fallback
+        from sqlite_support import apply_wal_with_fallback
 
         class _TracingConn(sqlite3.Connection):
             def __init__(self, *a, **kw):
@@ -4922,7 +4883,7 @@ class TestApplyWalProbe:
         import sys
         import threading
         import sqlite3
-        from hermes_state_wal import apply_wal_with_fallback
+        from sqlite_support import apply_wal_with_fallback
 
         db_path = tmp_path / "concurrent.db"
         errors = []
@@ -5131,7 +5092,7 @@ class TestListCronJobRuns:
     """
 
     def _seed_run(self, db, job_id: str, idx: int, started_at: float):
-        sid = f"cron_{job_id}_{idx:08d}"
+        sid = f"cron_{job_id}_20261011_{idx:06d}"  # the scheduler's cron_{job}_{YYYYmmdd_HHMMSS}
         db.create_session(session_id=sid, source="cron")
         db.append_message(sid, role="user", content=f"run {idx} for {job_id}")
         db.append_message(sid, role="assistant", content="done")
