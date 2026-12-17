@@ -3,8 +3,12 @@
 No execution, transport, or authority objects live here. Every mutation uses the
 SessionDB transaction owner, including its inode guard and SQLite retry policy.
 """
+import heapq
 import json
+import logging
+import time
 import uuid
+from pathlib import Path
 from typing import NamedTuple, Optional
 
 from agent.conversation_compression_archive import ABSORBED_ROW_IDS
@@ -12,6 +16,8 @@ from agent.message_metadata import (
     CANONICAL_ROW, DATA_USE, DB_ROW_SNAPSHOT, MESSAGE_UID, PERSISTENCE_ONLY_MESSAGE_FIELDS, TOOL_CALL_UID, TOOL_CALL_UIDS,
 )
 from hermes_state_keys import admission_fingerprint
+
+logger = logging.getLogger(__name__)
 
 
 class SessionGoneEvent(NamedTuple):
@@ -25,11 +31,19 @@ class RuntimeStoreError(ValueError):
     string); ``field`` and ``detail`` name the check that fired and why, so a client and the gateway
     log can tell the reasons' many checks apart instead of reporting the bare code."""
 
-    def __init__(self, reason: str, *, field: str | None = None, detail: str | None = None):
+    def __init__(self, reason: str, *, field: str | None = None, detail: str | None = None,
+                 retry_after: float | None = None):
         self.reason = reason
         self.field = _one_line(field, 80)
         self.detail = _one_line(detail, 160)
+        # A refusal that reserved NOTHING (no idempotency row, no place in the FIFO) is retryable:
+        # ``retry_after`` is the honest answer, and callers must not label it "do not resend".
+        self.retry_after = retry_after
         super().__init__(reason)
+
+    @property
+    def retryable(self) -> bool:
+        return self.retry_after is not None
 
 
 #: The one ``admission_conflict`` that proves the request was already admitted: this principal's
@@ -46,6 +60,31 @@ def _one_line(value, limit):
         return None
     text = ''.join(ch for ch in ' '.join(str(value).split()) if ch.isprintable())
     return text[:limit] or None
+
+
+def _named_ids(ids, limit=160):
+    """A refusal's ``field``/``detail`` naming the rows that block a session.
+
+    The blocking admission is an id an operator has to type into
+    ``hermes gateway admission retire --id`` — the bare reason code left them guessing which
+    row, and a stale one can be days old. Bounded to the ``detail`` budget: whole ids, then a
+    count of the rest, never a truncated id.
+    """
+    ids = [text for text in ids if isinstance(text, str) and text]
+    if not ids:
+        return None
+    shown, used = [], 0
+    for admission_id in ids:
+        cost = len(admission_id) + (1 if shown else 0)
+        reserve = len(f' (+{len(ids) - len(shown)} more)')
+        if shown and used + cost + reserve > limit:
+            break
+        shown.append(admission_id)
+        used += cost
+    text = ','.join(shown)
+    if len(shown) < len(ids):
+        text += f' (+{len(ids) - len(shown)} more)'
+    return text
 
 
 def _text(value):
@@ -113,9 +152,132 @@ def _row(row):
     return result
 
 
+def _profile_home_of(db) -> Optional[Path]:
+    """The profile home that owns *db*'s store (the state.db's directory), or None.
+
+    None for a store with no directory of its own (an in-memory or URI database): there is no
+    profile home, so there is no profile lock to be fenced out of."""
+    raw = str(getattr(db, "db_path", "") or "")
+    if not raw or raw == ':memory:' or raw.startswith('file:'):
+        return None
+    return Path(raw).parent
+
+
+def _assert_profile_unowned(db) -> None:
+    """Refuse an epoch bump while another process holds the profile's ``gateway.lock``.
+
+    The bump is a takeover, and the epoch is the fence every write is checked against: the
+    owner captures it ONCE at boot, so a bump by a process that does not own the profile
+    leaves the live owner permanently behind the fence (#142330).
+
+    A reservation this process holds right now is ours: the gateway, a served secondary or a
+    maintenance reservation here (a flock probe from this process would contend with its own
+    lock). The lock record never grants it: it outlives a release, and a recorded pid cannot be
+    checked across PID namespaces (#123081). Otherwise the flock decides, which also answers
+    before a holder publishes its record. No lock file means no owner: the bump is the takeover."""
+    from gateway.runtime_ownership import canonical_home, held_by_this_process, runtime_lock_held_elsewhere
+    from gateway.status import _live_pid_from_record, _read_gateway_lock_record
+
+    home = _profile_home_of(db)
+    if home is None:
+        return
+    home = canonical_home(home)
+    lock_path = home / 'gateway.lock'
+    if held_by_this_process(home) or not lock_path.exists() or not runtime_lock_held_elsewhere(home):
+        return
+    record = _read_gateway_lock_record(lock_path)
+    holder = _live_pid_from_record(record) if record else None
+    raise RuntimeStoreError(
+        'ownership_conflict',
+        field='runtime_epoch',
+        detail=f'profile {home} is owned by {f"pid {holder}" if holder else "another process"}',
+    )
+
+
+def _live_turn_lease(db, conn, session_id):
+    """The live turn lease on this session's conversation, as a refusal ``detail``; None when none.
+
+    ``session_turn_leases`` is the only proof a turn is still being driven across processes: the
+    holder names the pid, and ``expires_at`` moves as the turn renews. A ``started`` admission with
+    a live lease behind it is a turn in flight and must not be retired; one without is a fossil.
+    """
+    key_fn = getattr(db, '_session_turn_lease_key_on_conn', None)
+    if key_fn is None:
+        return None
+    key = key_fn(conn, session_id)
+    row = conn.execute('SELECT holder, expires_at FROM session_turn_leases WHERE conversation_id=?',
+                       (key,)).fetchone()
+    if row is None:
+        return None
+    remaining = float(row['expires_at']) - time.time()
+    if remaining <= 0:
+        return None
+    holder = row['holder'] or ''
+    pid = None
+    for part in holder.split(':'):
+        if part.startswith('pid='):
+            pid = part[4:]
+            break
+    who = f'pid {pid}' if pid else (holder[:60] or 'an unnamed process')
+    return f'live turn lease held by {who}, {int(remaining)}s left'
+
+
+def retire_stale_admissions(db, *, epoch: int, reason: str = 'boot', _terminal_write=None):
+    """Boot recovery: retire NON-TERMINAL admissions stamped by a DEAD runtime generation.
+
+    The epoch advances once per owner start, so a row whose ``owner_epoch`` is another epoch is
+    owned by a process that no longer exists: its turn can never settle. Such a row — ``started``
+    or ``unknown`` — makes ``claim_session_input`` refuse its session forever, and neither
+    ``settle_session_input`` nor ``cancel_session_input`` can reach it (the one requires the old
+    generation and epoch, the other refuses ``started`` outright). Retiring it ``interrupted`` —
+    the shape a settled interrupted turn has — restores the FIFO; the input is never replayed.
+
+    ``_terminal_write(conn, row)`` is the owner's same-transaction transcript boundary, exactly as
+    ``resolve_unknown_session_input`` takes it. The whole sweep is ONE transaction, so a failure
+    never leaves a session half-repaired, and every retirement is logged with its session,
+    admission id, owner epoch and generation: the recovery is evidence, not a silent deletion.
+    Terminal rows are never touched — history is not rewritten.
+    """
+    def write(conn):
+        _epoch(conn, epoch)
+        rows = conn.execute(
+            "SELECT * FROM session_admissions WHERE status IN ('started','unknown') "
+            "AND (owner_epoch IS NULL OR owner_epoch != ?) ORDER BY seq", (epoch,)).fetchall()
+        retired = []
+        for row in rows:
+            if _terminal_write is not None:
+                _terminal_write(conn, row)
+            changed = conn.execute(
+                "UPDATE session_admissions SET status='terminal',outcome='interrupted' "
+                "WHERE admission_id=? AND status IN ('started','unknown')",
+                (row['admission_id'],)).rowcount
+            if not changed:  # settled by the live owner between the read and the write: leave it
+                continue
+            _retire_admission_workers(conn, row, row['owner_epoch'])
+            conn.execute('UPDATE sessions SET runtime_revision=runtime_revision+1 WHERE id=?',
+                         (row['target_session_id'],))
+            retired.append({'admission_id': row['admission_id'], 'session_id': row['target_session_id'],
+                            'owner_epoch': row['owner_epoch'], 'generation': row['generation'],
+                            'status': row['status']})
+        return retired
+    retired = db._execute_write(write)
+    for entry in retired:  # after the commit: a rolled-back sweep logs nothing
+        logger.info('Retired stale admission %s session=%s owner_epoch=%s generation=%s reason=%s '
+                    'outcome=interrupted (owner generation gone; input not replayed)',
+                    entry['admission_id'], entry['session_id'], entry['owner_epoch'],
+                    entry['generation'], reason)
+    return retired
+
+
 def begin_runtime_epoch(db, *, instance_id: str) -> int:
-    """Caller MUST hold the profile ownership lock, not merely an endpoint ticket."""
+    """Caller MUST hold the profile ownership lock, not merely an endpoint ticket.
+
+    The bump is the takeover of the store, and the owner captures the epoch once at boot:
+    a bump from a process that does not own the profile leaves the live owner permanently
+    behind the fence, and every write on that store then fails with ``stale_epoch`` until
+    the owner restarts (#142330). The ownership is therefore verified here, not assumed."""
     _text(instance_id)
+    _assert_profile_unowned(db)
     def write(conn):
         conn.execute('''INSERT INTO runtime_epoch(singleton,epoch,instance_id) VALUES(1,1,?)
             ON CONFLICT(singleton) DO UPDATE SET epoch=runtime_epoch.epoch+1, instance_id=excluded.instance_id''', (instance_id,))
@@ -124,7 +286,80 @@ def begin_runtime_epoch(db, *, instance_id: str) -> int:
 
 
 # Main's busy-queue cap (GatewayRunner._BUSY_QUEUE_MAX_PENDING): queued inputs one session holds.
+# The cap is PER DELIVERY CLASS, never shared: one FIFO carries two kinds of input with wildly
+# different value, and a backlog of hints must never refuse a fact (t_0b41230f).
 ADMISSION_QUEUE_MAX = 32
+#: How long a ``queue_full`` refusal asks the sender to wait. The cap is a FIFO length, not a
+#: reservation: nothing was written, so the refusal is retryable and carries this.
+ADMISSION_RETRY_AFTER_SECONDS = 30.0
+
+#: The automation class: a notice the seat may read later (a liveness tick, a completion batch, a
+#: kanban/loop wake). It is the class a full FIFO may hold back.
+AUTOMATION = 'automation'
+#: The interactive class: a fact another seat is waiting on -- an operator prompt, an API turn, a
+#: peer DM (a relayed bot message carries ``turn_author``). It is never held behind the other class.
+INTERACTIVE = 'interactive'
+
+# ``queue_full`` refusals name the class whose budget fired. The reason is unchanged (callers and
+# the retryable envelope key on it); the field only says WHICH budget refused.
+_QUEUE_FULL_CLASS = {'automation': 'automation_fifo', 'interactive': 'interactive_fifo'}
+
+# A queued row is automation iff it carries a gateway automation descriptor with no
+# ``turn_author``. The gateway writes that descriptor in TWO shapes, one per route: a LOCAL route
+# gets ``local_automation_v1`` (``snapshot_local_automation``), a native route gets
+# ``native_text_v1.automation`` (``snapshot_automation``'s non-local branch). Every notice the
+# gateway produces itself carries one of them (a watch tick, a completion batch, a route wake),
+# while a relayed peer DM carries ``turn_author`` inside its own shape and a person's prompt or an
+# API turn carries no descriptor at all. ``payload_json`` is always written by ``_json``, so the
+# extract never throws.
+AUTOMATION_DESCRIPTOR_PATHS = ('local_automation_v1', 'native_text_v1.automation')
+
+
+def _automation_row_sql(path: str) -> str:
+    """One shape's test over ``payload_json`` -- the SQL twin of the Python walk below.
+
+    ``COALESCE(json_type(...),'')='object'`` is the SQL spelling of the helper's
+    ``isinstance(block, dict)``: a descriptor a transport wrote as a string or a list is NOT
+    automation in either twin (an unknown payload is a fact), so the two can never disagree about a
+    shape neither recognises. The COALESCE is load-bearing, not decoration: an absent path makes
+    ``json_type`` NULL, and ``NULL = 'object'`` would poison the whole OR with NULL -- which the
+    class budgets read as ``NOT NULL`` (nothing counted), so the interactive FIFO would never fill."""
+    pointer = "'$." + path + "'"
+    return ("(COALESCE(json_type(payload_json," + pointer + "),'') = 'object'"
+            " AND json_extract(payload_json,'$." + path + ".turn_author') IS NULL)")
+
+
+# Any shape carrying a descriptor with no ``turn_author`` is automation: the OR is exactly what
+# :func:`admission_class` does over the same list, so the two never disagree.
+_AUTOMATION_ROW_SQL = '(' + ' OR '.join(_automation_row_sql(path)
+                                        for path in AUTOMATION_DESCRIPTOR_PATHS) + ')'
+# Interactive rows sort before automation rows in the claim; seq keeps FIFO order inside a class.
+_CLAIM_ORDER_SQL = _AUTOMATION_ROW_SQL + ', seq'
+
+
+def _automation_descriptors(payload):
+    """Every automation descriptor ``payload`` carries, in either shape the gateway writes."""
+    for path in AUTOMATION_DESCRIPTOR_PATHS:
+        block = payload
+        for key in path.split('.'):
+            block = block.get(key) if isinstance(block, dict) else None
+        if isinstance(block, dict):
+            yield block
+
+
+def admission_class(payload) -> str:
+    """``(AUTOMATION | INTERACTIVE)`` for an admission payload -- the same test as
+    :data:`_AUTOMATION_ROW_SQL` in Python, so a caller that ranks queued rows agrees with the
+    claim's own ORDER BY. An unknown payload is INTERACTIVE: holding back a hint is recoverable,
+    dropping a fact is not."""
+    if any(descriptor.get('turn_author') is None for descriptor in _automation_descriptors(payload)):
+        return AUTOMATION
+    return INTERACTIVE
+
+
+def admission_claim_rank(row) -> tuple:
+    """``(class_rank, seq)`` -- the order :func:`claim_session_input` drains a FIFO in."""
+    return (1 if admission_class(row.get('payload')) == AUTOMATION else 0, row.get('seq') or 0)
 
 
 def admit_session_input(db, *, epoch: int, principal_id: str, session_id: str,
@@ -156,7 +391,9 @@ def admit_session_input(db, *, epoch: int, principal_id: str, session_id: str,
             WHERE principal_id=? AND target_session_id=? AND request_id=?''', (principal_id, session_id, request_id)).fetchone()
         if old is not None:
             if old['payload_digest'] != digest:
-                raise RuntimeStoreError('admission_conflict', **ADMITTED_REQUEST_CONFLICT)
+                raise RuntimeStoreError('admission_conflict',
+                                        field=ADMITTED_REQUEST_CONFLICT['field'],
+                                        detail=ADMITTED_REQUEST_CONFLICT['detail'])
             if _replay_guard is not None:
                 _replay_guard(conn)
             return _row(old)
@@ -165,9 +402,27 @@ def admit_session_input(db, *, epoch: int, principal_id: str, session_id: str,
         # Main's cap holds in both states: a FIFO paused behind an unknown turn runs every accepted
         # input after Discard, so it must not grow without bound while nobody resolves it.
         if queued >= ADMISSION_QUEUE_MAX:
-            raise RuntimeStoreError('queue_full')
+            # Refused BEFORE the INSERT: no idempotency row was reserved and nothing joined the
+            # FIFO, so this is retryable and says so (``do not resend`` would be a lie).
+            raise RuntimeStoreError('queue_full', field='queue',
+                                    detail=f'{queued}/{ADMISSION_QUEUE_MAX} queued; nothing was '
+                                           f'reserved - retry after {ADMISSION_RETRY_AFTER_SECONDS:.0f}s',
+                                    retry_after=ADMISSION_RETRY_AFTER_SECONDS)
         if _authorize_write is not None:
+            # Ahead of the cap: a replacement retires the queued row it supersedes in this same
+            # transaction, so at a full FIFO it frees the slot it takes. Checked first, a
+            # replacement would be refused queue_full forever while it is the row that keeps the
+            # depth bounded (a liveness tick superseding its own queued predecessor).
             _authorize_write(conn)
+        klass = admission_class(payload)
+        queued = conn.execute('''SELECT COUNT(*) FROM session_admissions WHERE target_session_id=?
+            AND status='queued' AND ''' + (_AUTOMATION_ROW_SQL if klass == AUTOMATION
+                                           else 'NOT ' + _AUTOMATION_ROW_SQL), (session_id,)).fetchone()[0]
+        # Each class holds its own budget: a FIFO paused behind an unknown turn runs every accepted
+        # input after Discard, so neither class may grow without bound while nobody resolves it --
+        # but a backlog of automation hints never refuses a peer DM or an operator prompt.
+        if queued >= ADMISSION_QUEUE_MAX:
+            raise RuntimeStoreError('queue_full', field=_QUEUE_FULL_CLASS[klass])
         admission_id = uuid.uuid4().hex
         conn.execute('''INSERT INTO session_admissions(admission_id,request_id,principal_id,
             target_session_id,lineage_json,payload_json,payload_digest,intent,status,owner_epoch)
@@ -200,6 +455,24 @@ def list_session_admissions(db, *, session_id: str, pending_only: bool = True) -
         return [_row(row) for row in conn.execute(sql, (session_id,))]
 
 
+_ADMISSION_STATUSES = ('queued', 'started', 'unknown', 'terminal')  # the table's status CHECK
+
+
+def latest_session_admission(db, *, session_id: str, accept) -> dict | None:
+    """The newest admission whose payload ``accept`` takes, stopping at the first match: a restored
+    lane needs only its latest envelope, not the session's whole history. One newest-first stream
+    per status, merged by ``seq``, so each walks the (target, status, seq) index with no sort."""
+    sql = "SELECT * FROM session_admissions WHERE target_session_id=? AND status=? ORDER BY seq DESC"
+    with db._read_ctx() as conn:
+        cursors = [conn.execute(sql, (session_id, status)) for status in _ADMISSION_STATUSES]
+        try:
+            rows = heapq.merge(*cursors, key=lambda row: row['seq'], reverse=True)
+            return next((row for row in map(_row, rows) if accept(row['payload'])), None)
+        finally:
+            for cursor in cursors:  # before the connection goes back to the pool
+                cursor.close()
+
+
 _ANY_HEAD = object()
 
 
@@ -214,16 +487,25 @@ def claim_session_input(db, *, epoch: int, session_id: str, _guard=None, head=_A
         if _guard is not None:
             _guard(conn)
         session = _session(conn, session_id)
-        blocked = conn.execute("SELECT status FROM session_admissions WHERE target_session_id=? AND status IN ('started','unknown')", (session_id,)).fetchall()
-        if any(row[0] == 'unknown' for row in blocked):
-            raise RuntimeStoreError('unknown_execution')
-        from hermes_state_runtime_workers import worker_states
+        blocked = conn.execute("SELECT admission_id, status FROM session_admissions WHERE target_session_id=? AND status IN ('started','unknown') ORDER BY seq", (session_id,)).fetchall()
+        unknown_ids = [row[0] for row in blocked if row[1] == 'unknown']
+        if unknown_ids:
+            # Name the rows: the session is paused by an admission id an operator clears with
+            # ``hermes gateway admission retire --id``. A bare ``unknown_execution`` made the
+            # blocked session indistinguishable from a bug.
+            raise RuntimeStoreError('unknown_execution', field='admission_id', detail=_named_ids(unknown_ids))
+        from hermes_state_runtime_workers import runtime_lineage, worker_states
         workers = worker_states(conn, session_id)
         if 'unknown' in workers:
-            raise RuntimeStoreError('unknown_execution')
+            worker_ids = [row[0] for row in conn.execute(
+                "SELECT DISTINCT execution_id FROM worker_executions WHERE session_id IN "
+                "(SELECT value FROM json_each(?)) AND status='unknown' ORDER BY execution_id",
+                (json.dumps(sorted(runtime_lineage(conn, session_id))),)).fetchall()]
+            raise RuntimeStoreError('unknown_execution', field='execution_id', detail=_named_ids(worker_ids))
         if blocked or workers:
             return None
-        row = conn.execute("SELECT * FROM session_admissions WHERE target_session_id=? AND status='queued' ORDER BY seq LIMIT 1", (session_id,)).fetchone()
+        row = conn.execute("SELECT * FROM session_admissions WHERE target_session_id=? AND status='queued' "
+                           "ORDER BY " + _CLAIM_ORDER_SQL + " LIMIT 1", (session_id,)).fetchone()
         if head is not _ANY_HEAD and (row['admission_id'] if row is not None else None) != head:
             return False
         if row is None:
@@ -249,7 +531,7 @@ def settle_session_input(db, *, epoch: int, admission_id: str, generation: int, 
     not commit, may run again on SQLite retry, and raising rolls the settlement back."""
     if outcome not in ('completed', 'interrupted', 'rejected', 'failed'):
         raise RuntimeStoreError('invalid_params')
-    from hermes_state_terminal import compact_result, encode_result
+    from hermes_state_terminal import compact_result
     def write(conn):
         _epoch(conn, epoch)
         row = _admission(conn, admission_id)
@@ -262,11 +544,13 @@ def settle_session_input(db, *, epoch: int, admission_id: str, generation: int, 
         if _terminal_write is not None:
             _terminal_write(conn, row)
         if result is not None:
-            from hermes_state_terminal import RESULT_PREFIX
-            encoded = _json(encode_result(compact_result(result, user_message=json.loads(row['payload_json']).get('text'))))
-            conn.execute('INSERT INTO state_meta(key,value) VALUES(?,?) '
-                         'ON CONFLICT(key) DO UPDATE SET value=excluded.value',
-                         (RESULT_PREFIX + admission_id, encoded))
+            from hermes_state_terminal import store_result, stored_result_json, trim_result_cache
+            store_result(conn, admission_id, stored_result_json(
+                compact_result(result, user_message=json.loads(row['payload_json']).get('text'))))
+            # Same transaction as the insert, so the cache cannot outgrow its cap between
+            # maintenance passes; bounded per write so a store still carrying a legacy flood
+            # pays its one-time eviction in maintenance, not inside a turn's settlement.
+            trim_result_cache(conn, seed=False, max_evictions=200)
         conn.execute("UPDATE session_admissions SET status='terminal',outcome=? WHERE admission_id=?", (outcome, admission_id))
         settle_steer_transfers(conn, epoch=epoch, generation=generation, transfers=_transfers, outcome=outcome)
         conn.execute('UPDATE sessions SET runtime_revision=runtime_revision+1 WHERE id=?', (row['target_session_id'],))
@@ -382,13 +666,44 @@ def check_replaced_input(conn, admission_id: str, binding: str) -> None:
         raise RuntimeStoreError('admission_conflict')
 
 
+def release_session_input(db, *, epoch: int, admission_id: str, generation: int) -> bool:
+    """Hand an unstarted claim back to its FIFO place: ``started`` -> ``queued`` at its own seq.
+
+    A drain that claimed a row and could not do the work releases it rather than settling it. The
+    row then pins the frontier at its own seq and is the first row the next pass retries, so no
+    later row can be claimed past it. Only the claim's own owner and generation may release it.
+    """
+    def write(conn):
+        _epoch(conn, epoch)
+        row = _admission(conn, admission_id)
+        if row['status'] != 'started' or row['owner_epoch'] != epoch:
+            return False
+        if type(generation) is not int or row['generation'] != generation:
+            return False
+        changed = conn.execute("UPDATE session_admissions SET status='queued',generation=NULL "
+                               "WHERE admission_id=? AND status='started' AND owner_epoch=? "
+                               "AND generation=?", (admission_id, epoch, generation))
+        if changed.rowcount != 1:
+            return False
+        conn.execute('UPDATE sessions SET runtime_revision=runtime_revision+1 WHERE id=?',
+                     (row['target_session_id'],))
+        return True
+    return db._execute_write(write)
+
+
 def rehome_queued_inputs(db, *, epoch: int, old_session_id: str, new_session_id: str,
                          principal_prefix: str) -> list[str]:
     """Re-target the old owner's still-queued ``principal_prefix*`` admissions onto
-    ``new_session_id`` in one transaction (the compression-exhaustion auto-reset). Each row keeps
-    its admission id, request id and seq, so FIFO order and retry dedupe survive; the digest is
-    re-keyed to the new target. Nothing moves while the old FIFO holds an ``unknown`` row (the
-    operator's to resume). Returns the moved admission ids in FIFO order."""
+    ``new_session_id`` in one transaction (the compression-exhaustion auto-reset).
+
+    Each row keeps its admission id and request id (so retry dedupe survives) and takes a seq at
+    the NEW inbox's TAIL, above whatever frontier that lane has already drained. Keeping the old
+    seq instead would land the rows *behind* the target's frontier, where a drain that resumes from
+    it never returns: a queued row stranded below a terminal one while still counting as queued.
+    The moved rows keep their FIFO order among themselves. The digest is re-keyed to the new
+    target. Nothing moves while the old FIFO holds an ``unknown`` row (the operator's to resume).
+    Returns the moved admission ids in FIFO order.
+    """
     for value in (old_session_id, new_session_id, principal_prefix):
         _text(value)
     def write(conn):
@@ -400,13 +715,20 @@ def rehome_queued_inputs(db, *, epoch: int, old_session_id: str, new_session_id:
         rows = conn.execute("SELECT * FROM session_admissions WHERE target_session_id=? AND status='queued' "
                             "AND substr(principal_id,1,?)=? ORDER BY seq",
                             (old_session_id, len(principal_prefix), principal_prefix)).fetchall()
-        for row in rows:
+        tail = conn.execute("SELECT COALESCE(MAX(seq),0) FROM session_admissions "
+                            "WHERE target_session_id=?", (new_session_id,)).fetchone()[0]
+        for offset, row in enumerate(rows, start=1):
             digest = admission_fingerprint(canonical_target=new_session_id, payload={
                 'input': json.loads(row['payload_json']), 'intent': row['intent']})
-            conn.execute("UPDATE session_admissions SET target_session_id=?,lineage_json=?,payload_digest=? "
-                         "WHERE admission_id=? AND status='queued'",
-                         (new_session_id, json.dumps([new_session_id]), digest, row['admission_id']))
+            conn.execute("UPDATE session_admissions SET target_session_id=?,lineage_json=?,payload_digest=?,"
+                         "seq=? WHERE admission_id=? AND status='queued'",
+                         (new_session_id, json.dumps([new_session_id]), digest, int(tail) + offset,
+                          row['admission_id']))
         if rows:
+            # An explicit seq above the AUTOINCREMENT high-water must raise the sequence too, or
+            # the next admitted row would collide with the tail we just wrote.
+            conn.execute("UPDATE sqlite_sequence SET seq=MAX(seq, ?) WHERE name='session_admissions'",
+                         (int(tail) + len(rows),))
             for sid in (old_session_id, new_session_id):
                 conn.execute('UPDATE sessions SET runtime_revision=runtime_revision+1 WHERE id=?', (sid,))
         return [row['admission_id'] for row in rows]
@@ -672,18 +994,28 @@ def resolve_unknown_session_input(db, *, epoch: int, admission_id: str, generati
                 and (row['outcome'] == 'interrupted' or conn.execute(
                     'SELECT 1 FROM state_meta WHERE key=?', (RESULT_PREFIX + admission_id,)).fetchone())):
             return _row(row)
-        if type(generation) is not int or row['status'] != 'unknown' or row['generation'] != generation:
+        if row['status'] == 'started' and row['owner_epoch'] == epoch:
+            # A ``started`` row stamped by THIS epoch may still be a turn in flight. The turn lease
+            # is the proof: while one is live the row is not retirable, and the refusal names it.
+            # With no live lease the turn died inside this generation, and the row is a fossil.
+            lease = _live_turn_lease(db, conn, row['target_session_id'])
+            if lease is not None:
+                raise RuntimeStoreError('admission_running', field='lease', detail=lease)
+        elif row['status'] not in ('unknown', 'started'):
+            raise RuntimeStoreError('stale_generation')
+        # A ``started`` row from ANOTHER epoch is owned by a process generation that no longer
+        # exists: it can never settle, so an operator acknowledgement retires it like an ``unknown``.
+        if type(generation) is not int or row['generation'] != generation:
             raise RuntimeStoreError('stale_generation')
         outcome = 'interrupted'
         if _captured is not None and row['owner_epoch'] == epoch:
             outcome, stored = _captured
             if outcome not in ('completed', 'interrupted', 'failed'):
                 raise RuntimeStoreError('invalid_params')
-            from hermes_state_terminal import compact_result, encode_result
-            conn.execute('INSERT INTO state_meta(key,value) VALUES(?,?) '
-                         'ON CONFLICT(key) DO UPDATE SET value=excluded.value',
-                         (RESULT_PREFIX + admission_id, _json(encode_result(compact_result(
-                             stored, user_message=json.loads(row['payload_json']).get('text'))))))
+            from hermes_state_terminal import compact_result, store_result, stored_result_json, trim_result_cache
+            store_result(conn, admission_id, stored_result_json(compact_result(
+                stored, user_message=json.loads(row['payload_json']).get('text'))))
+            trim_result_cache(conn, seed=False, max_evictions=200)
         if _terminal_write is not None:
             _terminal_write(conn, row)
         _retire_admission_workers(conn, row, row['owner_epoch'])
@@ -882,7 +1214,7 @@ def _worker_usage(db, conn, session_id, payload, *, auxiliary=False):
         raw = payload.get('source')
         source = raw if isinstance(raw, str) else None
         payload = {k: v for k, v in payload.items() if k != 'source'}
-    allowed = (_MODEL_USAGE_FIELDS - {'billing_mode', 'actual_cost_usd', 'cost_status', 'cost_source'} | {'task'}) if auxiliary else (_MODEL_USAGE_FIELDS | {'pricing_version', 'absolute', 'task'})
+    allowed = (_MODEL_USAGE_FIELDS - {'billing_mode', 'actual_cost_usd', 'cost_status', 'cost_source'} | {'task'}) if auxiliary else (_MODEL_USAGE_FIELDS | {'pricing_version', 'absolute', 'task', 'prompt_cache_clock'})
     if set(payload) - allowed:
         raise RuntimeStoreError('invalid_params')
     for key, value in payload.items():
@@ -901,6 +1233,10 @@ def _worker_usage(db, conn, session_id, payload, *, auxiliary=False):
             raise RuntimeStoreError('invalid_params')
         db._record_model_usage(conn, session_id, **({'api_call_count': 1} | payload))
     else:
+        if payload.get('prompt_cache_clock') is not None:
+            from hermes_state_worker_context import stamp_cache_generation
+            payload = dict(payload, prompt_cache_clock=stamp_cache_generation(conn, session_id,
+                                                                              payload['prompt_cache_clock']))
         db._update_token_counts_in_transaction(conn, session_id, **payload)
         # The managed worker's platform is the policy label (gui), not the in-process
         # agent surface (desktop). Stamp the same created_surface the insert uses.
