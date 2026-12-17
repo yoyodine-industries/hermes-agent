@@ -82,7 +82,7 @@ def ledger(tmp_path, monkeypatch):
     # The local environment prepends the `hermes` launcher dir to PATH; keep that resolution
     # away from the developer's real install (the suite refuses real-home I/O by design).
     monkeypatch.setenv("PATH", os.pathsep.join([str(tmp_path / "bin"), "/usr/bin", "/bin"]))
-    from tools.environments import local as local_env
+    from terminal_backends import local as local_env
     monkeypatch.setattr(local_env, "_HERMES_BIN_DIR", None, raising=False)
     path = tmp_path / "yoyoflow-state.db"
     conn = sqlite3.connect(path)
