@@ -21,8 +21,8 @@ from types import SimpleNamespace
 
 import pytest
 
-from tools import bot_live_delivery as mailbox
-from tools import bot_mode_dm
+from bots import dm_delivery as bot_mode_dm
+from bots import live_delivery as mailbox
 
 #: The shape a DELIVERED receipt's id has (``bot_live_delivery._delivery_id``). A refuse-time
 #: payload must not carry a value in this shape, because a sender cannot tell it from a receipt.
