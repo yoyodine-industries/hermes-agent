@@ -79,6 +79,7 @@ def _drive_scheduler_with(sink, monkeypatch):
 
     monkeypatch.setattr(iact, "BoardSeamFiler", lambda *a, **k: _SinkFiler())
     monkeypatch.setattr(iact, "_default_parker", lambda *a, **k: False)
+    monkeypatch.setattr(up, "KanbanSink", lambda *a, **k: sink)
 
 
 # ── Classification ───────────────────────────────────────────────────────────────────────────
@@ -267,7 +268,10 @@ def test_recovery_after_a_missing_path_resolves_the_incident(monkeypatch, tmp_pa
     sched._resolve_incidents_for_recovered_job(job)
 
     assert incidents.list_incidents(state="resolved")
-    assert incidents.open_unreachable_cards(job["id"])
+    # Close-on-recovery: the card the incident filed is closed through the board sink and the
+    # row's card stamp is cleared.
+    assert [c["card_id"] for c in sink.closed] == [sink.card_id]
+    assert incidents.open_unreachable_cards(job["id"]) == []
 
 
 # ── The real filing call, against a throwaway board ─────────────────────────────────────────

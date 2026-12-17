@@ -294,13 +294,33 @@ def act_on_incident(
     job_id = str(incident.get("job_id") or (job or {}).get("id") or "")
     job_name = (job or {}).get("name")
 
+    if str(incident.get("state") or "") == "closed":
+        # The operator acked this signature: closed is terminal for it. Acting would resurrect
+        # an acked incident (new card + parked job) on the next repeat of the same error.
+        return ActResult(
+            incident_id=incident_id, acted=False, threshold=threshold, streak=streak,
+            reason="incident closed by operator (acked)",
+        )
+
     existing = str(incident.get("unreachable_card_id") or "").strip()
     if existing:
         owner = str(incident.get("owner_lane") or "") or owner_for_job(job_id, job)
+        board = str(incident.get("unreachable_card_board") or board_for_owner(owner))
+        parked = bool(incident.get("parked_at"))
+        if not parked and job_id:
+            # A prior failure filed the card but the park did not land: retry the park here
+            # instead of leaving the job running forever behind an "already acted" verdict.
+            park_fn = parker or _default_parker
+            sig = job_config_signature(job)
+            try:
+                parked = bool(park_fn(job_id, incident_id, sig))
+            except Exception as exc:
+                logger.warning("incident act park failed for %s/%s: %s", incident_id, job_id, exc)
+            if parked:
+                _record_parked(incident_id)
         return ActResult(
             incident_id=incident_id, acted=False, card_id=existing,
-            board=str(incident.get("unreachable_card_board") or board_for_owner(owner)),
-            owner=owner, parked=bool(incident.get("parked_at")), threshold=threshold,
+            board=board, owner=owner, parked=parked, threshold=threshold,
             streak=streak, reason="already acted: the incident already names its card",
         )
     if not force and threshold and streak < threshold:

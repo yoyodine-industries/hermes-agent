@@ -59,7 +59,7 @@ async def test_replay_preserves_original_admitted_at(bot):
 
 
 def test_reader_does_not_fabricate_admitted_at_for_pre_existing_row(tmp_path):
-    from tools.bot_live_delivery import read_delivery_result, read_public_delivery_result
+    from bots.live_delivery import read_delivery_result, read_public_delivery_result
 
     root = tmp_path / 'runtime' / 'bot_live_delivery'
     root.mkdir(parents=True)

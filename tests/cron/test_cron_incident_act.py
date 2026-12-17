@@ -165,6 +165,48 @@ def test_filing_failure_records_the_error_on_the_incident_and_never_raises(monke
     assert "board unavailable" in row["unreachable_card_error"]
 
 
+def test_closed_incident_is_not_acted_on_again(monkeypatch, tmp_path):
+    """An operator acked signature is terminal: a repeat must not file a second card or park."""
+    _point_db(monkeypatch, tmp_path)
+    job = _job()
+    inc = _incident(job, "config validation failed: missing prompt")
+    assert incidents.ack_incident(inc["id"]) is True
+    filer = FakeFiler()
+    parks = []
+
+    res = iact.act_on_incident(
+        incidents.get_incident(inc["id"]), job, {}, filer=filer,
+        parker=lambda *a: parks.append(a) or True, force=True)
+
+    assert res.acted is False
+    assert "closed by operator (acked)" in res.reason
+    assert filer.calls == [] and parks == []
+    assert incidents.get_incident(inc["id"])["state"] == "closed"
+
+
+def test_already_acted_card_retries_the_park_when_the_prior_park_failed(monkeypatch, tmp_path):
+    """A card filed on an earlier failure whose park failed is parked on the next act."""
+    _point_db(monkeypatch, tmp_path)
+    job = _job()
+    inc = _incident(job, "config validation failed: missing prompt")
+    incidents.record_unreachable_card(inc["id"], card_id="t_card_0001", board="platform",
+                                      error=None)
+    filer = FakeFiler()
+    parks = []
+
+    def parker(job_id, incident_id, sig):
+        parks.append((job_id, incident_id, sig))
+        return True
+
+    res = iact.act_on_incident(
+        incidents.get_incident(inc["id"]), job, {}, filer=filer, parker=parker)
+
+    assert res.acted is False and res.card_id == "t_card_0001"
+    assert parks and parks[0][0] == job["id"] and parks[0][1] == inc["id"]
+    assert filer.calls == [], "no second card for an incident that already names its card"
+    assert incidents.get_incident(inc["id"])["parked_at"]
+
+
 # ── Backlog sweep: pre-existing detected rows drain, oldest first and bounded ───────────────
 
 def test_sweep_dispatches_pre_existing_detected_incidents_oldest_first_and_bounded(
