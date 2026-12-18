@@ -152,6 +152,51 @@ _REPO_MARKERS = (".git",)
 _SLUG_FALLBACKS = ("unknown",)
 
 
+def _worktree_main(candidate: Path):
+    """The repository a git WORKTREE belongs to, or ``None`` for anything else.
+
+    A worktree carries ``.git`` as a FILE reading ``gitdir: <main>/.git/worktrees/<name>``.
+    Taking the worktree's own directory name as the slug made every repo-scoped licence
+    dead on arrival for worktree writes: measured 2026-12-11 on the grok stand-up, the same
+    file slugged ``yaan-hermes-config-t-2082297221`` from
+    ``<lane>/work/<seat>/yaan-hermes-config-t-2082297221`` and ``yaan-hermes-config`` from
+    ``repos/yaan-hermes-config``, so an operator grant filed against the repo covered
+    nothing written from the worktree - and every lane builds its worktree path with the
+    task id on it, so this was every licence, not an edge case.
+
+    A submodule's ``.git`` file points at ``<main>/.git/modules/<name>`` and is deliberately
+    NOT unwrapped: its slug stays the submodule directory, which is the tree being written.
+    """
+    marker = candidate / ".git"
+    try:
+        if not marker.is_file():
+            return None
+        text = marker.read_text(encoding="utf-8", errors="replace")
+    except OSError:
+        return None
+    for line in text.splitlines():
+        if not line.lower().startswith("gitdir:"):
+            continue
+        target = line.split(":", 1)[1].strip()
+        if not target:
+            return None
+        gitdir = Path(target)
+        if not gitdir.is_absolute():
+            gitdir = candidate / gitdir
+        try:
+            parts = Path(os.path.realpath(gitdir)).parts
+        except OSError:
+            return None
+        # ``<main>/.git/worktrees/<name>`` -> ``<main>``; anything else (a submodule, a
+        # plain file we do not recognise) is left to the caller's own-name fallback.
+        if "worktrees" in parts:
+            index = parts.index("worktrees")
+            if index >= 2 and parts[index - 1] == ".git":
+                return Path(*parts[: index - 1])
+        return None
+    return None
+
+
 def _repo_slug(target: str) -> str:
     """The repository a protected instruction file belongs to, as a scope slug.
 
@@ -172,7 +217,10 @@ def _repo_slug(target: str) -> str:
     for candidate in (parent, *parent.parents):
         try:
             if any((candidate / marker).exists() for marker in _REPO_MARKERS):
-                slug = candidate.name
+                # A WORKTREE names its MAIN repository, never its own directory: the lane's
+                # worktree path carries the task id, so its name is not the repo a licence is
+                # filed against (see _worktree_main).
+                slug = (_worktree_main(candidate) or candidate).name
                 break
         except OSError:  # unreadable ancestor: keep walking
             continue
