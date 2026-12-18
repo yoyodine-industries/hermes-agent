@@ -130,11 +130,11 @@ class SQLiteAdmissionRepository:
             return store.recover_session_inputs(self._store.holder(), epoch=epoch)
 
     def resolve_unknown(self, *, epoch: int, admission_id: str, generation: int, notice: str | None = None,
-                        captured: CapturedResult | None = None) -> AdmissionRecord:
+                        captured: CapturedResult | None = None, edge: str = "resolve") -> AdmissionRecord:
         with refused():
             return _record(store.resolve_unknown_session_input(
                 self._store.holder(), epoch=epoch, admission_id=admission_id, generation=generation, notice=notice,
-                _captured=None if captured is None else (captured.outcome, dict(captured.result))))
+                _captured=None if captured is None else (captured.outcome, dict(captured.result)), edge=edge))
 
     def compact_api_payloads(self, *, admission_ids: Sequence[str]) -> int:
         with refused():

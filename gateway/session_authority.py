@@ -963,7 +963,7 @@ class SessionAuthority:
         from persistence.authority.admissions import CapturedResult
         return await tracked_write(self, partial(
             store.admissions.resolve_unknown, epoch=self.epoch, admission_id=admission_id, generation=generation,
-            captured=None if prepared is None else CapturedResult(*prepared),
+            captured=None if prepared is None else CapturedResult(*prepared), edge='claim',
             # ``notice`` says the turn was interrupted: only when that is the outcome, never beside a
             # captured result this resolution commits as the turn's own answer.
             notice=notice),
