@@ -88,7 +88,9 @@ def test_first_boot_reports_nothing_and_claims_sentinel(tmp_path: Path) -> None:
     assert "start_time" in sentinel
 
 
-def test_clean_exit_then_boot_reports_nothing(tmp_path: Path) -> None:
+def test_clean_exit_then_boot_reports_the_previous_life(tmp_path: Path) -> None:
+    """A CLEAN prior life is reported too (``gateway.previous_exit``): "who stopped the gateway
+    and why" does not depend on the exit code, and a clean/forced life used to leave nothing."""
     record_startup(home=tmp_path)
     mark_exited(0, reason="graceful_shutdown", home=tmp_path)
 
@@ -98,7 +100,13 @@ def test_clean_exit_then_boot_reports_nothing(tmp_path: Path) -> None:
     assert sentinel["exit_reason"] == "graceful_shutdown"
 
     assert record_startup(home=tmp_path) is None
-    assert _exit_diag_records(tmp_path) == []
+    records = _exit_diag_records(tmp_path)
+    assert len(records) == 1
+    assert records[0]["tag"] == "gateway.previous_exit"
+    assert records[0]["exit_code"] == 0
+    assert records[0]["exit_reason"] == "graceful_shutdown"
+    assert records[0]["prior_phase"] == "exited"
+    assert records[0]["pid"] == os.getpid()
 
 
 # ---------------------------------------------------------------------------
@@ -132,10 +140,14 @@ def test_record_startup_persists_unclean_report_and_reclaims(tmp_path: Path) -> 
     assert evidence is not None
 
     records = _exit_diag_records(tmp_path)
-    assert len(records) == 1
-    assert records[0]["tag"] == "gateway.previous_unclean_exit"
-    assert records[0]["prior_pid"] == _DEAD_PID
-    assert records[0]["pid"] == os.getpid()
+    # The general row for the prior life, then the unclean-specific one (both before the claim).
+    assert [r["tag"] for r in records] == [
+        "gateway.previous_exit", "gateway.previous_unclean_exit"]
+    assert records[1]["prior_pid"] == _DEAD_PID
+    assert records[1]["pid"] == os.getpid()
+    assert records[0]["pid"] == _DEAD_PID
+    assert records[0]["prior_phase"] == "running"
+    assert records[0]["exit_reason"] == "unclean (no exit path ran)"
 
     # Sentinel reclaimed for the new life.
     sentinel = _read_sentinel(tmp_path)
@@ -334,8 +346,10 @@ def test_record_startup_carries_a_watchdog_exit_forward(tmp_path: Path) -> None:
     assert sentinel["prior_exit_reason"] == "loop_liveness_watchdog"
     assert sentinel["prior_host_memory_pressure"] == "critical"
     assert "prior_unclean_exit" not in sentinel
-    [record] = _exit_diag_records(tmp_path)
-    assert record["tag"] == "gateway.previous_watchdog_exit"
+    records = _exit_diag_records(tmp_path)
+    assert [r["tag"] for r in records] == [
+        "gateway.previous_exit", "gateway.previous_watchdog_exit"]
+    record = records[1]
     assert record["prior_pid"] == _DEAD_PID
     assert record["prior_exit_code"] == 75
     assert record["prior_exit_reason"] == "loop_liveness_watchdog"
@@ -349,7 +363,8 @@ def test_record_startup_carries_watchdog_exit_without_pressure(tmp_path: Path) -
     sentinel = _read_sentinel(tmp_path)
     assert sentinel["prior_exit_reason"] == "shutdown_watchdog"
     assert "prior_host_memory_pressure" not in sentinel
-    assert [r["tag"] for r in _exit_diag_records(tmp_path)] == ["gateway.previous_watchdog_exit"]
+    assert [r["tag"] for r in _exit_diag_records(tmp_path)] == [
+        "gateway.previous_exit", "gateway.previous_watchdog_exit"]
 
 
 def test_record_startup_graceful_exit_carries_no_exit_reason(tmp_path: Path) -> None:
@@ -359,7 +374,7 @@ def test_record_startup_graceful_exit_carries_no_exit_reason(tmp_path: Path) -> 
     sentinel = _read_sentinel(tmp_path)
     assert "prior_exit_reason" not in sentinel
     assert "prior_host_memory_pressure" not in sentinel
-    assert _exit_diag_records(tmp_path) == []
+    assert [r["tag"] for r in _exit_diag_records(tmp_path)] == ["gateway.previous_exit"]
 
 
 def test_record_startup_unclean_death_does_not_read_as_a_watchdog_exit(tmp_path: Path) -> None:
@@ -372,7 +387,8 @@ def test_record_startup_unclean_death_does_not_read_as_a_watchdog_exit(tmp_path:
     sentinel = _read_sentinel(tmp_path)
     assert sentinel["prior_unclean_exit"] is True
     assert "prior_exit_reason" not in sentinel
-    assert [r["tag"] for r in _exit_diag_records(tmp_path)] == ["gateway.previous_unclean_exit"]
+    assert [r["tag"] for r in _exit_diag_records(tmp_path)] == [
+        "gateway.previous_exit", "gateway.previous_unclean_exit"]
 
 
 def test_record_startup_ignores_a_watchdog_reason_without_an_exited_phase(tmp_path: Path) -> None:
@@ -380,4 +396,4 @@ def test_record_startup_ignores_a_watchdog_reason_without_an_exited_phase(tmp_pa
     _write_sentinel(tmp_path, {"pid": _DEAD_PID, "exit_code": 75, "exit_reason": "loop_liveness_watchdog"})
     record_startup(home=tmp_path)
     assert "prior_exit_reason" not in _read_sentinel(tmp_path)
-    assert _exit_diag_records(tmp_path) == []
+    assert [r["tag"] for r in _exit_diag_records(tmp_path)] == ["gateway.previous_exit"]

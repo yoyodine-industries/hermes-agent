@@ -63,7 +63,7 @@ async def serve_until_stop(runner):
     await restart_when_idle.await_idle(runner)
     GatewayShutdownMixin._restart_watcher_env()  # a detached restart builds its helper's environment
     if stop == "planned_sigterm":  # the CLI's planned stop: the planned-stop marker, then SIGTERM
-        write_planned_stop_marker(os.getpid())
+        write_planned_stop_marker(os.getpid(), requester={"kind": "cli_stop"}, stop_id="preload-stop")
         os.kill(os.getpid(), signal.SIGTERM)
         await runner.wait_for_shutdown()
 
