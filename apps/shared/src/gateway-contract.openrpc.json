@@ -52157,6 +52157,24 @@
           "$ref": "#/components/schemas/WorkerExecution"
         }
       }
+    },
+    {
+      "name": "worker.status",
+      "summary": "Read the owner's row for this execution: how a lost ACK for a non-replayable worker verb is confirmed, never by resending it.",
+      "params": [
+        {
+          "name": "params",
+          "schema": {
+            "$ref": "#/components/schemas/WorkerScopeParams"
+          }
+        }
+      ],
+      "result": {
+        "name": "result",
+        "schema": {
+          "$ref": "#/components/schemas/WorkerExecution"
+        }
+      }
     }
   ],
   "x-canonical-namespaces": [
