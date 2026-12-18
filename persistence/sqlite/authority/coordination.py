@@ -25,7 +25,7 @@ from persistence.authority.coordination import (
     COMPLETION_DELIVERIES, DELEGATION_CLAIM_STALE_SECONDS, DELEGATION_FAILURE_WINDOW_SECONDS,
     DELEGATION_MAX_DELIVERY_ATTEMPTS, DELEGATION_MAX_DURABLE_PENDING, DELEGATION_MAX_RETAINED_TERMINAL,
     DELEGATION_ORPHAN_STALE_SECONDS, DELEGATION_REPLAY_MAX_AGE_SECONDS, DELEGATION_RETENTION_SECONDS,
-    TURN_LEASE_SWEEP_GRACE_SECONDS, DelegationRecord, DelegationRecovery, DeliveryState, FinishedDelegationRow,
+    TURN_LEASE_SWEEP_GRACE_SECONDS, DelegationDeliveryRow, DelegationRecord, DelegationRecovery, DeliveryState, FinishedDelegationRow,
     HandoffState, HandoffStatus, InflightDelegation, OrphanCompletion, OwnerStamp, PendingCompletion, PendingHandoff,
     RecordedOwner,
 )
@@ -604,9 +604,24 @@ class SQLiteCoordinationRepository(DeliveryObligationVerbs, SubagentLedgerVerbs)
             cur = conn.execute("""UPDATE async_delegations SET delivery_claim=?, delivery_claimed_at=?,
                           delivery_attempts=delivery_attempts+1, updated_at=?
                    WHERE delegation_id=? AND delivery_state='pending'
+                     AND delivery_attempts < ?
                      AND (delivery_claim IS NULL OR delivery_claimed_at < ?)""",
-                (claim_id, now, now, delegation_id, now - DELEGATION_CLAIM_STALE_SECONDS))
-            return cur.rowcount == 1
+                (claim_id, now, now, delegation_id, DELEGATION_MAX_DELIVERY_ATTEMPTS,
+                 now - DELEGATION_CLAIM_STALE_SECONDS))
+            if cur.rowcount == 1:
+                return True
+            # The budget is enforced in the predicate of the verb that increments the counter:
+            # a claimant that dies holding the claim never releases, so only the claim bounds it.
+            # Converge a pending row already at the budget when its claim is free or expired.
+            converged = conn.execute("""UPDATE async_delegations SET delivery_state='dropped',
+                          delivery_claim=NULL, delivery_claimed_at=NULL, updated_at=?
+                   WHERE delegation_id=? AND delivery_state='pending' AND delivery_attempts>=?
+                     AND (delivery_claim IS NULL OR delivery_claimed_at < ?)""",
+                (now, delegation_id, DELEGATION_MAX_DELIVERY_ATTEMPTS,
+                 now - DELEGATION_CLAIM_STALE_SECONDS))
+            if converged.rowcount == 1:
+                _exhausted_warning(delegation_id)
+            return False
         with translated():
             return self._ledger_write(_do)
 
@@ -697,6 +712,20 @@ class SQLiteCoordinationRepository(DeliveryObligationVerbs, SubagentLedgerVerbs)
             delegation_id=delegation_id, origin_session=row[0], state=row[1], dispatched_at=row[2],
             completed_at=row[3], result=json.loads(row[4]) if row[4] else None,
             delivery_state=DeliveryState(row[5]), delivery_attempts=row[6], origin_session_id=row[7] or "")
+
+    def delegation_delivery_accounting(self) -> tuple[DelegationDeliveryRow, ...]:
+        def _read(conn):
+            return conn.execute("""SELECT delegation_id, state, delivery_state, delivery_attempts,
+                          updated_at, completed_at, dispatched_at
+                   FROM async_delegations ORDER BY delegation_id""").fetchall()
+        with translated():
+            rows = self._ledger_read(_read)
+        return tuple(DelegationDeliveryRow(
+            delegation_id=DelegationId(delegation_id), state=state,
+            delivery_state=DeliveryState(delivery_state), delivery_attempts=delivery_attempts or 0,
+            updated_at=updated_at, completed_at=completed_at, dispatched_at=dispatched_at)
+            for delegation_id, state, delivery_state, delivery_attempts, updated_at, completed_at,
+                dispatched_at in rows)
 
     # A session's delegations finished inside the failure window, newest first; the caller expands failed
     # tasks.

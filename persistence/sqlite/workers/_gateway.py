@@ -8,12 +8,13 @@ Process identity is verified by the caller before any of these runs; the verifie
 from functools import partial
 import hmac
 import json
+import logging
 import math
 import secrets
 import time
 
 from persistence.authority.coordination import (
-    COMPLETION_DELIVERIES, DELEGATION_COMPLETION_STATUSES, DELEGATION_EVENT_KEYS,
+    COMPLETION_DELIVERIES, DELEGATION_CLAIM_STALE_SECONDS, DELEGATION_COMPLETION_STATUSES, DELEGATION_EVENT_KEYS,
     DELEGATION_MAX_DELIVERY_ATTEMPTS, DELEGATION_ORIGIN_SOURCES, DELEGATION_ROUTE_KEYS, DELEGATION_TASK_KEYS,
 )
 from persistence.authority.vocabulary import admission_fingerprint
@@ -24,6 +25,8 @@ from session_rules.legacy_local import same_owner
 from ..authority._runtime import _admission, _epoch, _secret_digest, _session
 from ._receipt import apply_worker_receipt
 from ._runtime_workers import compact_terminal_receipts, descendant_range
+
+_delegation_logger = logging.getLogger("agent.subagents.background")
 
 
 def verify_claim(holder, params, claim):
@@ -280,7 +283,8 @@ def _read(holder, conn, session_id, payload, *, execution_id):
         {'result': json.loads(row['result_json']) if row['result_json'] else None}}
 
 
-# ``delegation.claim``: claim a finished delegation's pending delivery; each claim spends one attempt.
+# ``delegation.claim``: claim a finished delegation's pending delivery; each claim spends one attempt,
+# refused at the budget and converged to dropped in the same transaction.
 def _claim(holder, conn, session_id, payload, *, execution_id):
     _shape(payload, {'delegation_id', 'claim_id'})
     row = _owned(conn, session_id, execution_id, payload['delegation_id'])
@@ -290,9 +294,25 @@ def _claim(holder, conn, session_id, payload, *, execution_id):
         return {'value': False}
     changed = conn.execute('''UPDATE async_delegations SET delivery_claim=?,delivery_claimed_at=?,
         delivery_attempts=delivery_attempts+1,updated_at=? WHERE delegation_id=? AND delivery_state='pending'
+        AND delivery_attempts<?
         AND (delivery_claim IS NULL OR delivery_claimed_at < ?)''',
-        (payload['claim_id'], now, now, payload['delegation_id'], now - 300)).rowcount
-    return {'value': changed == 1}
+        (payload['claim_id'], now, now, payload['delegation_id'], DELEGATION_MAX_DELIVERY_ATTEMPTS,
+         now - DELEGATION_CLAIM_STALE_SECONDS)).rowcount
+    if changed == 1:
+        return {'value': True}
+    # Same predicate and convergence as CoordinationRepository.claim_delivery: a claimant that dies
+    # holding the claim never releases, so only the claim's own budget test bounds the retries.
+    converged = conn.execute('''UPDATE async_delegations SET delivery_state='dropped',
+        delivery_claim=NULL,delivery_claimed_at=NULL,updated_at=? WHERE delegation_id=?
+        AND delivery_state='pending' AND delivery_attempts>=?
+        AND (delivery_claim IS NULL OR delivery_claimed_at < ?)''',
+        (now, payload['delegation_id'], DELEGATION_MAX_DELIVERY_ATTEMPTS,
+         now - DELEGATION_CLAIM_STALE_SECONDS)).rowcount
+    if converged == 1:
+        _delegation_logger.warning("Async delegation %s exhausted its %d delivery attempts; "
+                                   "marking terminally dropped (result remains queryable).",
+                                   payload['delegation_id'], DELEGATION_MAX_DELIVERY_ATTEMPTS)
+    return {'value': False}
 
 
 # The ``delegation.ack``, ``drop``, ``defer`` and ``release`` updates of a claimed delivery.

@@ -53,6 +53,7 @@ __all__ = [
     "CoordinationRepository",
     "DelegationRecord",
     "DelegationRecovery",
+    "DelegationDeliveryRow",
     "DelegationState",
     "DeliveryState",
     "FailedObligationRow",
@@ -341,6 +342,20 @@ class DelegationRecord:
             raise ValueError("DelegationRecord.delegation_id must be non-empty")
         if self.delivery_attempts < 0:
             raise ValueError("DelegationRecord.delivery_attempts must be >= 0")
+
+
+@dataclass(frozen=True, slots=True)
+class DelegationDeliveryRow:
+    """One ledger row's delivery accounting, for the delivery-budget census: no payloads, just the
+    state, delivery state/attempts and the timestamps the drop-cause classification reads."""
+
+    delegation_id: DelegationId
+    state: str
+    delivery_state: DeliveryState
+    delivery_attempts: int
+    updated_at: float
+    completed_at: Optional[float]
+    dispatched_at: float
 
 
 @dataclass(frozen=True, slots=True)
@@ -641,6 +656,10 @@ class CoordinationRepository(SubagentLedger, Protocol):
 
     def get_delegation(self, *, delegation_id: DelegationId) -> Optional[DelegationRecord]:
         """The ledger row, or None."""
+        ...
+
+    def delegation_delivery_accounting(self) -> tuple[DelegationDeliveryRow, ...]:
+        """One read: every ledger row's delivery accounting (state, delivery state and attempts, timestamps), ordered by id."""
         ...
 
     def list_finished_delegations(self, *, origin_ui_session_id: str = '', parent_session_id: str = '', limit: int = 20, now: Optional[float] = None) -> tuple[FinishedDelegationRow, ...]:
