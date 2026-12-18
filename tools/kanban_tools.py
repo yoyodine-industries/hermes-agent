@@ -1114,6 +1114,17 @@ def _handle_block(args: dict, **kw) -> str:
                f"the completion judge will evaluate it.")
         due_at, window_policy = _due_args(args)
         caller_run_id = _worker_run_id(tid)
+        # The card ALREADY has a block record: this call is a RECORD correction, not a
+        # transition. Correct it in place — the original `blocked` event (and the card's
+        # blocked_at) must survive — instead of letting the classifier append a second
+        # `blocked` event or, worse, unblocking to re-block (which trips the loop breaker
+        # into triage carrying a loop verdict instead of the real cause).
+        if (task is not None and task.status == "blocked"
+                and any(e.kind == "blocked" for e in kb.list_events(conn, tid))
+                and kb.set_block_reason(conn, tid, reason=reason, kind=kind)):
+            return _ok_landed(kb, conn, tid, "blocked",
+                              block_kind=kb.get_task(conn, tid).block_kind,
+                              reason_updated_in_place=True)
         # A PARKED card has no run for anyone to own (card t_84f64ea9). The kernel's
         # classify-in-place branch (``kanban_db.block_task``: status=blocked,
         # block_kind IS NULL, current_run_id IS NULL, ``expected_run_id is None``) is
@@ -1139,6 +1150,16 @@ def _handle_block(args: dict, **kw) -> str:
         ok = kb.block_task(conn, tid, reason=reason, kind=kind, waits_on=waits_on or (),
                            due_at=due_at, window_policy=window_policy,
                            expected_run_id=expected_run_id)
+        if (not ok and kind is not None and task is not None
+                and task.status == "blocked" and task.block_kind is None
+                and task.current_run_id is None):
+            # A breaker-parked card has no `blocked` event yet: record the reason without
+            # inventing a re-block (block_task's classifier appends the audit event when a
+            # kind is supplied; this is the kind-less fallback).
+            if kb.set_block_reason(conn, tid, reason=reason, kind=kind):
+                return _ok_landed(kb, conn, tid, "blocked",
+                                  block_kind=kb.get_task(conn, tid).block_kind,
+                                  reason_updated_in_place=True)
         _check(ok, kb.live_row_refusal(
             conn, tid, caller_run_id=caller_run_id, verb="block"))
         landed_kind = kb.get_task(conn, tid).block_kind
