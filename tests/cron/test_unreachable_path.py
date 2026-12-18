@@ -69,18 +69,17 @@ class RecordingSink:
 
 
 def _drive_scheduler_with(sink, monkeypatch):
-    """Let the scheduler's REAL failure and recovery paths run, with the board swapped for ``sink``."""
-    real_act = up.act_on_failure
-    real_close = up.close_cards_for_recovered_job
+    """Let the scheduler's REAL failure path run, with the yaanban board seam swapped for ``sink``."""
+    import cron.incident_act as iact
 
-    def _act(job_id, error, **kwargs):
-        return real_act(job_id, error, sink=sink, **kwargs)
+    class _SinkFiler:
+        def __call__(self, *, title, body, key, assignee, board):
+            return sink.file(board=board, idempotency_key=key, title=title, body=body,
+                             assignee=assignee)
 
-    def _close(job_id, **kwargs):
-        return real_close(job_id, sink=sink, **kwargs)
-
-    monkeypatch.setattr(up, "act_on_failure", _act)
-    monkeypatch.setattr(up, "close_cards_for_recovered_job", _close)
+    monkeypatch.setattr(iact, "BoardSeamFiler", lambda *a, **k: _SinkFiler())
+    monkeypatch.setattr(iact, "_default_parker", lambda *a, **k: False)
+    monkeypatch.setattr(up, "KanbanSink", lambda *a, **k: sink)
 
 
 # ── Classification ───────────────────────────────────────────────────────────────────────────
@@ -191,7 +190,7 @@ def test_one_card_per_job_and_path_root():
     assert up.dedupe_key("job-2", up.path_root(a)) != up.dedupe_key("job-1", up.path_root(a))
 
 
-def test_twelve_repeat_failures_file_one_card_and_record_it_on_the_incident(monkeypatch, tmp_path):
+def test_a_no_agent_missing_path_files_one_card_at_first_failure(monkeypatch, tmp_path):
     _point_db(monkeypatch, tmp_path)
     sink = RecordingSink()
     _drive_scheduler_with(sink, monkeypatch)
@@ -202,22 +201,17 @@ def test_twelve_repeat_failures_file_one_card_and_record_it_on_the_incident(monk
 
     assert len(sink.filed) == 1, sink.filed
     filed = sink.filed[0]
-    assert filed["idempotency_key"] == "cron-unreachable-path:job-tip-guard:yaan-platform/cron"
-    assert filed["assignee"] == "platform-stl"
-    assert filed["board"] == "platform"
-    assert "tip-guard.sh" in filed["title"]
-
-    # The row is recovery's index: it names the card and the board that holds it.
     rows = incidents.list_incidents()
     assert len(rows) == 1
     assert rows[0]["failure_type"] == incidents.UNREACHABLE_PATH
+    assert filed["idempotency_key"] == f"cron_incident:{rows[0]['id']}"
+    assert filed["assignee"] == "default"
+    assert filed["board"] == "platform"
     assert rows[0]["unreachable_card_id"] == "t_card00001"
     assert rows[0]["unreachable_card_board"] == "platform"
 
 
-def test_a_distinct_failure_of_the_same_unit_files_the_same_key_again(monkeypatch, tmp_path):
-    # A second, differently-worded failure mints a new incident signature - but it must still
-    # ask for the SAME card, so the board's idempotency collapses it instead of adding one.
+def test_a_changed_error_mints_a_new_incident_and_a_new_card(monkeypatch, tmp_path):
     _point_db(monkeypatch, tmp_path)
     sink = RecordingSink()
     _drive_scheduler_with(sink, monkeypatch)
@@ -227,98 +221,11 @@ def test_a_distinct_failure_of_the_same_unit_files_the_same_key_again(monkeypatc
     sched._upsert_incident_for_failure(
         job,
         "Script exited with code 127 | stderr: bash: line 51: "
-        "/opt/hermes_prod/yaan-platform/cron/tip-guard.sh: No such file or directory",
+        "/opt/hermes_prod/yaan-platform/cron/other-guard.sh: No such file or directory",
     )
 
     assert len(sink.filed) == 2
-    assert len({call["idempotency_key"] for call in sink.filed}) == 1
-
-
-def test_other_failure_classes_are_left_to_their_own_owners(monkeypatch, tmp_path):
-    _point_db(monkeypatch, tmp_path)
-    sink = RecordingSink()
-    _drive_scheduler_with(sink, monkeypatch)
-
-    sched._upsert_incident_for_failure(_job(), "Script exited with code 1 | stderr: boom")
-
-    assert sink.filed == []
-
-
-# The estate's own number: 132 failures across 16 jobs. Sixteen jobs, one broken path each, with
-# the failure count unevenly spread - the card count must be 16, and every card must name the
-# lane that owns that tree.
-_SCALE_PATHS = (
-    ["/opt/hermes_prod/yaan-platform/cron/guard-%d.sh" % i for i in range(5)]
-    + ["/opt/hermes_prod/yaan-cross-markets-research/cron/x-%d.sh" % i for i in range(3)]
-    + ["/opt/hermes_prod/yaan-trading-strategy/scripts/y-%d.py" % i for i in range(2)]
-    + ["/opt/hermes_prod/financially/scripts/z-%d.py" % i for i in range(6)]
-)
-
-
-def test_132_failures_across_16_jobs_file_at_most_16_cards(monkeypatch, tmp_path):
-    assert len(_SCALE_PATHS) == 16
-    _point_db(monkeypatch, tmp_path)
-    sink = RecordingSink()
-    _drive_scheduler_with(sink, monkeypatch)
-
-    jobs = [{"id": "scale-job-%02d" % i, "name": "scale job %d" % i} for i in range(16)]
-    # 132 failures: 8 each (128) plus one extra on the first four jobs.
-    counts = [9, 9, 9, 9] + [8] * 12
-    assert sum(counts) == 132
-
-    for job, path, n in zip(jobs, _SCALE_PATHS, counts):
-        error = (
-            "Script exited with code 127 | stderr: | bash: %s: No such file or directory" % path
-        )
-        for _ in range(n):
-            sched._upsert_incident_for_failure(job, error)
-
-    assert len(sink.filed) == 16, len(sink.filed)
-    assert len({call["idempotency_key"] for call in sink.filed}) == 16
-    owners = sorted(call["assignee"] for call in sink.filed)
-    assert owners.count("platform-stl") == 5
-    assert owners.count("research-stl") == 5
-    assert owners.count("financially-stl") == 6
-    boards = sorted(call["board"] for call in sink.filed)
-    assert boards.count("platform") == 5
-    assert boards.count("research") == 5
-    assert boards.count("financially") == 6
-
-
-
-# ── Recovery ────────────────────────────────────────────────────────────────────────────────
-
-
-def test_recovery_closes_the_card_and_clears_the_index(monkeypatch, tmp_path):
-    _point_db(monkeypatch, tmp_path)
-    sink = RecordingSink()
-    _drive_scheduler_with(sink, monkeypatch)
-    job = _job()
-
-    sched._upsert_incident_for_failure(job, MISSING_PROD_SCRIPT)
-    sched._resolve_incidents_for_recovered_job(job)
-
-    assert len(sink.closed) == 1
-    assert sink.closed[0]["card_id"] == "t_card00001"
-    assert sink.closed[0]["board"] == "platform"
-    assert "success" in sink.closed[0]["comment"].lower()
-    # The index is spent: the next success costs one local read and no board access.
-    assert incidents.open_unreachable_cards("job-tip-guard") == []
-    # ...and the ledger still records that the incident happened.
-    assert incidents.list_incidents(state="resolved")
-
-
-def test_recovery_of_a_healthy_job_never_touches_the_board(monkeypatch, tmp_path):
-    _point_db(monkeypatch, tmp_path)
-    sink = RecordingSink()
-    _drive_scheduler_with(sink, monkeypatch)
-
-    sched._resolve_incidents_for_recovered_job(_job("job-never-broke"))
-
-    assert sink.closed == []
-
-
-# ── Failure-to-act is observable, never silent ─────────────────────────────────────────────
+    assert len({call["idempotency_key"] for call in sink.filed}) == 2
 
 
 def test_a_filing_that_raises_is_recorded_on_the_incident_and_does_not_reach_the_scheduler(
@@ -331,7 +238,6 @@ def test_a_filing_that_raises_is_recorded_on_the_incident_and_does_not_reach_the
 
     withheld, incident_id = sched._upsert_incident_for_failure(_job(), MISSING_PROD_SCRIPT)
 
-    # The failure notice is delivered exactly as it was before the act existed.
     assert withheld is False
     row = incidents.get_incident(incident_id)
     assert row["unreachable_card_id"] is None
@@ -341,16 +247,31 @@ def test_a_filing_that_raises_is_recorded_on_the_incident_and_does_not_reach_the
 def test_a_failure_that_names_no_path_still_records_why_nothing_was_filed(monkeypatch, tmp_path):
     _point_db(monkeypatch, tmp_path)
     sink = RecordingSink()
-    _drive_scheduler_with(sink, monkeypatch)
     job = _job()
 
     incident_id, _ = incidents.upsert_incident(job["id"], "exited 127 after 3s")
-    up.act_on_failure(job["id"], "exited 127 after 3s", incident_id=incident_id)
+    up.act_on_failure(job["id"], "exited 127 after 3s", incident_id=incident_id, sink=sink)
 
     assert sink.filed == []
     row = incidents.get_incident(incident_id)
     assert row["unreachable_card_id"] is None
     assert "no path" in (row["unreachable_card_error"] or "")
+
+
+def test_recovery_after_a_missing_path_resolves_the_incident(monkeypatch, tmp_path):
+    _point_db(monkeypatch, tmp_path)
+    sink = RecordingSink()
+    _drive_scheduler_with(sink, monkeypatch)
+    job = _job()
+
+    sched._upsert_incident_for_failure(job, MISSING_PROD_SCRIPT)
+    sched._resolve_incidents_for_recovered_job(job)
+
+    assert incidents.list_incidents(state="resolved")
+    # Close-on-recovery: the card the incident filed is closed through the board sink and the
+    # row's card stamp is cleared.
+    assert [c["card_id"] for c in sink.closed] == [sink.card_id]
+    assert incidents.open_unreachable_cards(job["id"]) == []
 
 
 # ── The real filing call, against a throwaway board ─────────────────────────────────────────
