@@ -4,97 +4,120 @@ The dashboard's ``hermes_sessions`` class shells out to this command instead of 
 prune predicate in its own SQL; a mirror drifted once and planned 260 sessions the runtime
 selected 0 of. So the command must answer with the runtime's own selection, in JSON, on
 stdout alone — and must never fall back to the human preview.
+
+Regression (card hermes-sessions-prune-nameerror-db-20261216): the CLI's move to the
+persistence handle left the census call on an undefined ``db`` name and the SQLite
+maintenance repository without the census verb, so every dry-run census (the disk-health
+apply leg's ``hermes_sessions`` class) died before reporting a single number. These tests
+drive the command against a real store.
 """
 
+import argparse
 import json
-import sys
-
-import pytest
+import time
 
 from hermes_cli.session_filters import build_prune_filters
+from hermes_cli.sessions_cmd import cmd_sessions
+from hermes_cli.subcommands.sessions import build_sessions_parser
+from persistence_assembly import profile_scope
 
 
-def _run(monkeypatch, argv_tail, census=None, seen=None):
-    import hermes_cli.main as main_mod
-    import hermes_state
+def _seed(monkeypatch, tmp_path, sessions):
+    """Seed a temp profile store; each row: (id, age_days, messages, archived, auto_archived, pinned)."""
+    from hermes_constants import get_hermes_home
+    from persistence.conversation.messages import NewMessage
+    from persistence.conversation.sessions import NewSession
+    from persistence.sqlite import SQLiteBackend
 
-    seen = seen if seen is not None else {}
-    census = census if census is not None else {
-        "cutoff": 1_700_000_000.0,
-        "selected_sessions": 3,
-        "selected_messages": 42,
-        "selected_ids": ["a", "b", "c"],
-        "past_window_sessions": 9,
-        "past_window_messages": 900,
-    }
+    home = get_hermes_home()
+    home.mkdir(parents=True, exist_ok=True)
+    scope = profile_scope(home=home)
+    backend = SQLiteBackend({scope.hermes_home_key: home / "state.db"})
+    store = backend.open(scope)
+    try:
+        for sid, age_days, messages, archived, auto_archived, pinned in sessions:
+            store.sessions.create(NewSession(session_id=sid, source="cli"))
+            for index in range(messages):
+                store.messages.append(sid, NewMessage(role="user", content=f"payload {index}"))
+            if pinned:
+                store.sessions.set_pinned(sid, True)
+            ts = time.time() - age_days * 86400.0
 
-    class FakeDB:
-        def retention_window_census(self, **kwargs):
-            seen["census_kwargs"] = kwargs
-            return dict(census)
+            def _age(conn, sid=sid, ts=ts, archived=archived, auto_archived=auto_archived):
+                conn.execute(
+                    "UPDATE sessions SET started_at=?, ended_at=?, last_activity_at=?, archived=?,"
+                    " auto_archived=? WHERE id=?",
+                    (ts, ts, ts, archived, auto_archived, sid),
+                )
+                conn.execute("UPDATE messages SET timestamp=? WHERE session_id=?", (ts, sid))
 
-        def list_prune_candidates(self, **kwargs):  # must NOT be reached
-            seen["candidates_called"] = True
-            return []
-
-        def count_open_prune_matches(self, **kwargs):
-            seen["candidates_called"] = True
-            return 0
-
-        def count_prune_matches(self, **kwargs):
-            return 0
-
-        def close(self):
-            pass
-
-    monkeypatch.setattr(hermes_state, "SessionDB", lambda *args, **kwargs: FakeDB())
-    monkeypatch.setattr(sys, "argv", ["hermes", "sessions", "prune", *argv_tail])
-    monkeypatch.setattr("builtins.input", lambda _prompt="": "y")
-    main_mod.main()
-    return seen
+            store.holder()._execute_write(_age)
+    finally:
+        backend.close()
+    return home
 
 
-def test_prune_dry_run_json_emits_the_runtime_census_only(monkeypatch, capsys):
-    seen = _run(monkeypatch, ["--dry-run", "--json", "--older-than", "7d"])
+def _run(monkeypatch, tmp_path, argv_tail, sessions=None):
+    from hermes_cli import sessions_owner
+
+    monkeypatch.setattr(sessions_owner, "live_owner", lambda: None)
+    if sessions is None:
+        sessions = [("20260101_000000_old001", 30.0, 2, 0, 0, False),
+                    ("20260109_000000_fresh1", 1.0, 1, 0, 0, False)]
+    _seed(monkeypatch, tmp_path, sessions)
+
+    parser = argparse.ArgumentParser(prog="hermes")
+    sub = parser.add_subparsers(dest="command")
+    build_sessions_parser(sub, cmd_sessions=cmd_sessions)
+    args = parser.parse_args(["sessions", "prune", *argv_tail])
+    return cmd_sessions(args, parser)
+
+
+def test_prune_dry_run_json_emits_the_runtime_census_only(monkeypatch, tmp_path, capsys):
+    rc = _run(monkeypatch, tmp_path, ["--dry-run", "--json", "--older-than", "7d"])
 
     out = capsys.readouterr().out
+    assert rc is None
     payload = json.loads(out)          # stdout is JSON and NOTHING else
-    assert payload["selected_sessions"] == 3
-    assert payload["selected_messages"] == 42
-    assert payload["selected_ids"] == ["a", "b", "c"]
-    assert payload["past_window_sessions"] == 9
-    assert payload["past_window_messages"] == 900
+    assert payload["selected_sessions"] == 1
+    assert payload["selected_messages"] == 2
+    assert payload["selected_ids"] == ["20260101_000000_old001"]
+    assert payload["past_window_sessions"] == 1
+    assert payload["past_window_messages"] == 2
     assert payload["action"] == "prune"
     assert "session(s) match" not in out
-    assert not seen.get("candidates_called"), "the census path must not re-derive the selection"
 
 
-def test_prune_json_asks_with_the_prune_filters_not_archive_ones(monkeypatch, capsys):
-    """The census must be asked with the SAME filters the apply leg would use."""
-    seen = _run(monkeypatch, ["--dry-run", "--json", "--older-than", "7d"])
-    kwargs = seen["census_kwargs"]
-    assert kwargs["archived"] is False        # "not archived" == not HUMAN-archived
-    assert kwargs["include_auto_archived"] is True   # runtime bookkeeping is eligible
-    assert kwargs["include_pinned"] is False
-    assert kwargs["lineage_tips_only"] is False      # whole lineages, like the prune
-    assert kwargs["whole_lineages"] is True
-    assert kwargs["last_active_before"] is not None
+def test_prune_json_uses_the_prune_eligibility_arms(monkeypatch, tmp_path, capsys):
+    """``--json --dry-run`` must plan from the same arms ``prune_sessions`` applies.
+
+    Auto-archived (runtime bookkeeping) is eligible; a human archive and a pin are not.
+    """
+    sessions = [
+        ("20260101_000001_plain", 30.0, 2, 0, 0, False),
+        ("20260101_000002_auto", 30.0, 2, 1, 1, False),
+        ("20260101_000003_manual", 30.0, 2, 1, 0, False),
+        ("20260101_000004_pinned", 30.0, 2, 0, 0, True),
+    ]
+    rc = _run(monkeypatch, tmp_path, ["--dry-run", "--json", "--older-than", "7d"], sessions)
+
+    payload = json.loads(capsys.readouterr().out)
+    assert rc is None
+    assert set(payload["selected_ids"]) == {"20260101_000001_plain", "20260101_000002_auto"}
+    assert payload["selected_sessions"] == 2
+    assert payload["selected_messages"] == 4
+    assert payload["past_window_sessions"] == 4
 
 
-def test_prune_json_without_dry_run_refuses_and_deletes_nothing(monkeypatch, capsys):
-    # --force walks past the live-holder guard (which otherwise refuses first and is not what
-    # this test is about), so the flag combination itself is what answers.
-    with pytest.raises(SystemExit) as exc:
-        _run(monkeypatch, ["--json", "--yes", "--force", "--older-than", "7d"])
-    assert exc.value.code == 1
+def test_prune_json_without_dry_run_refuses_and_deletes_nothing(monkeypatch, tmp_path, capsys):
+    rc = _run(monkeypatch, tmp_path, ["--json", "--yes", "--force", "--older-than", "7d"])
+    assert rc == 1
     captured = capsys.readouterr()
     assert "--dry-run" in (captured.err + captured.out), f"out={captured.out!r} err={captured.err!r}"
 
 
 def test_the_window_the_census_reports_is_the_one_the_prune_uses():
     """One definition of the window: the census' age arm is the prune's own cutoff."""
-    import time
-
     class Args:
         older_than = "7d"
 
