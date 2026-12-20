@@ -285,6 +285,10 @@ _PERSISTENCE_CAUSE_BY_TYPE = (
 )
 _PERSISTENCE_CAUSE_BY_PHRASE = (
     (("turn lease",), "turn_lease"),
+    # Harness loss, not store damage: the owner never ACKed a receipt (or was unreachable), so
+    # nothing about the store is known and `unknown` would mis-file the crash as a data fault.
+    (("worker_receipt_timeout",), "receipt_timeout"),
+    (("owner_unavailable",), "owner_unavailable"),
     (("closed by compression",), "compression_closed"),
     (("being compressed", "compression lease"), "compression"),
     # RPC-wrapped errors lose their exception type; retain the same sidecar/main-file split.
