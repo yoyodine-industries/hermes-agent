@@ -139,12 +139,16 @@ def _not_pinned_sql(alias: str = "s") -> str:
     return f"COALESCE({alias}.pinned, 0) = 0 AND {alias}.id NOT IN ({_PINNED_TAIL_SQL})"
 
 
-_PRUNE_FILTER_NAMES = frozenset(name for name, _, _ in _PRUNE_FILTERS) | {"archived", "include_pinned", "lineage_tips_only"}
+#: Prune's "not archived" means not HUMAN-archived: the auto-archive stamp is bookkeeping, not intent.
+_ARCHIVED_ELIGIBLE_SQL = "(s.archived = 0 OR COALESCE(s.auto_archived, 0) = 1)"
+
+_PRUNE_FILTER_NAMES = frozenset(name for name, _, _ in _PRUNE_FILTERS) | {
+    "archived", "include_pinned", "lineage_tips_only", "include_auto_archived"}
 
 
 def _prune_filter_where(*, archived: Optional[bool] = None, include_pinned: bool = False,
                         lineage_tips_only: bool = False, include_open: bool = False,
-                        **filters) -> tuple[str, list]:
+                        include_auto_archived: bool = False, **filters) -> tuple[str, list]:
     """Shared WHERE clause for bulk prune/archive selection (alias ``s``): ``_PRUNE_FILTERS``
     AND together, only ended sessions are ever candidates, ``archived`` is tri-state
     (None = both), ``*_like`` are case-insensitive substrings, the rest exact.
@@ -170,7 +174,12 @@ def _prune_filter_where(*, archived: Optional[bool] = None, include_pinned: bool
             clauses.extend(new_clauses)
             params.extend(new_params)
     if isinstance(archived, bool):
-        clauses.append(f"s.archived = {int(archived)}")
+        # ``archived=False`` + ``include_auto_archived`` selects what is not HUMAN-archived; the runtime's
+        # own auto-archive stays eligible (see _ARCHIVED_ELIGIBLE_SQL).
+        if archived is False and include_auto_archived:
+            clauses.append(_ARCHIVED_ELIGIBLE_SQL)
+        else:
+            clauses.append(f"s.archived = {int(archived)}")
     # Pinned is a durable "keep" flag: bulk prune/delete/archive exclude pinned rows unless opted in.
     if not include_pinned:
         clauses.append(_not_pinned_sql())
@@ -206,6 +215,9 @@ def _row_bytes_sql(holder) -> str:
 
 # The worktree reads wait at most this long on a busy store (less than the store's default read wait).
 _WORKTREE_READ_BUSY_S = 2.0
+
+#: Sessions per ``IN (...)`` batch in the retention census (SQLite's bound-parameter ceiling).
+_CENSUS_CHUNK = 500
 
 
 def _inside_tree(worktree_path: str):
@@ -388,6 +400,62 @@ class SQLiteSessionMaintenance(SessionPortability):
             session_id=SessionId(row["id"]), source=row["source"], title=row["title"], model=row["model"],
             started_at=row["started_at"], last_active=row["last_active"], ended_at=row["ended_at"],
             message_count=row["message_count"], archived=row["archived"]) for row in rows)
+
+    def retention_window_census(self, older_than_days: Optional[float] = None, source: Optional[str] = None, *,
+                                whole_lineages: bool = True, **filters) -> dict:
+        """What the retention window SELECTS, and what it still HOLDS (card t_0ee10a96).
+
+        One definition, asked twice. ``selected_*`` is exactly what ``prune_sessions`` would take under the
+        same filters -- the same ``_prune_where`` call, with the same whole-lineage rule -- and
+        ``past_window_*`` is every session and message past the same age line, kept or not. A carrier reads
+        its numbers here instead of re-typing the predicate, so an eligibility carve-out (the orphan-reap
+        fence, a human archive, a pin, a protected lineage) can never drift between the count a run PLANS
+        and the count the runtime ACTS on.
+
+        ``pruned=0`` with ``past_window_messages>0`` is a stall, not a clean window; a caller that records
+        only the first number cannot tell the two apart.
+        """
+        window = dict(filters)
+        where, params = _prune_where(older_than_days, source, window, whole_lineages=whole_lineages)
+        holder = self._store.holder()
+        with translated():
+            selected_ids = [str(row["id"]) for row in holder._read_all(
+                f"SELECT s.id FROM sessions s WHERE {where}", params)]
+            selected_messages = 0
+            for start in range(0, len(selected_ids), _CENSUS_CHUNK):
+                chunk = selected_ids[start:start + _CENSUS_CHUNK]
+                marks = ",".join("?" * len(chunk))
+                row = holder._read_one(
+                    f"SELECT COUNT(*) FROM messages WHERE session_id IN ({marks})", chunk)
+                selected_messages += int(row[0] if row is not None else 0)
+            age_sql, age_params = self._window_age_arms(window)
+            past_sessions = past_messages = 0
+            if age_sql is not None:
+                past_row = holder._read_one(
+                    f"SELECT COUNT(*) FROM sessions s WHERE {age_sql}", age_params)
+                past_sessions = int(past_row[0]) if past_row is not None else 0
+                message_row = holder._read_one(
+                    "SELECT COUNT(*) FROM messages WHERE session_id IN "
+                    f"(SELECT s.id FROM sessions s WHERE {age_sql})", age_params)
+                past_messages = int(message_row[0]) if message_row is not None else 0
+        return {
+            "cutoff": window.get("last_active_before", window.get("started_before")),
+            "selected_sessions": len(selected_ids),
+            "selected_messages": selected_messages,
+            "selected_ids": selected_ids,
+            "past_window_sessions": past_sessions,
+            "past_window_messages": past_messages,
+        }
+
+    @staticmethod
+    def _window_age_arms(filters: dict) -> tuple[Optional[str], list]:
+        """The age clause that defines "past the window" for the census, independent of eligibility:
+        activity, else start time, else nothing can be past an unbounded window."""
+        if filters.get("last_active_before") is not None:
+            return f"{_LAST_ACTIVE_SQL} < ?", [filters["last_active_before"]]
+        if filters.get("started_before") is not None:
+            return "s.started_at < ?", [filters["started_before"]]
+        return None, []
 
     def count_prune_matches(self, older_than_days: Optional[float] = None, source: Optional[str] = None, *,
                             criteria: PruneCriteria = PruneCriteria(), pinned_only: bool = False) -> int:
