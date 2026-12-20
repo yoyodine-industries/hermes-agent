@@ -26,6 +26,20 @@ def is_unattended(row) -> bool:
     if principal == CRON_PRINCIPAL_ID or principal.startswith('automation:'):
         return True
     payload = row.get('payload') or {}
+    # A FINITE turn is a one-shot execution with no interactive continuation: `admit_finite`
+    # refuses `unattended` unless `finite` is true, and the finite runner is the one-shot/API/
+    # automation path. Measured 2026-11-21: every unknown admission on this host (16 rows across
+    # 5 stores) was a seat-diddler pass submitted as `{"finite": true, ...}` with NO
+    # `unattended` key, so this predicate answered "attended" for the whole population and the
+    # release edge skipped every row it existed for. The marker that is always present is
+    # `finite`; requiring the caller to also remember `unattended` made the edge unreachable.
+    # ... EXCEPT a Kanban card attempt the dispatcher did not mark: the card's durable request
+    # id is ``kanban:<board/task/run>``, and an attempt committed before the trusted marker
+    # existed must keep pausing (test_card_admitted_before_the_marker_keeps_pausing_and_retries_cleanly).
+    # Checking the request id only narrows the settle, never widens it: a row carrying the
+    # marker still matches below.
+    if payload.get('finite') is True and not str(row.get('request_id') or '').startswith('kanban:'):
+        return True
     native = payload.get('native_text_v1') or {}
     # A webhook delivery: the provider already got its 202 and nobody can be asked to resend it.
     # A Kanban card attempt (#134889 KB-8): the dispatcher's marker, committed only by
@@ -50,7 +64,8 @@ def settle_recovered_unattended(store, epoch) -> int:
     for row in _unattended_unknown(store.admissions.list_unknown()):
         try:
             store.admissions.resolve_unknown(epoch=epoch, admission_id=row['admission_id'],
-                                             generation=row['generation'], notice=AUTOMATION_INTERRUPTED_NOTICE)
+                                             generation=row['generation'], notice=AUTOMATION_INTERRUPTED_NOTICE,
+                                             edge='boot')
         except AuthorityRefusal as exc:
             logger.warning('Lost automation admission %s left unknown: %s', row['admission_id'], exc.reason)
             continue

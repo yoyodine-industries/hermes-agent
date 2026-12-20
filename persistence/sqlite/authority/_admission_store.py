@@ -15,7 +15,7 @@ import uuid
 from persistence.authority.vocabulary import (
     ADMISSION_QUEUE_MAX, ADMITTED_REQUEST_CONFLICT, STEERING, admission_fingerprint, retry_input)
 from persistence.authority.admissions import raise_gate
-from persistence.core.errors import AuthorityRefusal
+from persistence.core.errors import AuthorityRefusal, UnknownExecution
 
 from ._admission_owner import authorize_admission, close_discarded_turn
 from ._runtime import (
@@ -151,6 +151,37 @@ def latest_session_admission(holder, *, session_id: str, payload_marker: str) ->
 
 _ANY_HEAD = object()
 
+#: The per-admission settlement receipt: ``state_meta[key]`` holds the resolution id, the edge
+#: that cleared it and the epoch. The unknown-input census prints it, so "settled once" is a
+#: read, not a memory.
+_RESOLUTION_KEY = 'session_input.resolution.v1.%s'
+
+
+def _resolution_id(admission_id: str, epoch: int, generation: int) -> str:
+    """A deterministic settlement id: the same admission settles to the same id, never twice."""
+    import hashlib
+    return 'res-' + hashlib.sha256(('%s:%s:%s' % (admission_id, epoch, generation))
+                                   .encode('utf-8')).hexdigest()[:16]
+
+
+def _named_ids(ids, limit=120):
+    """Name the blocking row ids in a refusal detail, bounded and never truncating an id."""
+    ids = [text for text in ids if isinstance(text, str) and text]
+    if not ids:
+        return None
+    shown, used = [], 0
+    for admission_id in ids:
+        cost = len(admission_id) + (1 if shown else 0)
+        reserve = len(f' (+{len(ids) - len(shown)} more)')
+        if shown and used + cost + reserve > limit:
+            break
+        shown.append(admission_id)
+        used += cost
+    text = ','.join(shown)
+    if len(shown) < len(ids):
+        text += f' (+{len(ids) - len(shown)} more)'
+    return text
+
 
 def claim_session_input(holder, *, epoch: int, session_id: str, gate=None, head=_ANY_HEAD) -> dict | bool | None:
     """Claim the FIFO head. ``gate`` (the owner's ``GateRefusal``, or a callable answered here on every attempt)
@@ -162,13 +193,27 @@ def claim_session_input(holder, *, epoch: int, session_id: str, gate=None, head=
         _epoch(conn, epoch)
         raise_gate(gate)
         session = _session(conn, session_id)
-        blocked = conn.execute("SELECT status FROM session_admissions WHERE target_session_id=? AND status IN ('started','unknown')", (session_id,)).fetchall()
-        if any(row[0] == 'unknown' for row in blocked):
-            raise AuthorityRefusal('unknown_execution')
-        from ..workers._runtime_workers import worker_states
+        blocked = conn.execute("SELECT seq,admission_id,status FROM session_admissions WHERE target_session_id=? AND status IN ('started','unknown') ORDER BY seq", (session_id,)).fetchall()
+        stuck = next((row for row in blocked if row['status'] == 'unknown'), None)
+        if stuck is not None:
+            # Name BOTH the admission id an operator retires and the seq/clearing state the drain
+            # reasons about, so a blocked session is distinguishable from a bug.
+            unknown_ids = [row['admission_id'] for row in blocked if row['status'] == 'unknown']
+            exc = UnknownExecution('admission', _named_ids(unknown_ids) or '')
+            exc.field = 'admission_id'
+            exc.detail = '%s; seq=%s cleared_by=none' % (_named_ids(unknown_ids), stuck['seq'])
+            raise exc
+        from ..workers._runtime_workers import runtime_lineage, worker_states
         workers = worker_states(conn, session_id)
         if 'unknown' in workers:
-            raise AuthorityRefusal('unknown_execution')
+            worker_ids = [row[0] for row in conn.execute(
+                "SELECT DISTINCT execution_id FROM worker_executions WHERE session_id IN "
+                "(SELECT value FROM json_each(?)) AND status='unknown' ORDER BY execution_id",
+                (json.dumps(sorted(runtime_lineage(conn, session_id))),)).fetchall()]
+            exc = UnknownExecution('execution', _named_ids(worker_ids) or '')
+            exc.field = 'execution_id'
+            exc.detail = '%s; seq=- cleared_by=none' % _named_ids(worker_ids)
+            raise exc
         if blocked or workers:
             return None
         row = conn.execute("SELECT * FROM session_admissions WHERE target_session_id=? AND status='queued' ORDER BY seq LIMIT 1", (session_id,)).fetchone()
@@ -404,7 +449,7 @@ def _canonical_chain(conn, session_id):
 
 
 def resolve_unknown_session_input(holder, *, epoch: int, admission_id: str, generation: int,
-                                  notice=None, _captured=None) -> dict:
+                                  notice=None, _captured=None, edge: str = 'resolve') -> dict:
     """Explicit operator acknowledgement; resolves uncertainty, never requeues it.
 
     The discarded turn's transcript boundary commits in this same write, so the FIFO can never advance past an
@@ -438,5 +483,13 @@ def resolve_unknown_session_input(holder, *, epoch: int, admission_id: str, gene
         conn.execute("UPDATE session_admissions SET status='terminal',outcome=? WHERE admission_id=?",
                      (outcome, admission_id))
         conn.execute('UPDATE sessions SET runtime_revision=runtime_revision+1 WHERE id=?', (row['target_session_id'],))
+        # THE SETTLE'S OWN RECEIPT, committed with it: which edge cleared which row, at which
+        # epoch. The id is derived from (admission, epoch, generation), so a double-run rewrites
+        # the same id instead of minting a second settlement.
+        conn.execute('INSERT INTO state_meta(key,value) VALUES(?,?) '
+                     'ON CONFLICT(key) DO UPDATE SET value=excluded.value',
+                     (_RESOLUTION_KEY % admission_id,
+                      _json({'resolution_id': _resolution_id(admission_id, epoch, row['generation']),
+                             'edge': edge, 'epoch': epoch, 'seq': row['seq'], 'outcome': outcome})))
         return _row(_admission(conn, admission_id))
     return holder._execute_write(write)
