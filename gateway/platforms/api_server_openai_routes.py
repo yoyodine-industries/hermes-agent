@@ -858,6 +858,12 @@ class OpenAICompatRoutesMixin:
             ThreadSafeAsyncQueue, _api_request_profile, _chat_usage_payload, _coerce_request_bool,
             _content_has_visible_payload, _derive_chat_session_id, _error_response, _invalid_request,
             _openai_error, _redact_api_error_text, _request_route_label, _resolve_media_to_data_urls)
+        # An agent-serving door starts NEW agent work exactly like the peer transports do, so it
+        # owes the same per-identity ESTOP gate (t_7f6ccfc6): a scoped lockdown that leaves this
+        # route ungated is a way straight past the pause. Refused BEFORE any agent slot is spent.
+        held = self._estop_peer_refusal()
+        if held is not None:
+            return held
         # Bound total in-flight agent runs (configurable; #7483).
         limited = self._concurrency_limited_response(route=_request_route_label(request))
         if limited is not None:
@@ -1369,6 +1375,12 @@ class OpenAICompatRoutesMixin:
             ThreadSafeAsyncQueue, _coerce_request_bool,
             _error_response, _invalid_request, _redact_api_error_text,
             _request_route_label, _resolve_media_to_data_urls, _responses_usage_payload)
+        # Same door class as /v1/chat/completions: NEW agent work, so the same ESTOP gate — the
+        # allowlisted identity is served, every other lane is refused while the hold is live
+        # (t_7f6ccfc6). Paid before the request spends an agent slot.
+        held = self._estop_peer_refusal()
+        if held is not None:
+            return held
         # Bound total in-flight agent runs (configurable; #7483).
         limited = self._concurrency_limited_response(route=_request_route_label(request))
         if limited is not None:
