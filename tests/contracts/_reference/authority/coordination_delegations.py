@@ -23,6 +23,7 @@ from persistence.authority.coordination import (
     DELEGATION_ORPHAN_STALE_SECONDS,
     DELEGATION_REPLAY_MAX_AGE_SECONDS,
     DELEGATION_RETENTION_SECONDS,
+    DelegationDeliveryRow,
     DelegationRecord,
     DelegationRecovery,
     DeliveryState,
@@ -317,6 +318,13 @@ class DelegationLedger:
             dispatched_at=row["dispatched_at"], completed_at=row["completed_at"], result=copy.deepcopy(row["result"]),
             delivery_state=DeliveryState(row["delivery_state"]), delivery_attempts=row["delivery_attempts"],
             origin_session_id=row["origin_session_id"] or "")
+
+    def delegation_delivery_accounting(self) -> tuple[DelegationDeliveryRow, ...]:
+        return tuple(DelegationDeliveryRow(
+            delegation_id=DelegationId(row["delegation_id"]), state=row["state"],
+            delivery_state=DeliveryState(row["delivery_state"]), delivery_attempts=row["delivery_attempts"],
+            updated_at=row["updated_at"], completed_at=row["completed_at"], dispatched_at=row["dispatched_at"])
+            for _key, row in sorted(self._ledger().items()))
 
     def list_finished_delegations(self, *, origin_ui_session_id: str = '', parent_session_id: str = '', limit: int = 20, now: Optional[float] = None) -> tuple[FinishedDelegationRow, ...]:
         selectors = [(column, value) for column, value in (("origin_ui_session_id", origin_ui_session_id), ("parent_session_id", parent_session_id)) if value]
