@@ -12,24 +12,60 @@ green.
 
 So the runtime answers, in one call, both halves of the class record: what the prune SELECTS
 (``selected_*``) and what the window still HOLDS (``past_window_*``). These tests drive the
-real :class:`SessionDB` and the real predicate.
+real persistence store and the real predicate.
 """
 
 import time
 
 import pytest
 
-from hermes_state import SessionDB
+
+class _StoreDb:
+    """The couple of verbs these oracles drive, on the spine's real store. No legacy façade."""
+
+    def __init__(self, tmp_path):
+        from persistence import ProfileScope
+        from persistence.sqlite import SQLiteBackend
+
+        home = tmp_path / "profiles" / "retention-census"
+        home.mkdir(parents=True, exist_ok=True)
+        scope = ProfileScope(name="retention-census", profile_dir=home)
+        self.backend = SQLiteBackend({scope.hermes_home_key: home / "state.db"})
+        self.store = self.backend.open(scope)
+        self.holder = self.store.holder()
+        self.media_root = tmp_path
+
+    def create_session(self, sid, source="cli"):
+        from persistence.conversation.sessions import NewSession
+        self.store.sessions.create(NewSession(session_id=sid, source=source))
+
+    def append_message(self, sid, role, content):
+        from persistence.conversation.messages import NewMessage
+        self.store.messages.append(sid, NewMessage(role=role, content=content))
+
+    def set_session_pinned(self, sid, pinned):
+        self.store.sessions.set_pinned(sid, pinned)
+
+    def retention_window_census(self, older_than_days=7, *, archived=False, include_auto_archived=True):
+        return self.store.maintenance.retention_window_census(
+            older_than_days=older_than_days, archived=archived,
+            include_auto_archived=include_auto_archived)
+
+    def prune_sessions(self, older_than_days=7, *, archived=False, include_auto_archived=True):
+        from persistence.housekeeping.maintenance import PruneCriteria
+        result = self.store.maintenance.prune_sessions(
+            older_than_days=older_than_days,
+            criteria=PruneCriteria(archived=archived, include_auto_archived=include_auto_archived),
+            media_root=str(self.media_root))
+        return result.count
+
+    def get_session(self, sid):
+        return self.store.sessions.get(sid)
 
 
 @pytest.fixture()
 def db(tmp_path):
-    d = SessionDB(tmp_path / "state.db")
-    yield d
-    try:
-        d.close()
-    except Exception:
-        pass
+    return _StoreDb(tmp_path)
 
 
 def _mk(db, sid, *, activity_days=100.0, ended_days=None, messages=2, archived=0,
@@ -50,14 +86,14 @@ def _mk(db, sid, *, activity_days=100.0, ended_days=None, messages=2, archived=0
              else time.time() - ended_days * 86400.0)
     message_ts = (activity if message_age_days is None
                   else time.time() - message_age_days * 86400.0)
-    with db._lock:
-        db._conn.execute(
+    def _age(conn):
+        conn.execute(
             "UPDATE sessions SET started_at=?, ended_at=?, end_reason=?, last_activity_at=?,"
             " archived=?, auto_archived=? WHERE id=?",
             (activity, ended, end_reason, activity, archived, auto_archived, sid),
         )
-        db._conn.execute("UPDATE messages SET timestamp=? WHERE session_id=?", (message_ts, sid))
-        db._conn.commit()
+        conn.execute("UPDATE messages SET timestamp=? WHERE session_id=?", (message_ts, sid))
+    db.holder._execute_write(_age)
     return sid
 
 
