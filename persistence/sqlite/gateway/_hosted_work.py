@@ -297,12 +297,28 @@ def source_prefix_locked(conn, room_id, authority, seq):
         span = at_sequence(spans, count)
         actor = json.loads(event["actor_json"])
         boundary = span.epoch > 1 and count == span.from_seq
-        if (event["seq"] != count or event["authority_epoch"] != span.epoch
-                or (actor.get("kind") == "gateway" and actor.get("id") != span.gateway_id)
-                or (event["kind"] in TRANSFER_KINDS) != boundary):
-            raise WorkRecordPrefixError("work record history prefix is not verified")
+        if event["seq"] != count:
+            raise WorkRecordPrefixError(
+                f"work record history prefix is not verified: room {room_id} seq {count}: "
+                f"event seq {event['seq']} is out of order; the log is missing seq {count}")
+        if event["authority_epoch"] != span.epoch:
+            raise WorkRecordPrefixError(
+                f"work record history prefix is not verified: room {room_id} seq {count}: "
+                f"{event['kind']} carries authority epoch {event['authority_epoch']} but the committed authority "
+                f"history puts seq {count} in epoch {span.epoch} (gateway {span.gateway_id}, from seq {span.from_seq})")
+        if actor.get("kind") == "gateway" and actor.get("id") != span.gateway_id:
+            raise WorkRecordPrefixError(
+                f"work record history prefix is not verified: room {room_id} seq {count}: "
+                f"{event['kind']} was written by gateway {actor.get('id')} but seq {count} belongs to "
+                f"{span.gateway_id} (epoch {span.epoch})")
+        if (event["kind"] in TRANSFER_KINDS) != boundary:
+            raise WorkRecordPrefixError(
+                f"work record history prefix is not verified: room {room_id} seq {count}: "
+                f"{event['kind']} at seq {count} is not the committed start of a new authority span "
+                f"(epoch {span.epoch} starts at seq {span.from_seq})")
     if count != seq:
-        raise WorkRecordPrefixError("work record history prefix is unavailable")
+        raise WorkRecordPrefixError(
+            f"work record history prefix is unavailable: room {room_id} holds {count} events through seq {seq}")
     return spans, digest(history)
 
 
@@ -389,9 +405,10 @@ def capture_transition_locked(conn: sqlite3.Connection, room_id: str) -> None:
         capture_locked(conn, room_id=room_id, local_gateway_id=owner[0])
     except InvalidStoredWorkRecord:
         logger.warning("Hosted work evidence invalid for room %s", room_id)
-    except (WorkRecordError, sqlite3.Error):
+    except (WorkRecordError, sqlite3.Error) as exc:
         conn.execute("ROLLBACK TO work_transition_capture")
-        logger.warning("Hosted work evidence unavailable for room %s", room_id, exc_info=True)
+        logger.warning(
+            "Hosted work evidence unavailable for room %s: %s", room_id, exc, exc_info=True)
     finally:
         conn.execute("RELEASE work_transition_capture")
 
