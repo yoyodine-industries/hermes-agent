@@ -118,6 +118,10 @@ class PruneCriteria:
     min_tool_calls: Optional[int] = None
     max_tool_calls: Optional[int] = None
     archived: Optional[bool] = None
+    #: Prune only: a prune's "not archived" means NOT HUMAN-ARCHIVED. The runtime's own auto-archive
+    #: is bookkeeping, not intent, so excluding it made the selection a structural zero on any store
+    #: whose auto_archive_days is shorter than its retention window (ruling t_0ee10a96 L1).
+    include_auto_archived: bool = False
     include_pinned: bool = False
     lineage_tips_only: bool = False
     include_open: bool = False
@@ -358,6 +362,14 @@ class SessionMaintenance(Protocol):
 
     def list_prune_candidates(self, older_than_days: Optional[float] = None, source: Optional[str] = None, *, criteria: PruneCriteria = PruneCriteria(), whole_lineages: bool = False) -> tuple[PruneCandidate, ...]:
         """The matching rows ordered by recency then ``started_at``; ``whole_lineages`` applies the prune's ancestor rule."""
+        ...
+
+    def retention_window_census(self, older_than_days: Optional[float] = None, source: Optional[str] = None, *,
+                                whole_lineages: bool = True, **filters) -> dict:
+        """What the retention window SELECTS and what it still HOLDS: ``selected_*`` is exactly the set
+        ``prune_sessions`` would take under the same filters (same predicate, same whole-lineage rule) and
+        ``past_window_*`` is everything past the same age line, kept or not. A carrier reads its numbers
+        here instead of re-typing the predicate, so a planned count cannot disagree with the acted one."""
         ...
 
     def count_prune_matches(self, older_than_days: Optional[float] = None, source: Optional[str] = None, *, criteria: PruneCriteria = PruneCriteria(), pinned_only: bool = False) -> int:
