@@ -56,7 +56,7 @@ def _tick_failing(job, tmp_path, deliveries, error="boom unrelated", *, settle=F
     def fake_deliver(execution_id, jb, content, **kwargs):
         deliveries.append(content)
         if settle and kwargs.get("for_failure"):
-            sched._mark_incident_alerted(jb.get("_failure_incident_id"))
+            sched._mark_incident_alerted(jb.get("_failure_incident_id"), jb)
         return {"status": "pending"}
 
     with cron_jobs.use_cron_store(tmp_path), \
@@ -251,20 +251,41 @@ def test_missing_db_no_crash(monkeypatch, tmp_path):
 
 
 def test_repeat_failure_alerts_once_then_reminds_after_cooldown(monkeypatch, tmp_path, cron_owner):
-    """Same job + same error: the first failing run delivers, the repeat is withheld (but still
-    recorded as a run), one reminder goes out once ``cron.failure_repeat_alert_hours`` has
-    elapsed, and a green run re-arms the signature so the same error alerts again."""
+    """A repeat failure that reached an owner (act filed a card) alerts once, is silent inside
+    the cooldown (one reminder once ``cron.failure_repeat_alert_hours`` has elapsed), and a
+    green run re-arms the signature so the same error alerts again."""
+    import cron.incident_act as iact
+    import cron.unreachable_path as up
+
     inc = _point_db(monkeypatch, tmp_path)
     deliveries = []
     # A real (non-local) lane: the ping leaves the process, so the incident is marked alerted.
     job = _job()
+
+    class _FakeFiler:
+        def __call__(self, *, title, body, key, assignee, board):
+            return "t_card_0001"
+
+    class _NoCloseSink:
+        def close(self, *a, **k):
+            return False
+
+    # The act files through the (swapped) board seam and parks without touching a real job;
+    # recovery's card-close uses the swapped sink, never the fleet's board.
+    monkeypatch.setattr(iact, "BoardSeamFiler", lambda *a, **k: _FakeFiler())
+    monkeypatch.setattr(iact, "_default_parker", lambda *a, **k: True)
+    monkeypatch.setattr(up, "KanbanSink", lambda *a, **k: _NoCloseSink())
+
     with cron_jobs.use_cron_store(tmp_path):
         cron_jobs.save_jobs([job])
-        _tick_failing(job, tmp_path, deliveries, error="repeat boom", settle=True)
-        _tick_failing(job, tmp_path, deliveries, error="repeat boom", settle=True)
+        _tick_failing(job, tmp_path, deliveries, error="config validation failed: missing prompt",
+                      settle=True)
+        _tick_failing(job, tmp_path, deliveries, error="config validation failed: missing prompt",
+                      settle=True)
         assert len(deliveries) == 1, "an alerted signature must not re-ping on every run"
         rows = inc.list_incidents()
         assert len(rows) == 1 and rows[0]["state"] == "alerted" and rows[0]["alerted_at"]
+        assert rows[0]["unreachable_card_id"] == "t_card_0001"
         stored = next(j for j in cron_jobs.load_jobs() if j["id"] == job["id"])
         assert stored["last_status"] == "error", "the withheld run is still recorded"
 
@@ -272,13 +293,16 @@ def test_repeat_failure_alerts_once_then_reminds_after_cooldown(monkeypatch, tmp
         stale = (_hermes_now() - timedelta(hours=7)).isoformat()
         with inc._transaction() as conn:
             conn.execute("UPDATE cron_incidents SET alerted_at=?", (stale,))
-        _tick_failing(job, tmp_path, deliveries, error="repeat boom", settle=True)
-        _tick_failing(job, tmp_path, deliveries, error="repeat boom", settle=True)
+        _tick_failing(job, tmp_path, deliveries, error="config validation failed: missing prompt",
+                      settle=True)
+        _tick_failing(job, tmp_path, deliveries, error="config validation failed: missing prompt",
+                      settle=True)
         assert len(deliveries) == 2, "one reminder after the cooldown, not one per run"
 
         # Recovery re-arms: the same error after a green run alerts immediately.
         sched._resolve_incidents_for_recovered_job(job)
-        _tick_failing(job, tmp_path, deliveries, error="repeat boom", settle=True)
+        _tick_failing(job, tmp_path, deliveries, error="config validation failed: missing prompt",
+                      settle=True)
         assert len(deliveries) == 3
         assert inc.count_incidents() == 1
 
@@ -346,6 +370,42 @@ def test_mark_incident_alerted_sets_state_never_resurrects(monkeypatch, tmp_path
     # Best-effort: bad/missing ids never raise.
     sched._mark_incident_alerted(None)
     sched._mark_incident_alerted("nonexistent")
+
+
+def test_below_threshold_and_filing_failure_do_not_mark_alerted(monkeypatch, tmp_path):
+    """Only an act that reached an owner (acted + card id) may move an incident to alerted."""
+    from dataclasses import asdict
+
+    import cron.incident_act as iact
+
+    inc = _point_db(monkeypatch, tmp_path)
+    inc_id, _ = inc.upsert_incident("job-1", "boom")
+    row = inc.get_incident(inc_id)
+
+    # Below threshold: the transient class declines at failure 1 of 3.
+    below = iact.act_on_incident(row, {"id": "job-1", "failure_streak": 0}, {})
+    assert below.acted is False and below.card_id is None
+    sched._mark_incident_alerted(inc_id, {"id": "job-1", "_incident_act": asdict(below)})
+    assert inc.get_incident(inc_id)["state"] == "detected"
+
+    # Filing failed: the act ran at the threshold but no owner was reached.
+    def failing_filer(**kwargs):
+        raise RuntimeError("board down")
+
+    failed = iact.act_on_incident(
+        row, {"id": "job-1", "failure_streak": 10}, {},
+        filer=failing_filer, parker=lambda *a: True)
+    assert failed.acted is False and failed.card_id is None and failed.error
+    sched._mark_incident_alerted(inc_id, {"id": "job-1", "_incident_act": asdict(failed)})
+    assert inc.get_incident(inc_id)["state"] == "detected"
+
+    # An act that filed its card is what reaches an owner and may mark alerted.
+    filed = iact.act_on_incident(
+        row, {"id": "job-1", "failure_streak": 10}, {},
+        filer=lambda **k: "t_card_0001", parker=lambda *a: True)
+    assert filed.acted is True and filed.card_id == "t_card_0001"
+    sched._mark_incident_alerted(inc_id, {"id": "job-1", "_incident_act": asdict(filed)})
+    assert inc.get_incident(inc_id)["state"] == "alerted"
 
 
 def test_best_effort_incident_store_failure_returns_false(monkeypatch, tmp_path):
