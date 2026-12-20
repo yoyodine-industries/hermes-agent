@@ -872,7 +872,7 @@ def _cmd_prune_or_archive(args, action, *, persistence=None):
             print("Error: --json reports a census; it requires --dry-run (nothing is deleted).",
                   file=sys.stderr)
             return 1
-        census = db.retention_window_census(**filters, whole_lineages=True)
+        census = persistence.maintenance.retention_window_census(**filters, whole_lineages=True)
         census["action"] = action
         census["filters"] = describe_filters(filters)
         print(json.dumps(census, sort_keys=True, default=str))
