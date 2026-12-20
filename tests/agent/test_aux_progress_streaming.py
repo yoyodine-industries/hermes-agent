@@ -267,6 +267,37 @@ class TestAggregateChatStream:
         assert result.choices[0].message.content == "ok"
         assert closed == [True]
 
+    @pytest.mark.parametrize("timings_on_extra", [False, True])
+    def test_stream_timings_are_preserved_on_aggregated_response(self, timings_on_extra):
+        """Terminal stream chunks carry mlx-serve timings; the aggregated response keeps them."""
+        timings = {
+            "prompt_n": 25724,
+            "cached_n": 0,
+            "prompt_ms": 39587.5,
+            "prompt_per_second": 649.8,
+            "predicted_n": 3024,
+            "predicted_ms": 49411.8,
+            "predicted_per_second": 61.2,
+        }
+        usage = {"prompt_tokens": 25724, "completion_tokens": 3024, "total_tokens": 28748}
+        final_chunk = SimpleNamespace(
+            id="c1", model="m1", choices=[], usage=usage,
+            **({"model_extra": {"timings": timings}} if timings_on_extra else {"timings": timings}),
+        )
+        chunks = [
+            _chunk(content="ok", finish_reason="stop"),
+            final_chunk,
+        ]
+        result = _aggregate_chat_stream(iter(chunks))
+        assert result.choices[0].message.content == "ok"
+        assert result.usage == usage
+        assert result.timings == timings
+
+    def test_stream_timings_absent_still_returns_response(self):
+        result = _aggregate_chat_stream(iter([_chunk(content="ok", finish_reason="stop")]))
+        assert result.choices[0].message.content == "ok"
+        assert result.timings is None
+
     @staticmethod
     def _sse_server(gates: dict):
         """Loopback HTTP/1.1 keepalive SSE endpoint; the request's ``model`` picks the script."""

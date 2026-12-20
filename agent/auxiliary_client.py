@@ -6947,7 +6947,7 @@ class _ChatStreamAccumulator:
         self.reasoning_parts: list[str] = []
         self.reasoning_details: list[Any] = []
         self.tool_calls_acc: dict[int, dict[str, Any]] = {}
-        self.finish_reason = self.usage = None
+        self.finish_reason = self.usage = self.timings = None
         self.resp_id = ""
         self.resp_model = model or ""
 
@@ -7017,6 +7017,16 @@ class _ChatStreamAccumulator:
         chunk_usage = getattr(chunk, "usage", None)
         if chunk_usage:
             self.usage = chunk_usage
+        # Some OpenAI-compatible providers attach non-standard timing telemetry
+        # (mlx-serve's ``timings``) to the terminal stream chunk. Keep it on the
+        # synthesized response so callers can report prefill/decode throughput.
+        chunk_timings = getattr(chunk, "timings", None)
+        if chunk_timings is None:
+            model_extra = getattr(chunk, "model_extra", None)
+            if isinstance(model_extra, dict):
+                chunk_timings = model_extra.get("timings")
+        if chunk_timings:
+            self.timings = chunk_timings
         if progress is not None:
             # llama-server is still reading the prompt: new tokens read keep the compression fence
             # alive. It is no first token, so the stream watchdog keeps its pre-token patience: a
@@ -7067,7 +7077,7 @@ class _ChatStreamAccumulator:
         )
         choice = SimpleNamespace(index=0, message=message, finish_reason=self.finish_reason or "stop")
         return SimpleNamespace(id=self.resp_id, model=self.resp_model, object="chat.completion",
-                               choices=[choice], usage=self.usage)
+                               choices=[choice], usage=self.usage, timings=self.timings)
 
 
 async def _aggregate_chat_stream_async(
