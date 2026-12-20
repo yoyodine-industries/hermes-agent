@@ -10,23 +10,60 @@ The boundary the fix draws: MANUAL archive is operator intent and stays exempt; 
 BOOKKEEPING (``auto_archived=1``) becomes eligible. Pinning and liveness keep their rows, and
 ``list`` semantics do not move — only the delete path gains the arm.
 
-These drive the real SessionDB (temp file DB).
+These drive the real persistence store (temp file DB).
 """
 import time
 
 import pytest
 
-from hermes_state import SessionDB
+
+class _StoreDb:
+    """The verbs these oracles drive, on the spine's real store. No legacy façade."""
+
+    def __init__(self, tmp_path):
+        from persistence import ProfileScope
+        from persistence.sqlite import SQLiteBackend
+
+        home = tmp_path / "profiles" / "prune-auto-archived"
+        home.mkdir(parents=True, exist_ok=True)
+        scope = ProfileScope(name="prune-auto-archived", profile_dir=home)
+        self.backend = SQLiteBackend({scope.hermes_home_key: home / "state.db"})
+        self.store = self.backend.open(scope)
+        self.holder = self.store.holder()
+        self.media_root = tmp_path
+
+    def create_session(self, sid, source="cli"):
+        from persistence.conversation.sessions import NewSession
+        self.store.sessions.create(NewSession(session_id=sid, source=source))
+
+    def append_message(self, sid, role, content):
+        from persistence.conversation.messages import NewMessage
+        self.store.messages.append(sid, NewMessage(role=role, content=content))
+
+    def set_session_pinned(self, sid, pinned):
+        self.store.sessions.set_pinned(sid, pinned)
+
+    def prune_sessions(self, older_than_days=7, *, archived=False, include_auto_archived=False):
+        from persistence.housekeeping.maintenance import PruneCriteria
+        result = self.store.maintenance.prune_sessions(
+            older_than_days=older_than_days,
+            criteria=PruneCriteria(archived=archived, include_auto_archived=include_auto_archived),
+            media_root=str(self.media_root))
+        return result.count
+
+    def get_session(self, sid):
+        return self.store.sessions.get(sid)
+
+    def list_sessions_rich(self, *, limit=50, offset=0, include_archived=False):
+        from persistence.conversation.sessions import SessionQuery, SessionWindow
+        rows = self.store.sessions.list_sessions(
+            SessionQuery(include_archived=include_archived), SessionWindow(limit=limit, offset=offset))
+        return [entry.as_list_row() for entry in rows]
 
 
 @pytest.fixture()
 def db(tmp_path):
-    d = SessionDB(tmp_path / "state.db")
-    yield d
-    try:
-        d.close()
-    except Exception:
-        pass
+    return _StoreDb(tmp_path)
 
 
 def _mk(db, sid, *, age_days=100.0, archived=0, auto_archived=0, pinned=False,
@@ -38,22 +75,22 @@ def _mk(db, sid, *, age_days=100.0, archived=0, auto_archived=0, pinned=False,
     if pinned:
         db.set_session_pinned(sid, True)
     ts = time.time() - age_days * 86400.0
-    with db._lock:
-        db._conn.execute(
+    def _age(conn):
+        conn.execute(
             "UPDATE sessions SET started_at=?, ended_at=?, last_activity_at=?, archived=?,"
             " auto_archived=? WHERE id=?",
             (ts, ts if ended else None, ts, archived, auto_archived, sid),
         )
         # The activity predicate takes the freshest of last_activity_at / latest message /
         # started_at, so the messages have to age with the row or every fixture looks live.
-        db._conn.execute("UPDATE messages SET timestamp=? WHERE session_id=?", (ts, sid))
-        db._conn.commit()
+        conn.execute("UPDATE messages SET timestamp=? WHERE session_id=?", (ts, sid))
+    db.holder._execute_write(_age)
     return sid
 
 
 def _message_ids(db, sid):
-    with db._lock:
-        return {row[0] for row in db._conn.execute(
+    with db.holder._read_ctx() as conn:
+        return {row[0] for row in conn.execute(
             "SELECT id FROM messages WHERE session_id=?", (sid,)).fetchall()}
 
 
