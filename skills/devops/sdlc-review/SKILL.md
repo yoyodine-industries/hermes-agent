@@ -1,90 +1,96 @@
 ---
 name: sdlc-review
-description: Review Kanban handoffs and route verified outcomes.
-version: 1.1.0
+description: Independently verify a yaanban review handoff and record one verdict.
+version: 1.2.0
 author: Jakub Wolniewicz (@frizikk) + Hermes Agent
 license: MIT
 platforms: [linux, macos, windows]
 metadata:
   hermes:
-    tags: [kanban, review, quality, verification]
+    tags: [review, quality, verification, yaanban, sdlc]
     category: devops
-    requires_toolsets: [kanban]
-environments:
-  - kanban
 ---
 
 # SDLC Review Skill
 
-Independently verify work handed from a Kanban implementation run to the review lane, then approve it, request changes, or escalate. This skill reviews the deliverable and its evidence; it does not take over the implementer's work.
+Independently verify work handed to the review lane, then approve, request changes, or escalate. This skill reviews the deliverable and its evidence; it does not take over the implementer's work.
 
 ## When to Use
 
 Use this skill when all of the following are true:
 
-- the dispatcher spawned you for a task claimed from the `review` lane;
-- an implementer submitted a `review_requested` handoff;
-- the task needs an independent verdict before it can be completed.
+- you were routed a card sitting in the `review` state of the yaanban board of record;
+- an implementer submitted a review handoff (state `review`, with its verification receipts);
+- the work needs an independent verdict before it can be accepted.
 
 Do not use it for a separate downstream review card. A downstream card is ordinary implementation work with a review-oriented specification and completes through its own lifecycle.
 
 ## Prerequisites
 
-- A Kanban worker context with the current task and run identifiers.
-- Native Kanban tools: `kanban_show`, `kanban_comment`, `kanban_complete`, `kanban_request_changes`, and `kanban_block`.
+- Access to the yaanban board of record through its tools only: `yaanban_read`, `yaanban_task`, `yaanban_pass`, `yaanban_project`, `yaanban_workstream`.
 - Workspace access through `read_file`, `search_files`, and `terminal` when the deliverable is code.
-- The task's original specification, acceptance criteria, handoff summary, and prior run history must be available through `kanban_show`.
+- The task's original specification, acceptance criteria, handoff summary, and prior review history are read from the task row itself.
+
+Never open the board's database file by hand, never shell a legacy board CLI, and treat any result quoted from a private store as unverified.
 
 ## How to Run
 
-This skill is loaded automatically by the review dispatcher. Start with `kanban_show` before inspecting files or choosing a verdict.
+Start with `yaanban_read(what="task", id="<task-id>")` before inspecting files or choosing a verdict. Use `yaanban_read(what="tree", root_id="<task-id>")` to see parents and children.
 
-1. Read the task specification and the latest `review_requested` handoff.
+1. Read the task specification, acceptance text, state, and the latest handoff evidence.
 2. Inspect the actual deliverable and run relevant verification.
 3. Choose exactly one verdict: approve, request changes, or escalate.
-4. Record concrete evidence in the terminal Kanban transition.
+4. Record concrete evidence on the card with the matching `yaanban_task` verb.
 
 ## Quick Reference
 
 | Verdict | When | Final action |
 |---|---|---|
-| Approve | Acceptance criteria and verification pass | `kanban_complete` |
-| Request changes | Correctable implementation defects remain | `kanban_comment`, then `kanban_request_changes` |
-| Escalate | A human decision or external prerequisite is required | `kanban_block` |
+| Approve | Acceptance criteria and verification pass | `yaanban_task(verb="register_review", id="<id>", evidence={...})`; then `yaanban_task(verb="accept", id="<id>")` when you are the acceptor |
+| Request changes | Correctable implementation defects remain | `yaanban_task(verb="note", id="<id>", note="...")`, then `yaanban_task(verb="return", id="<id>", reason="...")` |
+| Escalate | A human decision or external prerequisite is required | `yaanban_task(verb="block", id="<id>", reason="<named decision or prerequisite>")` |
 
-A requested-changes transition returns the task to its original implementer. When that implementer requests review again without naming a reviewer, the persisted reviewer provenance routes the re-review back to the same reviewer profile.
+Acceptance is legal only out of `review`, and only when the verification triple is coherent at ONE
+revision: PR merged at it, tests green at it, and every inherited requirement passed at it. If you
+are not the acceptor, record the review evidence (`register_review`) and leave the row in `review`
+for the seat that holds acceptance authority; a verdict is not an authorization.
+
+A `return` sends the task back to its implementer (`review` -> `in_flight`). Its review history stays
+on the card as notes and review rows, so the next review round can read what was asked.
 
 ## Review Lenses
 
 Vary how you look at the work on each round instead of repeating the same inspection. Decorrelated lenses catch different defect classes: a cold read of the artifact surfaces design and correctness problems that the implementer's narrative would have framed away, execution surfaces claims that do not reproduce, and a strict contract audit surfaces quiet scope drift. Repeating the round-1 lens on round 3 mostly re-finds what round 1 already found.
 
-Determine the current round from the history the task record already gives you: count the `changes_requested` entries in the "Prior attempts on this task" section of your worker context (also visible as prior runs in `kanban_show`). The current review round is that count plus one. Round 1 therefore shows zero `changes_requested` attempts; round 2 shows one; and so on.
+Determine the current round from the card's own history: count the prior change-request rounds (`return` transitions and review rows requesting changes) the card carries. The current review round is that count plus one. Round 1 therefore shows zero change-request rounds; round 2 shows one; and so on.
 
 | Round | Lens | How to apply it |
 |---|---|---|
 | 1 | Artifact | Read the diff or deliverable cold, before the implementer's summary. Form an independent judgment, then compare it against the handoff narrative and investigate every mismatch. |
 | 2 | Execution | Check out the work and actually run it via `terminal`: build, test, and exercise the reported behavior yourself. Verify each handoff claim empirically instead of re-reading the artifact. |
-| 3+ | Contract | Re-read the ORIGINAL task body and acceptance criteria, then audit the deliverable strictly against them. Also verify that every item from every prior `kanban_request_changes` round actually landed. |
+| 3+ | Contract | Re-read the ORIGINAL task body and acceptance criteria, then audit the deliverable strictly against them. Also verify that every item from every prior change-request round actually landed. |
 
 The baseline duties in the Procedure section still apply on every round; the lens sets which inspection you lead with and weight most heavily.
 
 ### Lens variation for ad-hoc review fan-outs
 
-The same principle applies outside the Kanban review lane. When spawning multiple parallel reviewers via `delegate_task`, give each reviewer a different lens — one diff-only brief, one full-context brief, one checkout-and-run brief — rather than identical briefs. Identical briefs produce correlated verdicts and duplicate findings; varied briefs cover more defect classes for the same review spend.
+The same principle applies outside the review lane. When spawning multiple parallel reviewers via `delegate_task`, give each reviewer a different lens — one diff-only brief, one full-context brief, one checkout-and-run brief — rather than identical briefs. Identical briefs produce correlated verdicts and duplicate findings; varied briefs cover more defect classes for the same review spend.
 
 ## Procedure
 
 ### 1. Orient from the durable task record
 
-Call `kanban_show` and identify:
+Call `yaanban_read(what="task", id="<task-id>")` and identify:
 
 - the original task body and acceptance criteria;
-- the latest implementation summary and structured metadata;
+- the latest implementation summary and structured evidence;
 - changed files, commit identifiers, and test evidence;
-- comments and decisions from earlier runs;
+- notes and decisions from earlier rounds;
 - findings from prior review rounds.
 
-Treat the handoff as a claim to verify, not as proof that the work is correct.
+Treat the handoff as a claim to verify, not as proof that the work is correct. An evidence field is a
+self-report until you reproduce it: check the PR state and revision at the forge, and run the tests
+yourself.
 
 ### 2. Compare requested behavior with delivered behavior
 
@@ -102,59 +108,73 @@ For non-code work:
 
 1. Inspect the complete deliverable rather than only its summary.
 2. Check correctness, completeness, formatting, and provenance.
-3. Validate referenced URLs or external facts with the appropriate native tools when they affect the verdict.
+3. Validate referenced URLs or external facts with the appropriate tools when they affect the verdict.
 
 ### 3. Choose one verdict
 
 #### Approve
 
-Approve only when the acceptance criteria are satisfied and the evidence is sufficient. Call:
+Approve only when the acceptance criteria are satisfied and the evidence is sufficient. Record the review with its checks:
 
 ```text
-kanban_complete(
-    summary="Reviewed and approved. <what was verified>",
-    metadata={"review_outcome": "approved", "reviewer_checks": [...]}
+yaanban_task(
+    verb="register_review",
+    id="<task-id>",
+    evidence={"review_outcome": "approved", "reviewer_checks": [...]},
+    note="Reviewed and approved. <what was verified>",
 )
+```
+
+When you hold acceptance authority for the card, accept it:
+
+```text
+yaanban_task(verb="accept", id="<task-id>", acceptor="<your seat>")
 ```
 
 Include the exact checks that passed and any bounded caveat that does not block acceptance.
 
 #### Request changes
 
-Use this for specific, correctable defects. First record actionable findings:
+Use this for specific, correctable defects. First record actionable findings as a note:
 
 ```text
-kanban_comment(
-    task_id="<current-task-id>",
-    body="Changes requested:\n1. <file or artifact + defect>\n2. <required correction>",
+yaanban_task(
+    verb="note",
+    id="<task-id>",
+    note="Changes requested:\n1. <file or artifact + defect>\n2. <required correction>",
 )
 ```
 
 Then return the same task to its implementer:
 
 ```text
-kanban_request_changes(
-    reason="<concise summary of the required corrections>"
+yaanban_task(
+    verb="return",
+    id="<task-id>",
+    reason="<concise summary of the required corrections>",
 )
 ```
 
-State where the defect is, how it reproduces, why it violates the task, and what minimum outcome would resolve it. The transition does not use blocker recurrence accounting.
+State where the defect is, how it reproduces, why it violates the task, and what minimum outcome would resolve it.
 
 #### Escalate
 
 Use escalation only when the reviewer and implementer cannot resolve the problem without a human decision or external prerequisite:
 
 ```text
-kanban_block(
-    reason="escalation: <decision or prerequisite required>"
+yaanban_task(
+    verb="block",
+    id="<task-id>",
+    reason="escalation: <decision or prerequisite required> — owner: <seat or operator>",
 )
 ```
 
-Explain the blocked decision and the smallest information needed to continue.
+Explain the blocked decision and the smallest information needed to continue. When the decision needs
+the operator's authority, raise it through the escalation flow, not a free-text note.
 
 ### 4. Preserve role separation
 
-Do not edit the implementation while acting as reviewer. Request changes and let the implementer produce the next candidate; then independently verify that candidate in the next review run.
+Do not edit the implementation while acting as reviewer. Request changes and let the implementer produce the next candidate; then independently verify that candidate in the next review run. Never accept your own work.
 
 ## Pitfalls
 
@@ -163,14 +183,14 @@ Do not edit the implementation while acting as reviewer. Request changes and let
 - **Vague findings:** “Needs work” does not give the implementer a reproducible correction target.
 - **Style-only blocking:** Do not request changes for preference-level nits when behavior and repository standards are satisfied.
 - **Skipping prior rounds:** Re-review must confirm both the requested corrections and preservation of previously passing behavior.
-- **Using blockers for ordinary rework:** Correctable defects belong in `kanban_request_changes`; reserve `kanban_block` for genuine external blockers or human decisions.
+- **Using a block for ordinary rework:** Correctable defects belong in `return`; reserve `block` for genuine external blockers or human decisions.
 - **Completing without evidence:** Every approval summary must name the checks or artifacts actually inspected.
 
 ## Verification
 
 Before submitting the verdict, confirm:
 
-- [ ] `kanban_show` was read for the current task and run.
+- [ ] The task row was read for the current state and its review history.
 - [ ] Every acceptance criterion was mapped to evidence.
 - [ ] The actual deliverable was inspected.
 - [ ] Relevant focused checks were run or an explicit reason was recorded when execution was impossible.
