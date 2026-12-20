@@ -14,6 +14,7 @@ are SERVED, everyone else gets the scoped notice, and a legacy total hold still 
 from __future__ import annotations
 
 import json
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
 import pytest
@@ -23,6 +24,10 @@ from agent import estop
 OPERATOR = "operator-uid-7"
 PEER = "bot-peer-1"
 SCOPED_LANES = ["default", "platform-coder", "platform-stl"]
+
+
+def _stamp(delta_seconds: int) -> str:
+    return (datetime.now(timezone.utc) + timedelta(seconds=delta_seconds)).isoformat()
 
 
 @pytest.fixture(autouse=True)
@@ -118,6 +123,29 @@ def test_operator_identity_is_served_while_a_peer_is_refused(hermes_home):
     assert _gate(user_id=PEER, profile="research-stl") is not None
 
 
+def test_allowlist_matches_identity_not_profile_when_both_are_present(hermes_home):
+    """Identity is primary: an allowlisted id passes even on an unlisted (or absent) profile."""
+    estop.engage(mode=estop.MODE_LOCKDOWN, allow={"user_ids": [OPERATOR]}, reason="window")
+
+    assert _gate(user_id=OPERATOR, profile="some-other-profile") is None
+    assert _gate(user_id=PEER, profile="platform-coder") is not None
+
+
+def test_profile_key_is_the_secondary_fallback_for_a_lane(hermes_home):
+    """A maintenance lane can be admitted by profile when its user id is not the operator's."""
+    estop.engage(mode=estop.MODE_LOCKDOWN, allow={"profiles": ["platform-stl"]}, reason="window")
+
+    assert _gate(user_id=PEER, profile="platform-stl") is None
+    assert _gate(user_id=PEER, profile="research-coder") is not None
+
+
+def test_missing_allowlist_admits_nobody(hermes_home):
+    """Default must stay fail-closed: a lockdown naming no lane holds every turn, operator included."""
+    estop.engage(reason="plain pause", mode=estop.MODE_LOCKDOWN)
+
+    assert _gate(user_id=OPERATOR) is not None
+
+
 def test_legacy_total_hold_refuses_a_non_allowlisted_turn(hermes_home):
     """A pre-ruling total body still reads as TOTAL and blocks a non-allowlisted turn."""
     body = {"reason": "legacy halt", "engaged_at": "2026-12-14T00:00:00+00:00"}
@@ -134,6 +162,17 @@ def test_allowlist_ids_are_compared_as_strings(hermes_home):
     _arm_scoped(profiles=["some-other-lane"], user_ids=[424242])
 
     assert _gate(user_id="424242", profile="research-stl") is None
+
+
+def test_expired_deadman_serves_every_turn(hermes_home):
+    """Past expires_at the pause is gone, so the gate stops refusing — the fleet wakes itself."""
+    estop.engage(reason="window", mode=estop.MODE_LOCKDOWN, allow={"user_ids": [OPERATOR]})
+    (hermes_home / "ESTOP").write_text(
+        json.dumps({"reason": "window", "expires_at": _stamp(-60), "allow": {"user_ids": [OPERATOR]}}),
+        encoding="utf-8")
+
+    assert estop.is_engaged() is False
+    assert _gate(user_id=PEER) is None
 
 
 def test_no_sentinel_means_no_gate(hermes_home):
