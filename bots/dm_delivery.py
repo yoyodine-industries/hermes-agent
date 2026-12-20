@@ -623,12 +623,12 @@ def _refused_admission_payload(dm_file: str, exc: BaseException, *,
         retry_at = time.strftime("%Y-%m-%dT%H:%M:%SZ",
                                  time.gmtime(time.time() + _RETRYABLE_RETRY_AFTER_SECONDS))
         payload.update(reason=reason, retryable=True, attempt=attempt, retry_at=retry_at)
-        payload["error"] = (f"Live delivery admission could not be confirmed: {exc}. "
+        payload["error"] = (f"Live delivery admission could not be confirmed: {type(exc).__name__}: {exc}. "
                             f"{reason} is retryable - resend with the SAME idempotency key, "
                             f"attempt {attempt}, not before {retry_at}.")
     else:
         payload.update(retryable=False, attempt=attempt)
-        payload["error"] = (f"Live delivery admission could not be confirmed: {exc}. Do not resend.")
+        payload["error"] = (f"Live delivery admission could not be confirmed: {type(exc).__name__}: {exc}. Do not resend.")
     return json.dumps(payload)
 
 
