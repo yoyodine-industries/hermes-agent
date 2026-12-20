@@ -114,12 +114,16 @@ def _estop_status_line():
     if state.total:
         return f"⏸️  HOLD {handle} — LEGACY fleet-wide halt{reason}; lift it by handle: {lift}"
     lanes = ", ".join(sorted(state.allow_profiles)) or "(no lane named — every lane is held)"
+    users = ", ".join(sorted(state.allow_user_ids))
+    scope = f"lanes=[{lanes}]" + (f" users=[{users}]" if users else "")
     until = f" until {hold['expires_at']}" if hold.get("expires_at") else ""
+    deadman = "deadman armed" if hold.get("expires_at") else "no deadman"
+    mode = hold.get("mode") or "lockdown"
     # t_7b226853: the banner says WHAT the hold exists for, not just whom it holds — the
     # reader must be able to see why it will not lift yet.
     cards = [str(c) for c in ((hold.get("purpose") or {}).get("cards") or [])]
     for_ = f" for {', '.join(cards)}" if cards else ""
-    return f"⏸️  HOLD {handle} lanes=[{lanes}]{for_}{until}{reason}; lift it with {lift}"
+    return f"⏸️  HOLD {handle} {mode} {scope}{for_}{until} ({deadman}){reason}; lift it with {lift}"
 
 
 # --- Data tables driving the per-section renderers -------------------------
