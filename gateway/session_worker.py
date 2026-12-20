@@ -79,8 +79,8 @@ def _verify(connection, ref, params, claim):
     target = workers.publication_target(
         execution_id=params['execution_id'], session_id=params['session_id'], generation=params['generation'],
         sequence=params.get('sequence', 0), operation=params.get('operation', ''), payload=params.get('payload', {}))
-    workers.verify_claim(execution_id=params['execution_id'], session_id=target, generation=params['generation'],
-                         adoption_secret=claim)
+    return workers.verify_claim(execution_id=params['execution_id'], session_id=target, generation=params['generation'],
+                                adoption_secret=claim)
 
 
 async def worker_request(connection, ref, params, *, operation):
@@ -92,11 +92,19 @@ async def worker_request(connection, ref, params, *, operation):
     if operation == "persist" and params.get("operation") == "child.reserve":
         from gateway.session_worker_child import worker_child_request
         return await worker_child_request(connection, ref, params)
-    extra = {'register': {'kind'}, 'adopt': set(), 'persist': {'epoch', 'sequence', 'operation', 'payload'}}[operation]
+    extra = {'register': {'kind'}, 'adopt': set(), 'status': set(),
+             'persist': {'epoch', 'sequence', 'operation', 'payload'}}[operation]
     if set(params) != _SCOPE | extra:
         raise AuthorityRefusal('invalid_params')
     claim = await asyncio.to_thread(_claim, connection, ref, params)
     authority = connection.authority
+    if operation == 'status':
+        # Read-only, and the reason it exists: a lost ACK for a verb that must never be replayed
+        # (worker.adopt/worker.register) is resolved by asking the owner what it HOLDS, not by
+        # resending the claim. Same producer claim, same answer the verb's own receipt carries.
+        if 'worker:adopt' not in connection.actor.capabilities:
+            raise AuthorityRefusal('permission_denied')
+        return asdict(await asyncio.to_thread(_verify, connection, ref, params, claim))
     if operation == 'register':
         require_serving(authority)
         authority._require_admission_open()
