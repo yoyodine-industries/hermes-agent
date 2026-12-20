@@ -3,6 +3,8 @@ import asyncio
 import contextlib
 import json
 import logging
+import threading
+import time
 
 from gateway.config import Platform
 from gateway.session import SessionEntry, SessionSource, _session_key_namespace
@@ -15,6 +17,8 @@ from persistence.core.errors import AuthorityRefusal
 # whatever profile it was launched as. The suffix after this prefix is the receipt's own chat.
 _LEGACY_LOCAL_PREFIX = 'agent:main:local:'
 _LEGACY_NAMESPACE = 'agent:main'
+#: The state_meta key prefix of a local creation receipt.
+_POLICY_PREFIX = 'gateway.local_policy.v1:'
 
 
 def local_adapter_map(authority):
@@ -57,8 +61,9 @@ def local_source(authority, chat_id, user_id):
 def _refused_check(exc):
     """``<reason[field: detail] at <function>:<line>``: where a receipt check raised, and why, followed
     through every chained ``__cause__`` (``restore_policy`` and ``local_receipt`` wrap the check
-    that failed into a bare ``storage_unavailable``). A refusal that names its field shows it here,
-    so the log identifies the check rather than only its line (#148540)."""
+    into a reason — ``not_found`` for an absent receipt row, ``storage_unavailable`` for one the
+    store could not read). A refusal that names its field shows it here, so the log identifies the
+    check rather than only its line (#148540)."""
     import traceback
     frames = traceback.extract_tb(exc.__traceback__)
     cause = exc.reason if isinstance(exc, AuthorityRefusal) else f'{type(exc).__name__}: {exc}'
@@ -78,14 +83,118 @@ class _CatchUpPending(AuthorityRefusal):
 
 
 def _stored_receipt(authority, sid):
-    """*sid*'s stored creation receipt as a dict (``legacy_session_id`` only on an adopted legacy row)."""
-    binding = authority_persistence(authority).bindings.receipt(sid)
+    """*sid*'s stored creation receipt as a dict (``legacy_session_id`` only on an adopted legacy row).
+
+    The store answering "no row" is ``not_found`` (terminal, not a retryable outage); only an
+    unreadable row or a store that could not serve stays ``storage_unavailable``.
+    """
+    bindings = authority_persistence(authority).bindings
+    try:
+        binding = bindings.receipt(sid)
+    except AuthorityRefusal as exc:
+        if exc.reason == 'storage_unavailable' and not bindings.binding_marks(sid).policy:
+            key = _POLICY_PREFIX + sid
+            raise AuthorityRefusal('not_found', field='receipt',
+                                   detail=f'no state_meta row {key}') from exc
+        raise
     receipt = {'profile_id': binding.profile_id, 'principal_id': binding.principal_id, 'request_id': binding.request_id,
                'session_id': binding.session_id, 'route': binding.route, 'entry': binding.entry,
                'policy': binding.policy, 'lineage': list(binding.lineage)}
     if binding.legacy_session_id is not None:
         receipt['legacy_session_id'] = binding.legacy_session_id
     return receipt
+
+#: Bounded recovery of a local session whose receipt cannot be read (#t_0b90f1db). A receipt the store
+#: says does not exist is TERMINAL at once — waiting cannot conjure the row — and a receipt the store
+#: cannot serve is retried with exponential backoff up to ``RECOVERY_MAX_ATTEMPTS`` and then GIVEN UP
+#: with a terminal record. An unbounded 2-6 s retry against a store read hot-loops the owner loop and
+#: farms one log line per client retry (188 lines in 20 minutes, same session id, no terminal action).
+RECOVERY_MAX_ATTEMPTS = 5
+RECOVERY_BACKOFF_BASE_S = 2.0
+RECOVERY_BACKOFF_CAP_S = 60.0
+#: Refusal reasons that will never heal by retrying: the store answered, and the answer is "no row".
+TERMINAL_RECOVERY_REASONS = frozenset({'not_found'})
+
+
+def _monotonic():
+    return time.monotonic()
+
+
+def _recovery_state(authority):
+    state = getattr(authority, '_local_recovery_state', None)
+    if state is None:
+        state = authority._local_recovery_state = {'lock': threading.Lock(), 'sessions': {}}
+    return state
+
+
+def local_recovery_record(authority, sid):
+    """What the bounded retry knows about *sid*: ``terminal``, ``attempts``, ``reason``, the
+    ``state_meta`` key looked up and the store path — or ``None`` when this owner never refused it.
+
+    Read-only, and the record ops and tests read: the give-up is not a log line whose meaning a
+    reader has to infer."""
+    record = _recovery_state(authority)['sessions'].get(sid)
+    return dict(record) if record is not None else None
+
+
+def clear_local_recovery_record(authority, sid):
+    """*sid* restored: drop its retry record, so a session that heals carries no failure state."""
+    state = _recovery_state(authority)
+    with state['lock']:
+        state['sessions'].pop(sid, None)
+
+
+def _recovery_gate(authority, sid):
+    """Refuse a restore that must not touch the store: a session already given up, or one inside its
+    backoff window. Both raise the recorded reason; neither reads the store nor logs again."""
+    record = _recovery_state(authority)['sessions'].get(sid)
+    if record is None:
+        return
+    if record['terminal']:
+        raise _ReceiptRefused(record['reason'], field='recovery_terminal',
+                              detail=f'gave up after {record["attempts"]} attempt(s); key={record["key"]}')
+    if _monotonic() < record['next_at']:
+        raise _ReceiptRefused(record['reason'], field='recovery_backoff',
+                              detail=f'attempt {record["attempts"]} refused; next try in '
+                                     f'{record["next_at"] - _monotonic():.1f}s')
+
+
+def _record_recovery_refusal(authority, sid, exc, reason):
+    """Count one refused restore and log it with the evidence a reader needs: the session id, the
+    ``state_meta`` key looked up, the store path, the attempt count and the failing check.
+
+    Returns ``(terminal, record)``. ``terminal`` means this session will never restore on this owner:
+    the caller is refused AT ONCE from now on, without another store read and without another line.
+    """
+    now = _monotonic()
+    key = _POLICY_PREFIX + sid
+    store = str(getattr(authority.db, 'db_path', '?'))
+    state = _recovery_state(authority)
+    with state['lock']:
+        record = state['sessions'].get(sid)
+        if record is not None and record['terminal']:
+            return True, dict(record)
+        if record is None:
+            record = state['sessions'][sid] = {
+                'sid': sid, 'key': key, 'store': store, 'attempts': 0, 'first_at': now,
+                'next_at': now, 'reason': reason, 'detail': None, 'terminal': False}
+        record['attempts'] += 1
+        record['reason'] = reason
+        record['detail'] = _refused_check(exc)
+        record['terminal'] = reason in TERMINAL_RECOVERY_REASONS or record['attempts'] >= RECOVERY_MAX_ATTEMPTS
+        delay = min(RECOVERY_BACKOFF_BASE_S * (2 ** (record['attempts'] - 1)), RECOVERY_BACKOFF_CAP_S)
+        record['next_at'] = now + delay
+        snapshot = dict(record)
+    if snapshot['terminal']:
+        logging.getLogger(__name__).error(
+            'Local session %s: recovery GIVEN UP after %d attempt(s) — %s; key=%s store=%s: '
+            'no further restore is attempted and no retry is scheduled',
+            sid, snapshot['attempts'], snapshot['detail'], key, store)
+    else:
+        logging.getLogger(__name__).warning(
+            'Local session %s receipt refused — %s; attempt %d/%d, next try in %.1fs; key=%s store=%s',
+            sid, snapshot['detail'], snapshot['attempts'], RECOVERY_MAX_ATTEMPTS, delay, key, store)
+    return snapshot['terminal'], snapshot
 
 
 def _with_untracked_compression(authority, sid, receipt):
@@ -212,6 +321,7 @@ def prepare_local_session(authority, sid, *, catch_up=True):
     coordinator, never adopted as an untracked write merely because this is a worker.
     """
     from gateway.session_policy import restore_policy
+    _recovery_gate(authority, sid)
     try:
         # The catch-up writes, so the receipt as stored must already be this owner's (#140060).
         receipt, source, route, entry = owned_receipt(authority, sid)
@@ -227,11 +337,14 @@ def prepare_local_session(authority, sid, *, catch_up=True):
     except _CatchUpPending:
         raise
     except (KeyError, TypeError, ValueError, AttributeError) as exc:
-        # The client only sees the bounded code: gateway.log names the check that refused (#140099).
-        logging.getLogger(__name__).warning('Local session %s receipt refused: %s', sid, _refused_check(exc))
-        if isinstance(exc, AuthorityRefusal):
-            raise _ReceiptRefused(exc.reason, field=exc.field, detail=exc.detail) from exc
-        raise _ReceiptRefused('storage_unavailable') from exc
+        # The client only sees the bounded code: gateway.log names the check that refused (#140099),
+        # and a refusal that can never heal (an absent receipt) ends the recovery instead of retrying.
+        reason = exc.reason if isinstance(exc, AuthorityRefusal) else 'storage_unavailable'
+        terminal, record = _record_recovery_refusal(authority, sid, exc, reason)
+        field = 'recovery_terminal' if terminal else (exc.field if isinstance(exc, AuthorityRefusal) else None)
+        detail = (f'gave up after {record["attempts"]} attempt(s); key={record["key"]}'
+                  if terminal else getattr(exc, 'detail', None))
+        raise _ReceiptRefused(reason, field=field, detail=detail) from exc
     return receipt, source, route, entry, policy
 
 
@@ -298,6 +411,7 @@ def publish_local_session(authority, sid, prepared, *, route_proof=None):
                 raise AuthorityRefusal('admission_conflict')
             else:
                 current.session_id = target
+    clear_local_recovery_record(authority, sid)
     return SessionRef(authority.profile_id, sid)
 
 
@@ -528,7 +642,14 @@ def recover_local_sessions(authority, *, schedule=False):
     from gateway.session_viewer_close import forget_finished_closes
     forget_finished_closes(authority)
     orphans = []
+    given_up = []
     for sid in local_receipt_ids(authority):
+        record = local_recovery_record(authority, sid)
+        if record is not None and record['terminal']:
+            # Already given up on this owner: its retry budget is spent, so this pass neither reads
+            # the store again nor logs again — a second recovery pass is NOT scheduled for it.
+            given_up.append(sid)
+            continue
         try:
             ref = restore_local_session(authority, sid)
             pending = authority_persistence(authority).admissions.list(session_id=sid)
@@ -537,10 +658,15 @@ def recover_local_sessions(authority, *, schedule=False):
             if schedule and pending:
                 authority._schedule(ref)
             orphans.append(sid)
-        except (_ReceiptRefused, _CatchUpPending):
+        except (_ReceiptRefused, _CatchUpPending) as exc:
+            if isinstance(exc, _ReceiptRefused) and exc.field == 'recovery_terminal':
+                given_up.append(sid)
             continue  # logged: the check that refused it, or the catch-up handed to a worker
         except AuthorityRefusal as exc:
             logging.getLogger(__name__).warning('Local session %s paused: %s', sid, _refused_check(exc))
+    if given_up:
+        logging.getLogger(__name__).error(
+            'Local recovery: %d local session(s) given up and NOT scheduled: %s', len(given_up), ', '.join(given_up))
     if schedule:
         # A last-viewer close the previous owner stopped before completing (#134889 LC-6b).
         from gateway.session_viewer_close import rearm_persisted_closes, settle_viewer_close
