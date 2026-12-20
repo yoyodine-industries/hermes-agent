@@ -29,6 +29,27 @@ def test_a_missed_receipt_classifies_and_renders_its_own_copy():
     assert t(_persistence_explanation_key(cause)) != t('explainer.persistence.default')
 
 
+def test_a_closed_replay_window_is_the_same_class():
+    """The replay-deadline phrase names the busy owner too, never the disk.
+
+    ``worker_receipt_deadline`` is the bounded replay window closing with this turn's write
+    still unacknowledged (retained in the store's journal and replayed on the next open). It
+    matched no marker and fell through to ``unknown`` -> ``explainer.persistence.default``,
+    whose text blames a full drive or a held database and points at doctor.
+    """
+    for error in ('worker_receipt_deadline', WorkerPersistenceError('worker_receipt_deadline')):
+        assert classify_persistence_error(error) == 'receipt_timeout'
+
+    copy = t('explainer.persistence.receipt_timeout').lower()
+    # Not the default storage copy (a full drive / a held database), and the same cause the
+    # missed receipt itself renders: the busy gateway, the unattempted write, the retry.
+    for wrong in ('out of room', 'free some space', 'holding the database', 'permissions on',
+                  'is not damaged'):
+        assert wrong not in copy, (wrong, copy)
+    assert 'gateway' in copy
+    assert 'never written' in copy and 'not lost' in copy
+
+
 def test_pending_receipt_is_the_same_class():
     assert classify_persistence_error(WorkerPersistenceError('pending_receipt')) == 'receipt_timeout'
     # The longer form the store actually raises after its retry window.

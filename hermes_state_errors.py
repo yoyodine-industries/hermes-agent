@@ -294,10 +294,13 @@ _PERSISTENCE_CAUSE_BY_PHRASE = (
     # Owner-side receipt loss, matched by phrase because the exception type
     # (``agent.runtime_session_store.WorkerPersistenceError``) does not live in this module and
     # RPC-wrapped strings lose it anyway. ``worker_receipt_timeout`` / ``pending_receipt`` /
-    # ``did not ack`` are what a lost write receipt actually prints; ``owner_unavailable`` is
-    # raised when the owning runtime cannot be reached at all (gateway discovery not ``ready``).
+    # ``did not ack`` are what a lost write receipt actually prints; ``worker_receipt_deadline``
+    # is the bounded replay window closing with the write still unacknowledged (a durable
+    # journal entry replayed on the next open); ``owner_unavailable`` is raised when the owning
+    # runtime cannot be reached at all (gateway discovery not ``ready``).
     # BEFORE the lock bucket: a receipt wait can also mention the lock it was waiting behind.
-    (("worker_receipt_timeout", "receipt_timeout", "pending_receipt", "did not ack"),
+    (("worker_receipt_timeout", "receipt_timeout", "worker_receipt_deadline", "pending_receipt",
+      "did not ack"),
      "receipt_timeout"),
     (("owner_unavailable",), "owner_unavailable"),
     (("locked", "busy"), "locked"),
