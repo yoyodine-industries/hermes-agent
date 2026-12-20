@@ -12,6 +12,7 @@ import io
 import os
 from pathlib import Path
 import plistlib
+import re
 import subprocess
 import sys
 import time
@@ -239,6 +240,32 @@ def _launchd_domains(label: str, agent_plist: Path) -> list[tuple[str, Path | No
             ("system", None)]
 
 
+def _launchd_listed_job(output: str, label: str) -> tuple[int | None, list[str]] | None:
+    """``launchctl list <label>``'s old-style plist as ``(pid, argv)``, or None when it does not
+    report ``label``. That listing answers from the caller's own bootstrap namespace, so it reaches
+    a job loaded in a domain that ``print`` cannot address from here — evidence the service is
+    LOADED, which is never evidence the manager is dead."""
+    if not re.search(rf'^\t"Label" = "?{re.escape(label)}"?;$', output, re.MULTILINE):
+        return None
+    pid = re.search(r'^\t"PID" = (\d+);$', output, re.MULTILINE)
+    block = re.search(r'^\t"ProgramArguments" = \(\n(.*?)^\t\);$', output, re.MULTILINE | re.DOTALL)
+    argv = [item.replace('\\"', '"').replace("\\\\", "\\")
+            for item in re.findall(r'^\t\t"(.*)";$', block.group(1), re.MULTILINE)] if block else []
+    return (int(pid.group(1)) if pid else None), argv
+
+
+def _pid_alive(pid: int) -> bool:
+    try:
+        os.kill(pid, 0)  # windows-footgun: ok — reached only from _launchd
+    except ProcessLookupError:
+        return False
+    except PermissionError:
+        return True  # the process exists; it is just not ours to signal
+    except OSError:
+        return False
+    return True
+
+
 def _launchd(home: Path, deadline: float) -> ExistingService | None:
     import pwd
     suffix = service_suffix(home)
@@ -246,27 +273,48 @@ def _launchd(home: Path, deadline: float) -> ExistingService | None:
     account = pwd.getpwuid(os.getuid())  # windows-footgun: ok — native launchd only
     account_home = Path(account.pw_dir)
     agent_plist = account_home / "Library/LaunchAgents" / f"{label}.plist"
-    from hermes_cli.gateway_runtime_service_identity import verify_launchd_loaded, verify_launchd_plist, read_definition
+    from hermes_cli.gateway_runtime_service_identity import (
+        verify_gateway_argv, verify_launchd_loaded, verify_launchd_plist, read_definition)
     domains = _launchd_domains(label, agent_plist)
     loaded: list[tuple[str, str]] = []  # (domain, launchctl output)
+    unaddressable = 0
     for domain, _definition in domains:
         result = _run(["launchctl", "print", f"{domain}/{label}"], deadline)
         if result.returncode == _LAUNCHD_LOADED:
             loaded.append((domain, result.stdout))
-            if len(loaded) > 1:
-                # Two domains own the label: never choose one.
-                raise RuntimeStartError("service_scope_conflict", "conflict")
             continue
         if result.returncode in {_LAUNCHD_NOT_LOADED, _LAUNCHD_DOMAIN_CANNOT_OWN}:
-            # Not loaded here, or this domain cannot own the label: ask the next domain.
+            # Not loaded here, or this domain cannot own the label: ask the next domain. 125 is
+            # "I cannot ask this domain", never "the service is gone".
+            unaddressable += result.returncode == _LAUNCHD_DOMAIN_CANNOT_OWN
             continue
         # Any other code is the control interface not answering; the caller retries it.
         raise RuntimeStartError("service_manager_unavailable")
+    if len(loaded) > 1:
+        # Two domains own the label: never choose one.
+        raise RuntimeStartError("service_scope_conflict", "conflict")
     if loaded:
         domain, output = loaded[0]
         _verify_binding(verify_launchd_loaded, output, home, uid=os.getuid(), username=account.pw_name)  # windows-footgun: ok — native launchd only
         return ExistingService("launchd", ("launchctl", "kickstart", f"{domain}/{label}"),
                                "state = running" in output)
+    # No domain that answered is running the job. Before concluding it is absent, ask the listing
+    # that is NOT domain-explicit: it reaches a job loaded in a domain ``print`` cannot address.
+    listed = _run(["launchctl", "list", label], deadline)
+    job = _launchd_listed_job(listed.stdout or "", label) if listed.returncode == 0 else None
+    if job is not None:
+        pid, argv = job
+        # The same argv binding a print dump gets: a loaded job that is not THIS install's gateway
+        # is refused, never adopted.
+        _verify_binding(verify_gateway_argv, argv, home)
+        if pid is not None and _pid_alive(pid):
+            return ExistingService("launchd", ("launchctl", "kickstart", f"{domains[0][0]}/{label}"), True)
+        # Loaded but not running, and no answering domain could start it. Saying "the manager is
+        # unavailable" here would report a healthy launchd as dead; bootstrapping a second owner
+        # beside a job we can see but not address would be worse.
+        raise RuntimeStartError("service_manager_unaddressable", detail=(
+            f"{label} is loaded in launchd (pid {pid if pid is not None else 'none'}) but no domain "
+            f"answered `launchctl print` ({', '.join(d for d, _ in domains)}), so it cannot be started from here"))
     definition_path = next((path for _domain, path in domains if path is not None), None)
     if definition_path is not None:
         domain = next(d for d, path in domains if path == definition_path)
@@ -275,6 +323,12 @@ def _launchd(home: Path, deadline: float) -> ExistingService | None:
         # Load ONLY the existing file, never bootout/rewrite or kickstart -k, and load it into
         # the domain its own definition names.
         return ExistingService("launchd", ("launchctl", "bootstrap", domain, str(definition_path)))
+    if unaddressable == len(domains):
+        # Not one domain could be asked: that is not "no service", and the caller must not read it
+        # as a dead gateway (nor spawn an owner beside one it cannot see).
+        raise RuntimeStartError("service_manager_unaddressable", detail=(
+            f"no launchd domain answered `launchctl print` ({', '.join(d for d, _ in domains)}): launchctl cannot "
+            "address the service manager from this context"))
     return None
 
 
