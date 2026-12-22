@@ -20,7 +20,7 @@ from persistence.conversation.sessions import (
     RecentSessionEntry, ReplaceSessionConfig, RosterSession, RosterSessions, RosterWorker, RuntimeLock,
     SessionCountQuery, SessionCwdUsage, SessionEdge, SessionExists, SessionFacetEntry, SessionLifecycleStatus,
     SessionLineageKind, SessionListEntry, SessionListRow, SessionOrder, SessionQuery, SessionRecencyEntry,
-    SessionRecord, SessionWindow, SkillScaffoldedSession, TitleConflict, TitleSource, is_corrupt_model_config,
+    SessionRecord, SessionWindow, SkillScaffoldedSession, TitleConflict, TitleSource, UntitledSession, is_corrupt_model_config,
 )
 from session_rules import onboarding_flow
 from session_rules.legacy_local import same_owner
@@ -39,6 +39,7 @@ from ._store.local_migration import LEGACY_PREFIX
 from ._store.model_config import recent_model_config_key_ids, session_ids_with_model_config_key, update_conversation_model_config_value
 from ._store.portability import (
     cron_run_identity, distinct_session_cwds, get_session_rich_row, list_cron_job_runs, list_skill_scaffolded_sessions,
+    list_untitled_sessions,
 )
 from ._store.prompt_refresh import count_sessions_with_stored_prompt, prompt_refresh_epoch, request_prompt_refresh
 from ._store.search import search_sessions_by_id
@@ -1020,6 +1021,14 @@ class SQLiteSessionRepository:
         with refusals(holder):
             rows = list_skill_scaffolded_sessions(holder, limit)
         return tuple(SkillScaffoldedSession(session_id=SessionId(row["id"]), title=row["title"], content=row["content"])
+                     for row in rows)
+
+    def list_untitled_sessions(self, *, limit: int = 500) -> tuple[UntitledSession, ...]:
+        holder = self._store.holder()
+        with refusals(holder):
+            rows = list_untitled_sessions(holder, limit)
+        return tuple(UntitledSession(session_id=SessionId(row["id"]), source=row.get("source") or "",
+                                     content=row.get("content") or "")
                      for row in rows)
 
     def list_unlinked_telegram_sessions(

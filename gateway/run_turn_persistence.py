@@ -175,6 +175,22 @@ class GatewayTurnPersistenceMixin:
             except Exception as _e:
                 logger.debug("clear_resume_pending failed for %s: %s", session_key, _e, exc_info=True)
 
+        # A resumed turn that had adopted a restart-interrupted peer-delivery claim settles the
+        # record with THIS turn's outcome: the reply on success, failed on a failed/empty turn.
+        _resumed_session_id = (session_entry.session_id if session_entry is not None
+                               else agent_result.get("session_id"))
+        if _resumed_session_id and (getattr(self, "_adopted_delivery_claims", None) or {}).get(str(_resumed_session_id)):
+            try:
+                from gateway.run_resumed_deliveries import settle_for_resumed_session
+                _resumed_ok = bool(_should_clear_resume_pending_after_turn(agent_result))
+                _resumed_err = str(agent_result.get("error") or "") if not _resumed_ok else ""
+                settle_for_resumed_session(
+                    self, str(_resumed_session_id), delivered=_resumed_ok,
+                    reply=response if _resumed_ok else "", error=_resumed_err,
+                )
+            except Exception:
+                logger.debug("settling adopted delivery claims failed for %s", _resumed_session_id, exc_info=True)
+
         # Normalize empty responses: surface errors, partial failures, and work-without-text.
         # Fix for #18765.
         if not _intentional_silence:

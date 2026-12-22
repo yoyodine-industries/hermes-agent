@@ -220,15 +220,14 @@ def _maybe_title_session_at_turn_start(
     if not session_db or not session_id:
         return
     platform = str(getattr(agent, "platform", "") or "").lower()
-    if platform in _UNTITLED_PLATFORMS:
-        return
     from agent.oneshot_footprint import agent_is_oneshot
-    if agent_is_oneshot(agent):  # nothing shows a one-shot's title, and the call is a second paid request
-        return
+    oneshot = agent_is_oneshot(agent)
     try:
         from agent.agent_init_session import agent_interface
         from session_rules.turns import flatten_message_text
-        from agent.title_generator import apply_subagent_title, maybe_auto_title
+        from agent.title_generator import (
+            apply_subagent_title, ensure_session_title, maybe_auto_title,
+        )
 
         # Turn's user message as text; image-only turns yield "" and are skipped.
         user_text = ""
@@ -253,8 +252,19 @@ def _maybe_title_session_at_turn_start(
             if not getattr(agent, "_session_db_created", False):
                 return
         persistence = agent_interface(agent)
+        # A delegate run is named BEFORE the one-shot guard: a child spawned from an unattended
+        # (one-shot) pass inherits that marker, and the guard below used to leave every such
+        # child untitled even though the subagent title costs no model call.
         if platform == "subagent":
             apply_subagent_title(session_db, session_id, user_text, persistence=persistence)
+            return
+        # Nothing may be left nameless: one-shot runs skip the MODEL upgrade (a second paid
+        # request) but still take the free derived title; cron names its own session and is only
+        # filled in when it left the row blank. Both are covered by ensure_session_title, which
+        # never calls a model and never replaces an existing title.
+        if oneshot or platform in _UNTITLED_PLATFORMS:
+            ensure_session_title(session_db, session_id, user_text, source=platform,
+                                 persistence=persistence)
             return
         # Snapshot runtime identity so the background titler can skip if the user
         # switches models before it fires.
@@ -283,6 +293,11 @@ def _maybe_title_session_at_turn_start(
             title_preview=title_preview,
             persistence=persistence,
         )
+        # The opener may still have been un-titleable (our own scaffolding, an attachment-only
+        # drop): the derived title was never written, and the row would read "Untitled" in every
+        # list. Fill it with ensure_session_title's derived/fallback title — no model call.
+        ensure_session_title(session_db, session_id, user_text, source=platform,
+                             persistence=persistence)
         # Unstarted = the title call would share a self-hosted endpoint with this turn's request
         # (#117296); ``finalize_turn`` starts it once the model has answered.
         if upgrade is not None and upgrade.ident is None:

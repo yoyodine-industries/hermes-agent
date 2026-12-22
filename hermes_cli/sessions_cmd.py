@@ -1450,6 +1450,42 @@ def _cmd_stats(args, *, persistence=None):
         print(f"Database size: {_size_mb(db_path):.1f} MB")
 
 
+def _cmd_retitle_untitled(args, *, persistence=None):
+    """Give every untitled session a readable derived title (never a model call).
+
+    A NULL title renders as "Untitled" in every session list. New turns are covered by
+    ensure_session_title; this is the one-time backfill for the rows already in the store. Dry run
+    unless --apply is passed.
+    """
+    from agent.title_generator import ensure_session_title, fallback_title_text
+    limit = max(1, int(getattr(args, "limit", 500) or 500))
+    apply_changes = bool(getattr(args, "apply", False))
+    rows = persistence.sessions.list_untitled_sessions(limit=limit)
+    if not rows:
+        print("No untitled sessions.")
+        return
+    mode = "" if apply_changes else " (dry run — pass --apply to write)"
+    print(f"{len(rows)} untitled session(s){mode}:")
+    changed = 0
+    for row in rows:
+        preview = fallback_title_text(row.session_id, row.content, source=row.source)
+        print(f"  {row.session_id} [{row.source or 'local'}]\n    → {preview!r}")
+        if not apply_changes:
+            changed += 1
+            continue
+        if ensure_session_title(None, row.session_id, row.content, source=row.source,
+                                persistence=persistence) is not None:
+            changed += 1
+        else:
+            print("    skipped: a title was written concurrently, or the store refused it")
+    if not changed:
+        print("  nothing to do.")
+    elif apply_changes:
+        print(f"✓ Titled {changed} session(s).")
+    else:
+        print(f"Would title {changed} session(s).")
+
+
 # -- dispatch -----------------------------------------------------------------
 
 def _cmd_repair_profiles(args):
@@ -1484,7 +1520,7 @@ _DB_HANDLERS = {
     "list": _cmd_list, "export": _cmd_export, "delete": _cmd_delete, "rename": _cmd_rename, "pinned": _cmd_pinned,
     "prune": partial(_cmd_prune_or_archive, action="prune"), "pin": partial(_cmd_pin, pinning=True),
     "archive": partial(_cmd_prune_or_archive, action="archive"), "unpin": partial(_cmd_pin, pinning=False),
-    "retitle-skills": _cmd_retitle_skills, "browse": _cmd_browse, "optimize": _cmd_optimize,
+    "retitle-skills": _cmd_retitle_skills, "retitle-untitled": _cmd_retitle_untitled, "browse": _cmd_browse, "optimize": _cmd_optimize,
     "clean-markers": _cmd_clean_markers, "optimize-storage": _cmd_optimize_storage,
     "repair-routing": _cmd_repair_routing, "repair-prompts": _cmd_repair_prompts, "stats": _cmd_stats,
     "refresh-prompts": _cmd_refresh_prompts,

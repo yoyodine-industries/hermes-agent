@@ -667,6 +667,11 @@ class GatewayStartupMixin:
             _resume_state.turn.started_ts = time.time()
             note_running_chat_owner(self, entry.session_key, source)  # this loop runs in the launch scope
             self._persist_active_agents()
+            # A peer-delivery turn this restart interrupted holds a claim naming the dead pid; this
+            # process is the one resuming the turn, so it takes the claim over and settles it with
+            # the resumed turn's own outcome (gateway.run_resumed_deliveries).
+            from gateway.run_resumed_deliveries import adopt_for_resumed_session
+            adopt_for_resumed_session(self, entry.session_id)
             # Empty-text internal event: the _is_resume_pending branch prepends the reason-aware note.
             event = MessageEvent(text="", message_type=MessageType.TEXT, source=source, internal=True)
             task = self._retain_background_task(

@@ -316,6 +316,61 @@ def _attachment_only_opener(message: str) -> bool:
     return not residual.strip()
 
 
+# Section label a delegate_task brief puts before the actual goal (``agent.subagents.progress``:
+# ``CONTEXT:\n<context>\n\nTASK:\n<goal>``). Titling by the first line named every delegate run
+# after the label itself ("Subagent: CONTEXT:") instead of the work it was given.
+_TASK_SECTION_RE = re.compile(r"(?m)^\s*TASK:\s*$")
+# Unattended runner banners: their first line is a fixed instruction, and the run's identity
+# (profile / item) is what tells two passes apart in a session list.
+_DIDDLER_BRIEF_RE = re.compile(
+    r"^\s*YOU ARE BEING DIDDLED\b[^\n]*?\bPROFILE\s+([A-Za-z0-9._/-]+)")
+_SDLC_CODE_PASS_RE = re.compile(
+    r"^\s*INLINE SDLC CODE PASS\b[^\n]*\n+\s*ITEM:\s*([A-Za-z0-9._-]+)")
+# A scheduled cron prompt carries its delivery instructions before the task prompt.
+_CRON_PREAMBLE_RE = re.compile(
+    r"^\s*\[IMPORTANT:\s*You are running as a scheduled cron job\..*?\](?:\s*\[CURRENT RUN TIME:[^\]]*\])?\s*",
+    re.DOTALL)
+# Session ids minted by ``YYYYMMDD_HHMMSS_<hex>``; a readable stamp for a row with no content.
+_SESSION_ID_STAMP_RE = re.compile(r"^(\d{4})(\d{2})(\d{2})_(\d{2})(\d{2})\d{2}(?:_|$)")
+_SOURCE_TITLE_LABELS = {
+    "oneshot": "One-shot run",
+    "cron": "Scheduled run",
+    "subagent": "Subagent run",
+    "kanban": "Worker run",
+    "api": "API session",
+}
+
+
+def opener_topic_text(text: str) -> str:
+    """The topical part of an opener, with machine scaffolding (brief section labels, unattended
+    runner banners, cron delivery instructions) removed. Human openers pass through unchanged.
+
+    Titles must name the work, not the wrapper: a delegate brief's first line is ``CONTEXT:``,
+    an unattended pass opens with its fixed banner, and a cron prompt opens with its delivery
+    instructions. Reducing each to its subject is what makes an operator-readable title possible
+    for every session, machine-driven ones included.
+    """
+    raw = (text or "").strip()
+    if not raw:
+        return ""
+    m = _SDLC_CODE_PASS_RE.match(raw)
+    if m:
+        return f"SDLC pass {m.group(1)}"
+    m = _DIDDLER_BRIEF_RE.match(raw)
+    if m:
+        return f"Diddler pass {m.group(1)}"
+    if _CRON_PREAMBLE_RE.match(raw):
+        raw = _CRON_PREAMBLE_RE.sub("", raw, count=1).strip()
+    task = _TASK_SECTION_RE.search(raw)
+    if task is not None:
+        body = raw[task.end():].strip()
+        if body:
+            raw = body
+    elif raw.startswith("CONTEXT:"):
+        raw = raw[len("CONTEXT:"):].strip()
+    return raw
+
+
 def _summarize_user_message(user_message: str) -> str:
     """Text worth titling: describe a ``/skill`` invocation (it embeds the whole skill body), then strip wrappers."""
     if not user_message:
@@ -326,7 +381,7 @@ def _summarize_user_message(user_message: str) -> str:
         described = describe_skill_invocation(user_message)
     except Exception:
         logger.debug("Skill-scaffolding summary failed; titling raw", exc_info=True)
-    return strip_control_wrappers(user_message if described is None else described)
+    return strip_control_wrappers(opener_topic_text(user_message if described is None else described))
 
 
 def build_title_input(user_message: str, title_preview: str | None = None) -> str:
@@ -758,15 +813,78 @@ def _persist_session_title(session_db, session_id, title, *, source, dedupe=True
         return _set(deduped)
 
 
-def apply_subagent_title(session_db, session_id: str, goal: str, *, persistence=None) -> Optional[str]:
-    """Title a delegate run ``Subagent: <goal's first line>`` at ``derived`` authority. No model call:
-    runs fan out in bulk, and the prefix alone is what tells them apart from conversations wherever
-    ``sessions.show_subagents`` lists them (#97202). Collisions get ``#N``. Never raises."""
+def _session_stamp(session_id: str) -> str:
+    """A readable identity for a session that has no content to name it by: the ``YYYYMMDD_HHMMSS``
+    stamp the id carries (``2026-12-15 23:39``), else the id's first 12 chars."""
+    m = _SESSION_ID_STAMP_RE.match(str(session_id or ""))
+    if m:
+        y, mo, d, h, mi = m.groups()
+        return f"{y}-{mo}-{d} {h}:{mi}"
+    return str(session_id or "")[:12] or "unknown"
+
+
+def fallback_title_text(session_id: str, user_message: str = "", *, source: str = "",
+                        fallback_label: str | None = None) -> str:
+    """The derived/fallback title ``ensure_session_title`` would write, without touching a store.
+
+    Shared with the ``hermes sessions retitle-untitled`` preview so the dry run shows exactly the
+    title an --apply would write.
+    """
+    label = fallback_label or _SOURCE_TITLE_LABELS.get(str(source or "").lower(), "Session")
+    topic = opener_topic_text(user_message) if user_message else ""
+    if topic.lstrip().startswith(_MACHINE_PREFIXES) or _attachment_only_opener(topic):
+        topic = ""
+    title = derive_title(topic) if topic else None
+    return title or f"{label} {_session_stamp(session_id)}"
+
+
+def ensure_session_title(
+    session_db, session_id: str, user_message: str = "", *, source: str = "",
+    fallback_label: str | None = None, persistence=None,
+) -> Optional[str]:
+    """Give an UNTITLED session a readable derived title; never raises, never calls a model.
+
+    The backstop behind every titling path. Machine-backed sessions (one-shot passes, delegate
+    runs, cron prompts) and openers that reduce to nothing once scaffolding is stripped used to
+    end with a NULL title, which every session list renders as "Untitled". The derived title
+    names the opener's topic when it has one; a session with no topical content (an empty row, or
+    an opener that is only our own scaffolding) gets ``<label> <stamp>`` instead. Never replaces a
+    title the session already holds, at any authority.
+    """
+    if not session_id or (not session_db and persistence is None):
+        return None
     try:
-        derived = derive_title(goal) if is_titleable_user_message(goal) else None
+        if not _session_is_untitled(session_db, session_id, persistence=persistence):
+            return None
+        title = fallback_title_text(session_id, user_message, source=source, fallback_label=fallback_label)
+        persisted = _persist_session_title(
+            session_db, session_id, title, source="derived", persistence=persistence,
+        )
+        if persisted:
+            logger.debug("Fallback session title: %s (%s)", persisted, source or "session")
+        return persisted
+    except Exception:
+        logger.debug("Fallback title failed for %s", session_id, exc_info=True)
+        return None
+
+
+def apply_subagent_title(session_db, session_id: str, goal: str, *, persistence=None) -> Optional[str]:
+    """Title a delegate run ``Subagent: <goal's task line>`` at ``derived`` authority. No model call:
+    runs fan out in bulk, and the prefix alone is what tells them apart from conversations wherever
+    ``sessions.show_subagents`` lists them (#97202). Collisions get ``#N``. Never raises.
+
+    The brief's ``CONTEXT:`` preamble is scaffolding, not a title — the goal after ``TASK:`` names
+    the run. A brief that still yields nothing gets the run's stamp, so a delegate run is never
+    left nameless.
+    """
+    try:
+        topic = opener_topic_text(goal)
+        derived = derive_title(topic) if topic else None
+        if not derived:
+            derived = f"run {_session_stamp(session_id)}"
         return _persist_session_title(
             session_db, session_id, f"Subagent: {derived}", source="derived", persistence=persistence,
-        ) if derived else None
+        )
     except Exception:
         logger.debug("Subagent title failed for %s", session_id, exc_info=True)
         return None
