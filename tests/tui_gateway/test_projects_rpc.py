@@ -814,3 +814,127 @@ def test_project_tree_rows_name_every_lineage_segment():
         "comp-tip": ("comp-root", ["comp-root", "comp-tip"]),
         "loc-b": (None, ["loc-a", "loc-b"]),
     }
+
+
+# ── desktop.projects_only_declared: config-gated declared-project-only sidebar ──
+
+
+def _declared_only_cfg(flag):
+    return {"desktop": {"projects_only_declared": flag}}
+
+
+def _init_repo(path: Path) -> None:
+    path.mkdir(parents=True, exist_ok=True)
+    subprocess.run(["git", "init"], cwd=path, check=True, capture_output=True)
+
+
+def test_projects_only_declared_defaults_false():
+    from hermes_cli.config import DEFAULT_CONFIG
+
+    assert DEFAULT_CONFIG["desktop"]["projects_only_declared"] is False
+
+
+def test_projects_only_declared_true_emits_only_declared_projects(monkeypatch, tmp_path):
+    """Flag true: session-cwd auto projects, discovered repos and Home are all absent."""
+    launch_home = _profile_dir(tmp_path, "declared-true")
+    declared_repo = tmp_path / "repos" / "declared"
+    auto_repo = tmp_path / "repos" / "auto"
+    discovered_repo = tmp_path / "repos" / "discovered"
+    _init_repo(declared_repo)
+    _init_repo(auto_repo)
+    _init_repo(discovered_repo)
+    _bind_profiles(monkeypatch, tmp_path, {"default": launch_home})
+
+    declared = _create_project(launch_home, "Declared", declared_repo, use=True)
+    archived = _create_project(launch_home, "Archived", tmp_path / "repos" / "archived")
+    _create_session(launch_home, "declared-session", declared_repo)
+    _create_session(launch_home, "auto-session", auto_repo)
+
+    with _serving_launch_profile(launch_home):
+        _call("projects.record_repos", {"repos": [{"root": str(discovered_repo), "label": "discovered"}]})
+        _call("projects.archive", {"id": archived["id"]})
+        monkeypatch.setattr(server, "_load_cfg", lambda: _declared_only_cfg(True))
+        tree = _call("projects.tree")
+
+    assert [p["id"] for p in tree["projects"]] == [declared["id"]]
+    assert [p["label"] for p in tree["projects"]] == ["Declared"]
+    assert all(not p.get("isAuto") for p in tree["projects"])
+    assert all(p["id"] != "__no_project__" for p in tree["projects"])
+    assert tree["scoped_session_ids"] == ["declared-session"]
+
+
+def test_projects_only_declared_false_keeps_auto_and_discovered_projects(monkeypatch, tmp_path):
+    """Flag false (and absent): upstream behaviour — auto + discovered nodes still appear."""
+    launch_home = _profile_dir(tmp_path, "declared-false")
+    declared_repo = tmp_path / "repos" / "declared"
+    auto_repo = tmp_path / "repos" / "auto"
+    discovered_repo = tmp_path / "repos" / "discovered"
+    _init_repo(declared_repo)
+    _init_repo(auto_repo)
+    _init_repo(discovered_repo)
+    _bind_profiles(monkeypatch, tmp_path, {"default": launch_home})
+
+    declared = _create_project(launch_home, "Declared", declared_repo, use=True)
+    _create_session(launch_home, "declared-session", declared_repo)
+    _create_session(launch_home, "auto-session", auto_repo)
+
+    with _serving_launch_profile(launch_home):
+        _call("projects.record_repos", {"repos": [{"root": str(discovered_repo), "label": "discovered"}]})
+        monkeypatch.setattr(server, "_load_cfg", lambda: _declared_only_cfg(False))
+        tree = _call("projects.tree")
+        monkeypatch.setattr(server, "_load_cfg", lambda: {"desktop": {}})
+        tree_default = _call("projects.tree")
+
+    for result in (tree, tree_default):
+        ids = [p["id"] for p in result["projects"]]
+        assert declared["id"] in ids
+        auto_nodes = [p for p in result["projects"] if p.get("isAuto")]
+        roots = {p["id"] for p in auto_nodes}
+        assert str(auto_repo) in roots
+        assert str(discovered_repo) in roots
+        assert "auto-session" in result["scoped_session_ids"]
+
+
+def test_projects_only_declared_zero_session_declared_project_is_kept(monkeypatch, tmp_path):
+    """A declared project with no sessions still renders (its folder repo seeded)."""
+    launch_home = _profile_dir(tmp_path, "declared-zero")
+    empty_repo = tmp_path / "repos" / "empty"
+    empty_repo.mkdir(parents=True)
+    _bind_profiles(monkeypatch, tmp_path, {"default": launch_home})
+
+    declared = _create_project(launch_home, "Empty Declared", empty_repo, use=True)
+
+    with _serving_launch_profile(launch_home):
+        monkeypatch.setattr(server, "_load_cfg", lambda: _declared_only_cfg(True))
+        tree = _call("projects.tree")
+        drill = _call("projects.project_sessions", {"project_id": declared["id"]})
+
+    assert [p["id"] for p in tree["projects"]] == [declared["id"]]
+    node = tree["projects"][0]
+    assert node["sessionCount"] == 0
+    assert [r["id"] for r in node["repos"]] == [str(empty_repo)]
+
+    assert drill["project"] is not None
+    assert drill["project"]["id"] == declared["id"]
+    assert drill["project"]["sessionCount"] == 0
+    assert [r["id"] for r in drill["project"]["repos"]] == [str(empty_repo)]
+
+
+def test_projects_only_declared_project_sessions_hides_auto_project(monkeypatch, tmp_path):
+    """Flag true: drilling into an auto-project id returns no project; flag false still does."""
+    launch_home = _profile_dir(tmp_path, "declared-drill")
+    auto_repo = tmp_path / "repos" / "auto-drill"
+    _init_repo(auto_repo)
+    _bind_profiles(monkeypatch, tmp_path, {"default": launch_home})
+
+    _create_session(launch_home, "auto-drill-session", auto_repo)
+
+    with _serving_launch_profile(launch_home):
+        monkeypatch.setattr(server, "_load_cfg", lambda: _declared_only_cfg(False))
+        shown = _call("projects.project_sessions", {"project_id": str(auto_repo)})
+        monkeypatch.setattr(server, "_load_cfg", lambda: _declared_only_cfg(True))
+        hidden = _call("projects.project_sessions", {"project_id": str(auto_repo)})
+
+    assert shown["project"] is not None
+    assert shown["project"]["isAuto"] is True
+    assert hidden["project"] is None

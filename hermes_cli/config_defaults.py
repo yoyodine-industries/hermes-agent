@@ -2640,6 +2640,11 @@ DEFAULT_CONFIG = {
         "repo_scan_enabled": True,
         "repo_scan_roots": [],
         "repo_scan_exclude_paths": [],
+        # Declared-project-only sidebar. When True, projects.tree and
+        # projects.project_sessions emit ONLY non-archived declared projects: no auto
+        # projects minted from session working directories and no discovered repos.
+        # False keeps the upstream behaviour (session/discovered project nodes shown).
+        "projects_only_declared": False,
         # Extra Electron flags per launch, e.g. ["--ozone-platform=x11"] or GPU workarounds. List of
         # strings; a single string is shell-split.
         "electron_flags": [],
