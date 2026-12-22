@@ -326,6 +326,21 @@ _DIDDLER_BRIEF_RE = re.compile(
     r"^\s*YOU ARE BEING DIDDLED\b[^\n]*?\bPROFILE\s+([A-Za-z0-9._/-]+)")
 _SDLC_CODE_PASS_RE = re.compile(
     r"^\s*INLINE SDLC CODE PASS\b[^\n]*\n+\s*ITEM:\s*([A-Za-z0-9._-]+)")
+# A pipeline worker brief ("ROLE: you are ONE worker of the `<workflow>` lane's ... wave").
+# Titling by its first line named dozens of sessions after the boilerplate sentence instead of
+# the work: the wave and its subject (the override path / the PR number) are the identity.
+_ROLE_WORKER_RE = re.compile(r"^\s*ROLE:\s*you are ONE worker of the `([A-Za-z0-9_.-]+)` lane([^\n]*)", re.I)
+_OVERRIDE_REPAIR_PATH_RE = re.compile(r"override path:\s*`([^`\n]+)`", re.I)
+# A tree-preflight remediation brief ("IMMEDIATELY. You are the <role> senior tech lead ...
+# tree preflight has REFUSED ..."): one try to clear the refusal on the live tree.
+_TREE_PREFLIGHT_BRIEF_RE = re.compile(
+    r"^\s*IMMEDIATELY\.\s*You are the\s+([A-Za-z0-9_-]+)\s+senior tech lead\b", re.I)
+# A triage-handoff brief ("You are the <role> senior tech lead handling the <TOPIC> triage handoff").
+_TRIAGE_HANDOFF_RE = re.compile(
+    r"^\s*You are the\s+([A-Za-z0-9_-]+)\s+senior tech lead handling the\s+([A-Za-z][A-Za-z0-9_-]*)\s+triage handoff", re.I)
+# The skills-publish reviewer brief ("You are the `<lane>` lane (owner of the shared skills repo)").
+_SKILLS_REVIEW_RE = re.compile(
+    r"^\s*You are the\s+`([A-Za-z0-9_.-]+)`\s+lane\s*\(owner of the shared skills repo\)", re.I)
 # A scheduled cron prompt carries its delivery instructions before the task prompt.
 _CRON_PREAMBLE_RE = re.compile(
     r"^\s*\[IMPORTANT:\s*You are running as a scheduled cron job\..*?\](?:\s*\[CURRENT RUN TIME:[^\]]*\])?\s*",
@@ -358,7 +373,29 @@ def opener_topic_text(text: str) -> str:
         return f"SDLC pass {m.group(1)}"
     m = _DIDDLER_BRIEF_RE.match(raw)
     if m:
-        return f"Diddler pass {m.group(1)}"
+        return f"Diddler pass {m.group(1).rstrip('.')}"
+    m = _ROLE_WORKER_RE.match(raw)
+    if m:
+        workflow, rest = m.group(1).replace("_", "-"), m.group(2).lower()
+        if "override-repair" in rest:
+            path = _OVERRIDE_REPAIR_PATH_RE.search(raw)
+            return f"Override repair: {path.group(1)}" if path else "Override repair worker"
+        if "remediation" in rest:
+            named = re.search(r"PR:\s*`([^`\n]+)`", raw)
+            pr = re.search(r"([A-Za-z0-9_.-]+)#(\d+)", named.group(1)) if named else None
+            if pr:
+                return f"PR remediation: {pr.group(1)}#{pr.group(2)}"
+            return "PR remediation worker"
+        return f"{workflow} worker"
+    m = _TREE_PREFLIGHT_BRIEF_RE.match(raw)
+    if m and "tree preflight" in raw[:2000].lower():
+        return f"Tree preflight remediation ({m.group(1).lower()})"
+    m = _TRIAGE_HANDOFF_RE.match(raw)
+    if m:
+        return f"{m.group(2).capitalize()} triage ({m.group(1).lower()})"
+    m = _SKILLS_REVIEW_RE.match(raw)
+    if m:
+        return f"Skills publish review ({m.group(1)})"
     if _CRON_PREAMBLE_RE.match(raw):
         raw = _CRON_PREAMBLE_RE.sub("", raw, count=1).strip()
     task = _TASK_SECTION_RE.search(raw)

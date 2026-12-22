@@ -134,6 +134,47 @@ class TestOneShotStillTitiles:
         assert "Untitled" not in next(r for r in _listed(db) if r["id"] == "20261221_160000_f")["title"]
 
 
+class TestBriefTitles:
+    """Machine briefs get a title that names the work, not the boilerplate first line."""
+
+    def test_override_repair_worker_names_the_path(self, db):
+        _seed(db, "20261221_180000_a", "ROLE: you are ONE worker of the `hermes-update` lane's "
+              "override-repair wave. One worker, one override-repair card.\n\noverride path: `tools/approval.py`\n")
+        title = ensure_session_title(None, "20261221_180000_a",
+                                     "ROLE: you are ONE worker of the `hermes-update` lane's override-repair wave. "
+                                     "One worker, one override-repair card.\n\noverride path: `tools/approval.py`\n",
+                                     source="oneshot", persistence=db)
+        assert title == "Override repair: tools/approval.py"
+
+    def test_pr_remediation_worker_names_the_pr(self, db):
+        body = ("ROLE: you are ONE worker of the `hermes_pr_update` lane's remediation wave. One worker, one pull "
+                "request.\n\nPR: `yoyodine-industries/hermes-agent#200`\n")
+        assert fallback_title_text("20261221_180100_b", body, source="oneshot") == \
+            "PR remediation: hermes-agent#200"
+
+    def test_tree_preflight_remediation_brief(self):
+        body = ("IMMEDIATELY. You are the PLATFORM senior tech lead - the design authority for the Platform "
+                "domain.\nThe hermes-update tree preflight has REFUSED the tree about to be served.\n")
+        assert fallback_title_text("20261221_180200_c", body, source="oneshot") == \
+            "Tree preflight remediation (platform)"
+
+    def test_triage_handoff_brief(self):
+        body = ("You are the platform senior tech lead handling the HOST-HEALTH triage handoff.\n"
+                "The deterministic nodes have already measured.\n")
+        assert fallback_title_text("20261221_180300_d", body, source="oneshot") == \
+            "Host-health triage (platform)"
+
+    def test_skills_publish_review_brief(self):
+        body = ("You are the `platform-stl` lane (owner of the shared skills repo)\nreviewing ONE lane's "
+                "skill-draft commit before it is published.\n")
+        assert fallback_title_text("20261221_180400_e", body, source="oneshot") == \
+            "Skills publish review (platform-stl)"
+
+    def test_diddler_brief_has_no_trailing_period(self):
+        body = ("YOU ARE BEING DIDDLED — unattended pass. PROFILE platform-stl. No human answers: ACT, RECORD, EXIT.")
+        assert fallback_title_text("20261221_180500_f", body, source="oneshot") == "Diddler pass platform-stl"
+
+
 class TestRetitleUntitledCli:
 
     def test_dry_run_lists_and_apply_writes(self, db, capsys):
