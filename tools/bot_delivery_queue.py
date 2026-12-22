@@ -1530,6 +1530,80 @@ def note_turn_start(
         return None
 
 
+def adopt_resumed_claims(
+    home: str | os.PathLike[str], *, session_id: str, now_ns: int | None = None,
+    pid: int | None = None,
+) -> list[str]:
+    """Hand this process the open claims for ``session_id`` because it is RESUMING that session.
+
+    A peer-delivery turn interrupted by a gateway restart leaves its claim naming the dead
+    process, while the restarted gateway resumes the interrupted session turn from the
+    transcript (``resume_pending``). Without this adoption the next sweep sees a dead claimer
+    and settles the delivery ``ambiguous`` — telling the sender the payload MAY never have been
+    read, although this very process is answering it, and leaving no record that it was handled.
+    The open attempt is re-stamped with the resuming pid (and the adoption noted in the record),
+    so the lease stays held and the caller settles the delivery when the resumed turn returns.
+    Returns the adopted delivery ids; never raises.
+    """
+    if not session_id:
+        return []
+    now_ns = time.time_ns() if now_ns is None else int(now_ns)
+    me = os.getpid() if pid is None else int(pid)
+    adopted: list[str] = []
+    try:
+        with _locked(home) as root:
+            for record in _list(root, CLAIMED_DIR):
+                if str(record.get("target_session_id") or "") != session_id:
+                    continue
+                if record.get("status") in TERMINAL_STATUSES:
+                    continue
+                entry = _open_attempt(record)
+                if entry is None:
+                    continue
+                updated = dict(record)
+                updated["attempts_log"] = [dict(e) for e in (record.get("attempts_log") or [])]
+                target_entry = _open_attempt(updated)
+                if target_entry is None:
+                    continue
+                target_entry["pid"] = me
+                target_entry["adopted_at"] = now_ns
+                updated["updated_at"] = now_ns
+                path = root / CLAIMED_DIR / f"{record['delivery_id']}.json"
+                _write(path, updated)
+                _log("claim_adopted", updated, attempt=target_entry.get("attempt"))
+                adopted.append(str(record["delivery_id"]))
+    except Exception:  # adoption must never break the resume it serves
+        logger.debug("bot_delivery claim adoption failed for session %s", session_id, exc_info=True)
+    return adopted
+
+
+def settle_resumed_deliveries(
+    home: str | os.PathLike[str], delivery_ids: list[str], *, delivered: bool,
+    reply: str = "", error: str = "", now_ns: int | None = None,
+) -> list[dict[str, Any]]:
+    """Settle the claims a resumed session adopted as its turn finishes; never raises.
+
+    ``delivered`` is the resumed turn's own outcome: the message was answered in the session's
+    transcript. A failed/aborted resume settles ``failed`` so the row is terminal and the sender
+    learns the truth instead of the earlier lease-lost ambiguity.
+    """
+    settled: list[dict[str, Any]] = []
+    for delivery_id in delivery_ids or []:
+        try:
+            record = settle(
+                home, delivery_id,
+                status=STATUS_DELIVERED if delivered else STATUS_FAILED,
+                reply=reply if delivered else None,
+                error=None if delivered else (error or "resumed turn failed"),
+                reason=None if delivered else "resume_turn_failed",
+                now_ns=now_ns,
+            )
+            settled.append(record)
+        except Exception:
+            logger.debug("bot_delivery resumed-settle failed for %s", delivery_id, exc_info=True)
+    return settled
+
+
 def settle(
     home: str | os.PathLike[str],
     delivery_id: str,

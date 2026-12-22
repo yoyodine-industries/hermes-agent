@@ -178,6 +178,30 @@ def _get_session_rich_rows_batch(holder: StoreHolder, session_ids, compact_rows:
     return {s["id"]: s for s in map(_rich_row, _read_rows(holder, query, ids))}
 
 
+def list_untitled_sessions(holder: StoreHolder, limit: int = 500) -> list[dict[str, Any]]:
+    """Sessions whose title is NULL/blank, newest first, with their first user-turn content.
+
+    Backs ``hermes sessions retitle-untitled``: every session must carry a readable title, and a
+    NULL title renders as "Untitled" in every list. A session with no user message comes back with
+    ``content`` empty so the caller can fall back to a source + stamp title. Returns ``id``,
+    ``source`` and ``content``.
+    """
+    rows = _read_rows(holder, """
+                SELECT s.id, s.source, COALESCE(m.content, '') AS content
+                FROM sessions s
+                LEFT JOIN messages m ON m.id = (
+                    SELECT m2.id FROM messages m2
+                    WHERE m2.session_id = s.id AND m2.role = 'user'
+                      AND m2.content IS NOT NULL
+                    ORDER BY m2.timestamp, m2.id LIMIT 1
+                )
+                WHERE s.title IS NULL OR TRIM(s.title) = ''
+                ORDER BY s.started_at DESC
+                LIMIT ?
+                """, (int(limit),))
+    return [dict(row) for row in rows]
+
+
 def list_skill_scaffolded_sessions(holder: StoreHolder, limit: int = 200) -> list[dict[str, Any]]:
     """Titled sessions whose first user turn was a ``/skill`` invocation or a gateway
     auto-load scaffold (their titles describe the expanded skill body, not the

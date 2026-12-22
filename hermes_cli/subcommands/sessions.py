@@ -343,6 +343,16 @@ def build_sessions_parser(subparsers, *, cmd_sessions: Callable) -> None:
     sessions_retitle.add_argument(
         "--limit", type=int, default=200, help="Maximum sessions to examine (default: 200)")
 
+    sessions_retitle_untitled = sessions_subparsers.add_parser(
+        "retitle-untitled", help="Give every untitled session a readable derived title",
+        description="A session with no title renders as \"Untitled\" in every list. This derives "
+            "a descriptive title for each untitled session from its opening message (machine "
+            "scaffolding stripped), or from its source and timestamp when there is no content. "
+            "Never calls a model. Lists what it would change unless --apply is passed.")
+    _flag(sessions_retitle_untitled, "--apply", help="Write the new titles (default: dry run)")
+    sessions_retitle_untitled.add_argument(
+        "--limit", type=int, default=500, help="Maximum sessions to examine (default: 500)")
+
     _add_browse(sessions_subparsers)
 
     sessions_import = sessions_subparsers.add_parser(

@@ -87,6 +87,7 @@ __all__ = [
     "SkillScaffoldedSession",
     "TitleConflict",
     "TitleSource",
+    "UntitledSession",
     "bound_activity_description",
     "is_automatic_end_reason",
     "is_corrupt_model_config",
@@ -750,6 +751,15 @@ class SkillScaffoldedSession:
 
 
 @dataclass(frozen=True, slots=True)
+class UntitledSession:
+    """A session with no title of its own, with its source and first user-turn content."""
+
+    session_id: SessionId
+    source: str
+    content: str
+
+
+@dataclass(frozen=True, slots=True)
 class SessionFacetEntry:
     """One facet-listing row with its ``last_active`` and first-user-turn ``preview``."""
 
@@ -1287,6 +1297,10 @@ class SessionRepository(Protocol):
 
     def list_skill_scaffolded_sessions(self, *, limit: int = 200) -> tuple[SkillScaffoldedSession, ...]:
         """Titled sessions whose first user row with content starts with a skill scaffold, newest first."""
+        ...
+
+    def list_untitled_sessions(self, *, limit: int = 500) -> tuple[UntitledSession, ...]:
+        """Sessions carrying no title of their own, newest first, with their source and first user-turn content."""
         ...
 
     def list_unlinked_telegram_sessions(
