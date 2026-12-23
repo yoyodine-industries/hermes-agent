@@ -294,6 +294,14 @@ def _create_session(rid, params: dict, *, copy_parent_history: bool = False) -> 
     # Only a chosen workspace persists as cwd; the launch-dir fallback is "No workspace"
     # (#108205: the desktop arm lets the client vouch for a host-invisible path, #52589 provenance).
     explicit_cwd, session_cwd, remote_cwd = _resolve_create_cwd(params, source, profile_home)
+    # A desktop chat the operator did not pin to a workspace belongs to the profile's ACTIVE
+    # declared project: adopt its primary folder, so the sidebar files the chat under that
+    # project (the tree groups by session cwd) instead of an unowned row.
+    if (source == "desktop" and not _flag(params, "cwd_explicit") and not remote_cwd
+            and _effective_terminal_backend() == "local"):
+        adopted = _active_project_cwd(profile_home, session_cwd)
+        if adopted:
+            explicit_cwd, session_cwd = True, adopted
     _enable_gateway_prompts()
     from .methods_session_model_guard import create_overrides
     try:

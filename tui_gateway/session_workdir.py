@@ -262,6 +262,64 @@ def _resolve_create_cwd(params: dict, source: str, profile_home) -> tuple[bool, 
     return explicit_cwd, session_cwd, remote_cwd
 
 
+def _active_project_cwd(profile_home, cwd: str = "") -> str:
+    """The profile's ACTIVE declared project's primary folder, for a new desktop chat.
+
+    The sidebar lists a chat under the project that declares its working directory. A
+    desktop session created without an explicit workspace pick (``cwd_explicit`` false)
+    whose inherited cwd sits under no declared project folder would stay unowned in the
+    sidebar forever; adopting the ACTIVE project's primary folder (the one the project
+    menu's set-active names) files the chat under the project the operator works in.
+
+    "" when the profile has no registry or no active project, when that project declares
+    no existing folder, or when *cwd* already lies inside a declared project folder (the
+    inherited choice wins). ``profile_home`` None is the launch profile: its home is this
+    process's Hermes home.
+    """
+    import os as _os
+    from pathlib import Path as _Path
+
+    if not profile_home:
+        try:
+            from hermes_constants import get_hermes_home as _get_hermes_home
+            profile_home = _get_hermes_home()
+        except Exception:
+            return ""
+    if not profile_home:
+        return ""
+    db_path = _Path(str(profile_home)) / "projects.db"
+    if not db_path.is_file():
+        return ""
+    try:
+        from hermes_cli import projects_db as pdb
+        with pdb.connect_closing(db_path) as conn:
+            projects = pdb.list_projects(conn)
+            active_id = pdb.get_active_id(conn)
+    except Exception:
+        return ""
+
+    def _real(path: str) -> str:
+        try:
+            return _os.path.realpath(_os.path.expanduser(path)).rstrip("/\\")
+        except (OSError, ValueError):
+            return ""
+
+    folders = [f.path for p in projects for f in (p.folders or []) if f.path]
+    target = _real(cwd) if cwd else ""
+    if target and any(_real(f) and (target == _real(f) or target.startswith(_real(f) + _os.sep))
+                      for f in folders):
+        return ""
+    active = next((p for p in projects if p.id == active_id and not p.archived), None)
+    if active is None:
+        return ""
+    ordered = ([active.primary_path] if active.primary_path else []) + [
+        f.path for f in sorted(active.folders or [], key=lambda f: not f.is_primary)]
+    for candidate in ordered:
+        if candidate and _os.path.isdir(candidate):
+            return candidate
+    return ""
+
+
 def _persisted_session_cwd(session: dict) -> str | None:
     """The cwd to stamp on the session's DB row, or None to leave it unset (launch-dir rule: ``_ensure_session_db_row``)."""
     if session.get("explicit_cwd"):
