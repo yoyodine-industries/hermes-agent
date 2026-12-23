@@ -938,3 +938,37 @@ def test_projects_only_declared_project_sessions_hides_auto_project(monkeypatch,
     assert shown["project"] is not None
     assert shown["project"]["isAuto"] is True
     assert hidden["project"] is None
+
+
+def test_projects_only_declared_carrier_session_maps_to_bound_active_project(monkeypatch, tmp_path):
+    """A carrier (Diddler/SDLC code) oneshot session with an origin project_slug binding
+    files under that declared project even when its cwd is outside every project folder."""
+    launch_home = _profile_dir(tmp_path, "declared-carrier")
+    declared_repo = tmp_path / "repos" / "declared-carrier"
+    carrier_cwd = tmp_path / "carrier-engine-root"
+    declared_repo.mkdir(parents=True)
+    carrier_cwd.mkdir(parents=True)
+    _bind_profiles(monkeypatch, tmp_path, {"default": launch_home})
+
+    declared = _create_project(launch_home, "Declared Carrier", declared_repo, use=True)
+    from persistence_assembly import open_persistence, profile_scope
+    from tests.fixtures.storage_seed import seed_messages, seed_session
+
+    with open_persistence(profile_scope(home=launch_home)) as db:
+        seed_session(
+            db, "carrier-session", "oneshot", cwd=str(carrier_cwd),
+            title="Diddler pass platform-stl #1",
+            origin_json='{"chat_id": "carrier-session", "project_slug": "%s"}' % declared["slug"],
+        )
+        seed_messages(db, "carrier-session", {"role": "user", "content": "carrier pass"})
+
+    with _serving_launch_profile(launch_home):
+        monkeypatch.setattr(server, "_load_cfg", lambda: _declared_only_cfg(True))
+        tree = _call("projects.tree")
+
+    assert [p["id"] for p in tree["projects"]] == [declared["id"]]
+    node = tree["projects"][0]
+    assert node["sessionCount"] == 1
+    assert "carrier-session" in tree["scoped_session_ids"]
+    assert all(not p.get("isAuto") for p in tree["projects"])
+    assert all(p["id"] != "__no_project__" for p in tree["projects"])

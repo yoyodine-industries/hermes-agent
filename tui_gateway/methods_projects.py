@@ -351,6 +351,8 @@ def _project_tree_row(entry) -> dict:
     """Project a session listing entry to the minimal shape the sidebar renders (grouping fields +
     what ``SidebarSessionRow`` reads), minus the heavy columns."""
     s = entry.session
+    origin = getattr(s, "origin", None)
+    project_slug = origin.get("project_slug") if isinstance(origin, dict) else None
     return {
         "id": s.session_id, "_lineage_root_id": entry.lineage_root_id,
         "_lineage_ids": list(entry.lineage_ids) or None,
@@ -361,15 +363,18 @@ def _project_tree_row(entry) -> dict:
         "message_count": s.message_count or 0, "tool_call_count": s.tool_call_count or 0,
         "input_tokens": s.input_tokens or 0, "output_tokens": s.output_tokens or 0,
         "actual_cost_usd": s.actual_cost_usd, "estimated_cost_usd": s.estimated_cost_usd, "model": s.model,
-        "is_active": False, "cwd": s.cwd, "git_branch": s.git_branch, "git_repo_root": s.git_repo_root}
+        "is_active": False, "cwd": s.cwd, "git_branch": s.git_branch, "git_repo_root": s.git_repo_root,
+        "project_slug": str(project_slug).strip() if isinstance(project_slug, str) else ""}
 
 
 def _project_tree_inputs(
-    persistence, session_limit: int, *, include_discovered: bool
+    persistence, session_limit: int, *, include_discovered: bool, declared_only: bool = False
 ) -> tuple[list[dict], list[dict], list[dict], str | None]:
     """Gather (sessions, projects, discovered_repos, active_id) for build_tree.
     ``include_discovered`` is the zero-session-repo overview tier; drill-in skips it (and
-    the distinct-cwd scan + git probes) on that per-turn path."""
+    the distinct-cwd scan + git probes) on that per-turn path. In declared-only mode,
+    carrier sessions (source ``oneshot``) carrying an explicit ``project_slug`` binding in
+    their origin are included so they file under the active project they name."""
     # compact_rows: selecting the system-prompt blob only to drop it costs tens of MB of reads.
     from persistence.conversation.sessions import SessionOrder, SessionQuery, SessionWindow
     rows = persistence.sessions.list_sessions(
@@ -377,6 +382,17 @@ def _project_tree_inputs(
                      exclude_sources=tuple(_PROJECT_TREE_EXCLUDED_SOURCES), include_archived=False),
         SessionWindow(limit=session_limit, offset=0), compact_rows=True)
     sessions = [_project_tree_row(r) for r in rows]
+    if declared_only:
+        seen = {s["id"] for s in sessions}
+        carriers = persistence.sessions.list_sessions(
+            SessionQuery(order=SessionOrder.LAST_ACTIVE, min_message_count=1, include_children=False,
+                         sources=("oneshot",), include_archived=False),
+            SessionWindow(limit=session_limit, offset=0), compact_rows=True)
+        for entry in carriers:
+            row = _project_tree_row(entry)
+            if row["id"] not in seen and row.get("project_slug"):
+                sessions.append(row)
+                seen.add(row["id"])
     # Parallel-warm the git cache so build_tree's resolver doesn't cold-probe each cwd in turn.
     git_probe.warm_roots(s["cwd"] for s in sessions if s.get("cwd"))
     from hermes_cli import projects_db as pdb
@@ -418,7 +434,8 @@ def _build_project_tree(
     with contextlib.nullcontext(persistence) if persistence is not None else _persistence_for(db) as persistence:
         sessions, projects, discovered, active_id = _project_tree_inputs(
             persistence, session_limit,
-            include_discovered=include_discovered and not declared_only)
+            include_discovered=include_discovered and not declared_only,
+            declared_only=declared_only)
     # build_tree also resolves declared project folders and discovered roots — warm them too.
     git_probe.warm_roots(
         [str(f.get("path") or "") for p in projects for f in (p.get("folders") or [])]
