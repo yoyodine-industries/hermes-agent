@@ -63,13 +63,27 @@ def _gateway_origin_json(agent: "AIAgent") -> Optional[str]:
     chat_id = getattr(agent, "_chat_id", None)
     session_key = getattr(agent, "_gateway_session_key", None)
     user_id = getattr(agent, "_user_id", None)
+    # Carrier-created sessions (Diddler, SDLC code pass) declare the active project they
+    # belong to through their client environment.  Bind it on the session's origin so the
+    # project tree files the session under that project instead of minting an auto project.
+    project_slug = ""
+    try:
+        from agent.session_client_env import session_env
+        project_slug = str(session_env("HERMES_SESSION_PROJECT", "") or "").strip()
+    except Exception:
+        project_slug = ""
     if not (chat_id or session_key or user_id):
-        return None
-    origin: dict[str, Any] = {
-        "platform": getattr(agent, "platform", None) or "", "chat_id": chat_id,
-        "chat_name": getattr(agent, "_chat_name", None), "chat_type": getattr(agent, "_chat_type", None) or "dm",
-        "user_id": user_id, "user_name": getattr(agent, "_user_name", None), "thread_id": getattr(agent, "_thread_id", None),
-    }
+        if not project_slug:
+            return None
+        origin: dict[str, Any] = {}
+    else:
+        origin = {
+            "platform": getattr(agent, "platform", None) or "", "chat_id": chat_id,
+            "chat_name": getattr(agent, "_chat_name", None), "chat_type": getattr(agent, "_chat_type", None) or "dm",
+            "user_id": user_id, "user_name": getattr(agent, "_user_name", None), "thread_id": getattr(agent, "_thread_id", None),
+        }
+    if project_slug:
+        origin["project_slug"] = project_slug
     if getattr(agent, "_user_id_alt", None):
         origin["user_id_alt"] = agent._user_id_alt
     profile = getattr(agent, "_profile_name", None)

@@ -222,6 +222,45 @@ def find_by_primary_path(conn: sqlite3.Connection, path: str, *, include_archive
     return None
 
 
+def _yaanban_store_path() -> str:
+    return (os.environ.get("YANBAN_DB") or os.environ.get("YANBAN_PROD_STORE_OPEN")
+            or "/opt/hermes_prod/state/yaanban.db")
+
+
+def _project_creation_test_bypass() -> bool:
+    return bool(os.environ.get("PYTEST_CURRENT_TEST")) and os.environ.get("HERMES_TEST_PROJECT_CREATE_BYPASS") == "1"
+
+
+def require_active_yaanban_project(slug: str) -> None:
+    """Refuse to create a Hermes project unless it is an active Yaanban project.
+
+    Yaanban is the registry of record. The sanctioned way to create a project is to charter it
+    with the yaanban_project tool (verb ``charter``); the Hermes registry sync then seeds the
+    row. Every creation caller funnels through ``create_project``, so the gate lives here.
+    """
+    if _project_creation_test_bypass():
+        return
+    path = _yaanban_store_path()
+    try:
+        with contextlib.closing(sqlite3.connect(f"file:{path}?mode=ro", uri=True, timeout=2.0)) as ydb:
+            row = ydb.execute(
+                "SELECT 1 FROM project WHERE slug = ? AND state = 'active' LIMIT 1", (slug,)
+            ).fetchone()
+    except sqlite3.Error as exc:
+        raise ValueError(
+            f"cannot verify project '{slug}' against the active Yaanban registry at {path}: {exc}. "
+            "Hermes projects must be chartered in Yaanban first via the yaanban_project tool verb "
+            "'charter' (workstream_id, slug, title, owner_seat, dod_criteria); the Hermes registry "
+            "sync then seeds the row."
+        ) from exc
+    if row is None:
+        raise ValueError(
+            f"project '{slug}' is not an active Yaanban project; refusing to create it. "
+            "Charter it in Yaanban first via the yaanban_project tool verb 'charter' (workstream_id, "
+            "slug, title, owner_seat, dod_criteria); the Hermes registry sync then seeds the row."
+        )
+
+
 def create_project(
     conn: sqlite3.Connection, *, name: str, slug: Optional[str] = None, folders: Optional[Iterable[str]] = None,
     primary_path: Optional[str] = None, description: Optional[str] = None, icon: Optional[str] = None,
@@ -233,6 +272,7 @@ def create_project(
     if not name:
         raise ValueError("project name must not be empty")
     slug_candidate = normalize_slug(slug) if slug else _slugify(name)
+    require_active_yaanban_project(str(slug_candidate or ""))
     pid = "p_" + secrets.token_hex(4)
     now = _now()
     folder_paths = list(dict.fromkeys(p for p in map(_normalize_path, folders or []) if p))
