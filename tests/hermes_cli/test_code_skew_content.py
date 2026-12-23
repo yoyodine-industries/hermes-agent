@@ -141,7 +141,7 @@ def test_unknown_is_never_clear(home, tree):
     tf.record_boot(root=tree)
     record = dict(tf.recorded_boot(os.getpid()) or {})
     assert record, "the boot record must be readable from outside the writing call"
-    foreign = home / "kanban" / "tree_boot_records" / "1.json"
+    foreign = home / "state" / "tree_boot_records" / "1.json"
     foreign.parent.mkdir(parents=True, exist_ok=True)
     foreign.write_text(json.dumps({**record, "pid": 1, "identity": "bootsession:not-this-host|0|0"}),
                        encoding="utf-8")
@@ -162,8 +162,9 @@ def test_the_persisted_record_carries_the_process_identity(home, tree):
     assert Path(recorded["tree"]).resolve() == tree.resolve()
     assert recorded["identity"] == csc.process_identity(os.getpid())
     assert csc.process_tree_fingerprint(os.getpid()) == boot["fingerprint"]
-    # The path is the contract the carrier resolves: <kanban home>/kanban/tree_boot_records.
-    assert tf.boot_records_dir() == Path(os.environ["HERMES_KANBAN_HOME"]) / "kanban" / "tree_boot_records"
+    # The path is the contract the carrier resolves: <hermes root>/state/tree_boot_records
+    # (NOT under the retired kanban store, card t-162398211b).
+    assert tf.boot_records_dir() == Path(os.environ["HERMES_HOME"]) / "state" / "tree_boot_records"
 
 
 def test_a_record_for_another_tree_is_unknown_not_skewed(home, tree, tmp_path):
