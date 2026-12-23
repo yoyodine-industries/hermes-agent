@@ -205,6 +205,21 @@ def _repo_discovery_policy_is_default(policy: dict) -> bool:
         _repo_discovery_policy(DEFAULT_CONFIG["desktop"]))
 
 
+def _projects_only_declared() -> bool:
+    """Effective ``desktop.projects_only_declared`` flag (default False).
+
+    True restricts projects.tree / projects.project_sessions to non-archived DECLARED
+    projects (tier 1): session-cwd auto projects and discovered repos are suppressed.
+    """
+    from hermes_cli.config import DEFAULT_CONFIG
+    default = bool(DEFAULT_CONFIG["desktop"].get("projects_only_declared", False))
+    source = _load_cfg().get("desktop") or {}
+    if not isinstance(source, dict):
+        return default
+    value = source.get("projects_only_declared", default)
+    return value if isinstance(value, bool) else default
+
+
 def _scan_discovered_repos_remote(conn, policy: dict) -> bool:
     """Backend-side disk scan of the policy roots into the discovery cache. Best-effort:
     failures log and leave the cache untouched. True only when the scan is authoritative
@@ -399,9 +414,11 @@ def _build_project_tree(
     """Gather inputs and run the one authoritative builder. Returns (tree, active_id)."""
     from tui_gateway import project_tree
     _DIR_EXISTS_CACHE.clear()
+    declared_only = _projects_only_declared()
     with contextlib.nullcontext(persistence) if persistence is not None else _persistence_for(db) as persistence:
         sessions, projects, discovered, active_id = _project_tree_inputs(
-            persistence, session_limit, include_discovered=include_discovered)
+            persistence, session_limit,
+            include_discovered=include_discovered and not declared_only)
     # build_tree also resolves declared project folders and discovered roots — warm them too.
     git_probe.warm_roots(
         [str(f.get("path") or "") for p in projects for f in (p.get("folders") or [])]
@@ -409,7 +426,7 @@ def _build_project_tree(
     tree = project_tree.build_tree(
         projects, sessions, discovered, git_probe.resolve, preview_limit=preview_limit,
         hydrate=hydrate, is_junk_root=_is_repo_junk, is_junk_cwd=_is_session_cwd_junk,
-        exists=_dir_exists_cached)
+        exists=_dir_exists_cached, declared_only=declared_only)
     return tree, active_id
 
 
