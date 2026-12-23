@@ -239,7 +239,7 @@ def reset_boot() -> None:
 # per pid, carrying the process IDENTITY so a recycled pid answers "unknown") and read back by
 # ``hermes_cli.code_skew_content``, which owns the comparison.
 
-#: ``<kanban home>/kanban/tree_boot_records/<pid>.json``
+#: ``<hermes root>/state/tree_boot_records/<pid>.json``
 BOOT_RECORD_DIRNAME = "tree_boot_records"
 #: A month is far longer than any identity question a reader asks of a boot record, and the bound
 #: keeps the directory from growing forever behind a host that churns pids.
@@ -261,9 +261,26 @@ def kanban_root() -> Path:
     return get_default_hermes_root() / "kanban"
 
 
+#: ``<hermes root>/state/tree_boot_records/<pid>.json``
+BOOT_RECORD_STATE_DIRNAME = "state"
+
+
 def boot_records_dir() -> Path:
-    """``<kanban root>/tree_boot_records`` --- one JSON per process, keyed by pid."""
-    return kanban_root() / BOOT_RECORD_DIRNAME
+    """``<hermes root>/state/tree_boot_records`` --- one JSON per process, keyed by pid.
+
+    NOT under the retired kanban store (``<hermes root>/kanban``, card t-162398211b): that
+    tree is frozen and its write ban is enforced by an audit, so a boot record persisted
+    there reads as a live write into a decommissioned store. The directory stays shared
+    across profiles by design, as ``kanban_root()`` was: every reader resolves it from its
+    own process through this function. ``HERMES_BOOT_RECORDS_HOME`` overrides the location
+    for tests and ops.
+    """
+    override = os.environ.get("HERMES_BOOT_RECORDS_HOME", "").strip()
+    if override:
+        return Path(override).expanduser()
+    from hermes_constants import get_default_hermes_root
+
+    return get_default_hermes_root() / BOOT_RECORD_STATE_DIRNAME / BOOT_RECORD_DIRNAME
 
 
 def _persist_boot(record: Optional[dict]) -> Optional[Path]:

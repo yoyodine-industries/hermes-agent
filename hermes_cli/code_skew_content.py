@@ -36,7 +36,7 @@ A boot fingerprint must be PERSISTED to be readable from OUTSIDE the process
 --------------------------------------------------------------------------
 The in-process boot record (:func:`hermes_cli.tree_fingerprint.boot_record`) is a process global:
 a carrier cannot read another process's memory. :func:`hermes_cli.tree_fingerprint.record_boot`
-therefore persists each boot's record under ``<kanban home>/kanban/tree_boot_records/<pid>.json``,
+therefore persists each boot's record under ``<hermes root>/state/tree_boot_records/<pid>.json``,
 and :func:`process_tree_fingerprint` reads it back and VERIFIES the identity it carries against
 the live process --- a recycled PID answers ``None`` (unknown), never a fingerprint belonging to
 the process that held the PID before.
