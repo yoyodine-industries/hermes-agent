@@ -737,3 +737,42 @@ def test_cwdless_session_with_repo_root_stays_in_its_explicit_project():
     assert owned["id"] in explicit["sessionIds"]
     assert owned["id"] in [s["id"] for s in _sessions_of(explicit)]
     assert _home_session_ids(tree) == [detached["id"]]
+
+
+def test_folder_registered_through_a_symlink_owns_a_real_pathed_session(tmp_path):
+    """A declared folder reached through a symlink owns sessions whose cwd records the
+    resolved directory: the sidebar groups by cwd, so a raw string prefix left every such
+    session unowned (measured on the live host: /opt/... symlinks to /Volumes/..., every
+    chat fell into Recents)."""
+    real = tmp_path / "real"
+    repo = real / "repo"
+    sub = repo / "sub"
+    sub.mkdir(parents=True)
+    alias = tmp_path / "alias"
+    alias.symlink_to(real)
+
+    project = _project("p_platform", "platform", [str(alias / "repo")])
+    session = _session(str(sub), repo_root=str(repo))
+
+    tree = pt.build_tree([project], [session], [], resolve=lambda _cwd: None, hydrate=True)
+
+    explicit = next(p for p in tree["projects"] if p["id"] == "p_platform")
+    assert session["id"] in explicit["sessionIds"]
+    assert _home_session_ids(tree) == []
+
+
+def test_folder_registered_through_a_symlink_does_not_double_seed_its_repo(tmp_path):
+    """The declared folder and the session-derived repo root are one repo, not two."""
+    real = tmp_path / "real"
+    repo = real / "repo"
+    repo.mkdir(parents=True)
+    alias = tmp_path / "alias"
+    alias.symlink_to(real)
+
+    project = _project("p_platform", "platform", [str(alias / "repo")])
+    session = _session(str(repo / "sub"), repo_root=str(repo), branch="main")
+
+    tree = pt.build_tree([project], [session], [], resolve=lambda _cwd: None, hydrate=True)
+
+    explicit = next(p for p in tree["projects"] if p["id"] == "p_platform")
+    assert len(explicit["repos"]) == 1

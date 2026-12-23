@@ -9,6 +9,7 @@ lane = the worktree path. Linked worktrees fold under their MAIN repo (common-di
 
 from __future__ import annotations
 
+import os
 import re
 import unicodedata
 from typing import Any, Callable, Optional
@@ -81,6 +82,22 @@ def _comparison_segments(path: str) -> list[str]:
 def _path_key(path: str) -> str:
     """Canonical comparison key (separator/trailing-slash agnostic)."""
     return "/".join(_comparison_segments(path))
+
+
+def _real_path(path: str) -> str:
+    """Symlink-resolved spelling of *path* for identity comparison (display keeps the raw one).
+
+    A declared folder is often registered through an alias (``/opt/x`` -> ``/Volumes/disk/x``)
+    while a session records the directory it actually ran in (``os.getcwd()``), so raw string
+    prefixes never meet and every such session lands in the unowned bucket instead of the
+    project that declares it. Non-POSIX shapes are returned unchanged.
+    """
+    if not path or _is_windows_path(path):
+        return path
+    try:
+        return os.path.realpath(path)
+    except (OSError, ValueError):
+        return path
 
 
 def _lane_key(path_or_lane: str) -> str:
@@ -293,7 +310,8 @@ def _seed_folder_repos(
         repos: list[dict], folders: list[dict], resolve: Optional[Resolve]) -> list[dict]:
     """Ensure every declared project folder shows as a repo, even with 0 sessions (else the
     entered-project view renders blank); folders covered by a session-derived repo are untouched."""
-    seen = {_path_key(v) for repo in repos for v in (repo.get("id"), repo.get("path")) if v}
+    seen = {k for repo in repos for v in (repo.get("id"), repo.get("path")) if v
+            for k in (_path_key(v), _path_key(_real_path(v))) if k}
     seeded = list(repos)
     for folder in folders or []:
         raw = _field(folder, "path")
@@ -301,11 +319,11 @@ def _seed_folder_repos(
             continue
         info = resolve(raw) if resolve else None
         root = (info or {}).get("repo_root") or raw.rstrip("/\\")
-        root_key = _path_key(root)
-        if not root_key or root_key in seen:
+        keys = {k for k in (_path_key(root), _path_key(_real_path(root))) if k}
+        if not keys or keys & seen:
             continue
         seeded.append(_repo_node(root, base_name(root) or root))
-        seen.add(root_key)
+        seen |= keys
     if len(seeded) != len(repos):
         _disambiguate_labels(seeded)
     return seeded
@@ -318,19 +336,30 @@ class _FolderIndex:
         self._by_path: dict[str, tuple[dict, int]] = {}
         for project in projects:
             for folder in project.get("folders") or []:
-                segs = _comparison_segments(folder.get("path") or "")
-                # Deepest folder wins; ties keep the first project (scan order).
-                if segs and len(segs) > self._by_path.get("/".join(segs), (None, -1))[1]:
-                    self._by_path["/".join(segs)] = (project, len(segs))
+                raw = folder.get("path") or ""
+                # Both the declared spelling and its symlink-resolved twin index the same
+                # project: a session cwd records the directory it really ran in.
+                for spelling in dict.fromkeys((raw, _real_path(raw))):
+                    segs = _comparison_segments(spelling)
+                    # Deepest folder wins; ties keep the first project (scan order).
+                    if segs and len(segs) > self._by_path.get("/".join(segs), (None, -1))[1]:
+                        self._by_path["/".join(segs)] = (project, len(segs))
 
-    def match(self, target: str) -> tuple[Optional[dict], int]:
-        """Owning project for ``target`` by longest ancestor folder, + its depth."""
-        segs = _comparison_segments(target or "")
+    def _lookup(self, path: str) -> tuple[Optional[dict], int]:
+        segs = _comparison_segments(path or "")
         for end in range(len(segs), 0, -1):
             hit = self._by_path.get("/".join(segs[:end]))
             if hit:
                 return hit
         return None, -1
+
+    def match(self, target: str) -> tuple[Optional[dict], int]:
+        """Owning project for ``target`` by longest ancestor folder, + its depth."""
+        hit = self._lookup(target)
+        if hit[0] is not None:
+            return hit
+        real = _real_path(target or "")
+        return self._lookup(real) if real != (target or "") else hit
 
 
 def _project_for_session(
