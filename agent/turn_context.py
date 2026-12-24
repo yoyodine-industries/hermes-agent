@@ -490,6 +490,28 @@ def _fail_closed_on_insufficient_progress(agent, request_tokens: int) -> None:
         return
     if compression_blocked_transiently(agent):
         return
+    # yoyodine override (overrides/live, 2026-12-24): a pass that FAILED transiently (truncated /
+    # timed-out / empty summary) arms the compressor's summary-failure cooldown DURING the pass,
+    # while the transient-block signal above is only published when a pass is SKIPPED by the guard.
+    # So an over-window turn whose one compression attempt failed transiently — a defer, by the
+    # doctrine quoted above — was failing closed as if the session were genuinely incompressible,
+    # ending the turn with a non-retryable error and never sending the request to the provider.
+    # Re-evaluate the automatic compression gate now that the pass has returned: if a transient
+    # guard (cooldown / structural backoff) is active, publish the transient signal and DEFER —
+    # the request flows through to the provider this turn, exactly as the cooldown-blocked path.
+    try:
+        from agent.conversation_compression import _automatic_compression_gate_blocks
+        _transient_defer = _automatic_compression_gate_blocks(agent, False)
+    except Exception:  # pragma: no cover - a gate read must never break a healthy turn
+        logger.debug("transient compression gate re-check failed", exc_info=True)
+        _transient_defer = None
+    if _transient_defer:
+        logger.info(
+            "Preflight compression deferred (transient guard %s armed by the pass just run) — "
+            "sending the request uncompressed this turn (session %s)",
+            _transient_defer, getattr(agent, "session_id", None) or "none",
+        )
+        return
     window = agent.context_compressor.context_length
     raise PreflightCompressionTimedOut(
         "Context compression could not bring this session under the model's context window "
