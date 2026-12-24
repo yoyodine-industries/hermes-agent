@@ -4144,8 +4144,9 @@ def _profile_sessions_dir(launch: Optional[tuple[Path, Path]]) -> Path:
 
 def _housekeeping_state_db_maintenance(launch: Optional[tuple[Path, Path]] = None) -> None:
     """Stale-session auto-archive plus auto-prune/VACUUM for ONE profile's state.db; both are gated
-    by sessions.min_interval_hours (VACUUM additionally by its own throttles). Opens its own handle
-    on the profile's store and closes it when done.
+    by sessions.min_interval_hours (VACUUM additionally by its own throttles). This gateway
+    housekeeping tick is the SINGLE automatic owner of state.db maintenance — the classic CLI runs
+    none of it. Opens its own handle on the profile's store and closes it when done.
 
     Profile-scoped by its caller: ``profile_scope()``, ``get_hermes_home()`` and ``load_config()`` all
     resolve through the active scope, so an unscoped run swept only the LAUNCH profile's store with
@@ -4155,34 +4156,59 @@ def _housekeeping_state_db_maintenance(launch: Optional[tuple[Path, Path]] = Non
     dir (:func:`_launch_sessions_dir`) so its override still governs its own profile."""
     from hermes_cli.config import load_config as _load_full_config
     _sess_cfg = (_load_full_config().get("sessions") or {})
-    if not (_sess_cfg.get("auto_archive", False) or _sess_cfg.get("auto_prune", False)):
-        return
+    auto_archive = bool(_sess_cfg.get("auto_archive", False))
+    auto_prune = bool(_sess_cfg.get("auto_prune", False))
+    min_interval_hours = int(_sess_cfg.get("min_interval_hours", 24))
+    retention_days = int(_sess_cfg.get("retention_days", 90))
     from gateway.session_ingress_media import native_inputs_root
+    from persistence.housekeeping.maintenance import AUTO_PRUNE_STALE_OPEN_SOURCES
     from persistence_assembly import open_persistence, open_store_admin, profile_scope
     from session_retention import run_auto_archive, run_auto_prune_and_vacuum
     scope = profile_scope()
     store = open_persistence(scope, eager=True)
     try:
-        # Hygiene bounds first, and independently of auto_archive/auto_prune: a state-owned
-        # session nothing will ever end, and a replay cache with no expiry. Both are throttled
-        # and never raise, so a store configured without retention still gets them.
-        if not (_sess_cfg.get("auto_archive", False) or _sess_cfg.get("auto_prune", False)):
-            return
-        if _sess_cfg.get("auto_archive", False):
+        # Storage hygiene bounds first, and independently of auto_archive/auto_prune: a replay
+        # cache with no expiry, state-owned open sessions nothing will ever end, and FTS segments
+        # that are never merged. Throttled as one pass by last_state_db_hygiene; every step is
+        # isolated and non-fatal, so a store configured without retention still gets them.
+        now = time.time()
+        try:
+            last_hygiene = float(store.state_meta.get("last_state_db_hygiene") or 0.0)
+        except (TypeError, ValueError):
+            last_hygiene = 0.0
+        if not last_hygiene or now - last_hygiene >= min_interval_hours * 3600:
+            maint = store.maintenance
+            if hasattr(maint, "trim_admission_result_cache"):
+                try:
+                    maint.trim_admission_result_cache()
+                except Exception as exc:  # health: allow BLE001 -- hygiene never blocks the tick
+                    logger.warning("state.db admission-result cache trim failed: %s", exc)
+            if not auto_prune and hasattr(maint, "sweep_orphaned_sessions"):
+                try:
+                    maint.sweep_orphaned_sessions(
+                        max_idle_seconds=float(retention_days) * 86400.0,
+                        sources=AUTO_PRUNE_STALE_OPEN_SOURCES, exclude_pinned=True,
+                        respect_gateway_heartbeats=False)
+                except Exception as exc:  # health: allow BLE001
+                    logger.warning("state.db orphan-session sweep failed: %s", exc)
+            if not auto_prune and hasattr(maint, "optimize_fts"):
+                try:
+                    maint.optimize_fts()
+                except Exception as exc:  # health: allow BLE001
+                    logger.warning("state.db FTS optimize failed: %s", exc)
+            store.state_meta.set("last_state_db_hygiene", str(now))
+        if auto_archive:
             run_auto_archive(
                 store, idle_days=float(_sess_cfg.get("auto_archive_days", 3)),
-                min_interval_hours=int(_sess_cfg.get("min_interval_hours", 24)))
-        if _sess_cfg.get("auto_prune", False):
+                min_interval_hours=min_interval_hours)
+        if auto_prune:
             run_auto_prune_and_vacuum(
                 store, open_store_admin(scope, read_only=False), store_home=scope.profile_dir,
                 media_root=str(native_inputs_root()),
-                retention_days=int(_sess_cfg.get("retention_days", 90)),
-                min_interval_hours=int(_sess_cfg.get("min_interval_hours", 24)),
+                retention_days=retention_days,
+                min_interval_hours=min_interval_hours,
                 min_vacuum_interval_days=int(_sess_cfg.get("min_vacuum_interval_days", 1)),
                 vacuum=bool(_sess_cfg.get("vacuum_after_prune", True)),
-                vacuum_chunk_pages=int(_sess_cfg.get("vacuum_chunk_pages", 512)),
-                vacuum_max_pages_per_pass=int(_sess_cfg.get("vacuum_max_pages_per_pass", 4096)),
-                vacuum_max_seconds_per_pass=float(_sess_cfg.get("vacuum_max_seconds_per_pass", 5.0)),
                 sessions_dir=_profile_sessions_dir(launch))
     finally:
         store.close()

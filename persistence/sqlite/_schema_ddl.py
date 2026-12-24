@@ -321,6 +321,17 @@ CREATE TABLE IF NOT EXISTS state_meta (
     value TEXT
 );
 
+-- Ledger for the gateway admission-result replay cache (keys are state_meta rows with
+-- gateway.admission.result.v1.* prefix). Settlement and maintenance need it on the SQLite
+-- backend too; an older store catches it up on writable open (additive SCHEMA_SQL).
+CREATE TABLE IF NOT EXISTS admission_result_cache (
+    key TEXT PRIMARY KEY,
+    stored_at REAL NOT NULL DEFAULT 0,
+    rank REAL NOT NULL DEFAULT 0,
+    bytes INTEGER NOT NULL DEFAULT 0
+);
+CREATE INDEX IF NOT EXISTS idx_admission_result_cache_rank ON admission_result_cache(rank);
+
 CREATE TABLE IF NOT EXISTS gateway_routing (
     scope TEXT NOT NULL DEFAULT '',
     session_key TEXT NOT NULL,

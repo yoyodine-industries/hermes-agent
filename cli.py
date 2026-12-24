@@ -71,9 +71,6 @@ from hermes_cli.cli_shutdown import (
     _sync_process_session_id,
     _wait_for_oneshot_background_completions,
 )
-from hermes_cli.cli_auto_maintenance import (
-    _run_state_db_auto_maintenance,
-)
 from hermes_cli.cli_render import (
     ChatConsole,
     _ACCENT,

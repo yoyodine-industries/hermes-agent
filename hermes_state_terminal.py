@@ -30,6 +30,9 @@ WORKER_PREFIX = 'gateway.terminal_worker.v1.'
 #     bound) because the API-server readers rebuild /v1/responses output from this row.
 RESULT_TTL_SECONDS = 7 * 86400
 RESULT_CACHE_MAX_BYTES = 256 * 1024 * 1024
+# Maintenance trims the admitted-result cache to this harder bound. Settlement writes are bounded
+# per row, but a lane at its transcript ceiling must not carry a 256 MiB replay cache on top.
+MAINTENANCE_RESULT_CACHE_MAX_BYTES = 2 * 1024 * 1024
 RESULT_ROW_MAX_BYTES = 64 * 1024
 # Share of a row's budget the current-turn messages may take (the rest is the verdict, usage,
 # flags and the envelope). Within it each tool payload is capped to one adaptive allowance, never

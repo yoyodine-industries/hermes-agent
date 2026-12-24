@@ -229,11 +229,47 @@ def run_auto_prune_and_vacuum(
             respect_gateway_heartbeats=False,  # state-owned lifecycles, not gateway heartbeats
         )
         result["closed"] = len(closed)
+        # The store's full maintenance set: legacy archived-message retention, orphan message
+        # reaping (both indexes), and FTS segment merge. Each is isolated so one failure cannot
+        # starve the throttle stamp or the steps after it. Optional backend methods are guarded:
+        # the in-memory reference backend does not implement storage-level housekeeping.
+        maint = store.maintenance
+        archived_messages = orphaned_messages = 0
+        def _step_error(key: str, exc: Exception) -> None:
+            # Keep the pass alive but never hide it: the failure rides in the result (both the
+            # step's own key and the pass-level ``error``) and is logged at warning.
+            result[key] = str(exc)
+            result["error"] = str(exc)
+
+        if hasattr(maint, "prune_archived_messages"):
+            try:
+                archived_messages = int(maint.prune_archived_messages(older_than_days=retention_days) or 0)
+            except Exception as exc:  # health: allow BLE001 -- one step never blocks the pass
+                logger.warning("state.db archived-message retention failed: %s", exc)
+                _step_error("archived_message_error", exc)
+        result["pruned_archived_messages"] = archived_messages
+        if hasattr(maint, "reap_orphan_messages"):
+            try:
+                orphaned_messages = int(maint.reap_orphan_messages() or 0)
+            except Exception as exc:  # health: allow BLE001
+                logger.warning("state.db orphan-message reap failed: %s", exc)
+                _step_error("orphan_message_error", exc)
+        result["reaped_orphan_messages"] = orphaned_messages
+        if hasattr(maint, "optimize_fts"):
+            try:
+                result["fts_indexes_optimized"] = int(maint.optimize_fts() or 0)
+            except Exception as exc:  # health: allow BLE001
+                logger.warning("state.db FTS optimize failed: %s", exc)
+                _step_error("fts_optimize_error", exc)
+                result["fts_indexes_optimized"] = 0
+        if archived_messages or orphaned_messages:
+            logger.info("state.db maintenance: reclaimed %d archived and %d orphan message row(s)",
+                        archived_messages, orphaned_messages)
         # VACUUM only if rows were freed, the time throttle passed AND the
         # freelist ratio passed: it holds an exclusive lock for a full rewrite.
         since_vacuum = _seconds_since(now, store.state_meta.get("last_vacuum"))
         vacuum_due = since_vacuum is None or since_vacuum >= min_vacuum_interval_days * 86400
-        if admin is not None and vacuum and pruned + reaped_count > 0 and vacuum_due:
+        if admin is not None and vacuum and pruned + reaped_count + archived_messages + orphaned_messages > 0 and vacuum_due:
             result["freelist_ratio"] = ratio = admin.freelist_ratio()
             # VACUUM retires the store generation another writer still holds, which every agent
             # then refuses turns in: automatic maintenance only ever SKIPS while a holder exists.

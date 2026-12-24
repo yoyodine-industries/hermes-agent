@@ -132,7 +132,7 @@ def test_session_store_open_runs_no_state_db_or_checkpoint_maintenance(monkeypat
     import cli as cli_mod
     from cli import HermesCLI
     calls = []
-    monkeypatch.setattr(cli_mod, "_run_state_db_auto_maintenance", lambda db: calls.append("state.db"))
+    monkeypatch.delattr(cli_mod, "_run_state_db_auto_maintenance", raising=False)
     import agent.checkpoints.maintenance as ckpt
     monkeypatch.setattr(ckpt, "auto_prune_from_config", lambda *a, **k: calls.append("checkpoints"))
     cli = types.SimpleNamespace()

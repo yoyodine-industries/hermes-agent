@@ -8,7 +8,9 @@ them over the ids ``prune_sessions`` and ``prune_empty_ghost_sessions`` return."
 from __future__ import annotations
 
 import hashlib
+import logging
 import os
+import sqlite3
 import time
 from dataclasses import asdict
 from pathlib import Path
@@ -18,6 +20,7 @@ from persistence.conversation.sessions import CANONICAL_BOT_CHAT_TITLE
 from persistence.core.errors import ExportTooLarge
 from persistence.core.identity import SessionId
 from persistence.housekeeping.maintenance import (
+    MESSAGE_RETENTION_SOURCES,
     SESSION_PROJECTION_FIELDS,
     STALE_OPEN_EMPTY_MIN_AGE, STALE_OPEN_EMPTY_SOURCES,
     PruneCandidate, PruneCriteria, PruneReclaimEstimate, PruneResult, TreeServeFacts,
@@ -44,6 +47,15 @@ _COST_SQL = "COALESCE(s.actual_cost_usd, s.estimated_cost_usd, 0)"
 # Ids per ``IN (?,...)`` list: SQLite caps bound parameters at SQLITE_MAX_VARIABLE_NUMBER (999 on builds
 # < 3.32, 32766 after), and a bulk prune of a cron-heavy store binds tens of thousands of ids.
 _SQL_IN_CHUNK = 900
+
+# caplog tests pin the "hermes_state" logger name.
+logger = logging.getLogger("hermes_state")
+
+# Archived message retention deletes in bounded chunks; leave the write lock between chunks so a
+# live writer is not starved, mirroring the legacy SessionDB maintenance pass.
+_ARCHIVED_MESSAGE_CHUNK_ROWS = 2000
+_FTS_REBUILD_DUTY_FACTOR = 4.0
+_FTS_REBUILD_MIN_PAUSE = 0.2
 
 
 def _id_chunks(ids, size: int = _SQL_IN_CHUNK):
@@ -637,6 +649,130 @@ class SQLiteSessionMaintenance(SessionPortability):
             finally:
                 conn.create_function("hermes_inside_tree", 1, None)
         return TreeServeFacts(served=False, chat_ids=frozenset(chats))
+
+    # ── state.db storage hygiene ─────────────────────────────────────────
+
+    def reap_orphan_messages(self) -> int:
+        """Delete ``messages`` rows whose session row is gone, purging the trigram index too.
+
+        ``messages.session_id`` has no ``ON DELETE CASCADE`` and the trigram ``WHEN`` clause skips
+        orphan rows because their owning session no longer exists; without the explicit FTS5
+        delete command those entries stay in the index forever.
+        """
+        orphan = "session_id NOT IN (SELECT id FROM sessions)"
+
+        def _do(conn):
+            try:
+                conn.execute(
+                    "INSERT INTO messages_fts_trigram(messages_fts_trigram, rowid, content, tool_name) "
+                    "SELECT 'delete', m.id, m.content, m.tool_name FROM messages m "
+                    f"WHERE m.{orphan} AND m.id IN (SELECT id FROM messages_fts_trigram_docsize)")
+            except sqlite3.OperationalError as exc:
+                logger.debug("No trigram-index purge for orphan reap: %s", exc)
+            cursor = conn.execute(f"DELETE FROM messages WHERE {orphan}")
+            return int(cursor.rowcount or 0)
+
+        with translated():
+            return self._store.holder()._execute_write(_do) or 0
+
+    def prune_archived_messages(self, older_than_days: Optional[float] = None,
+                                sources: Optional[tuple[str, ...]] = None,
+                                chunk_rows: int = _ARCHIVED_MESSAGE_CHUNK_ROWS) -> int:
+        """Delete invisible compaction-archived message rows of declared sources past the window.
+
+        Matches the legacy retention rule: source in *sources*, ``active = 0``, ``compacted = 1``,
+        not a compaction summary, and ``timestamp`` older than the cutoff. Deletes in bounded
+        chunks so the write lock is released between batches.
+        """
+        if older_than_days is None or older_than_days < 0:
+            logger.warning(
+                "state.db message retention skipped: older_than_days=%r is outside the allowed "
+                "range (a whole number of days >= 0)", older_than_days)
+            return 0
+        source_list = tuple(MESSAGE_RETENTION_SOURCES if sources is None else sources)
+        if not source_list:
+            return 0
+        cutoff = time.time() - float(older_than_days) * 86400.0
+        where = ("m.session_id IN (SELECT s.id FROM sessions s WHERE s.source IN "
+                 f"({_placeholders(source_list)})) AND m.active = 0 AND m.compacted = 1 "
+                 "AND COALESCE(m._compressed_summary, 0) = 0 AND m.timestamp < ?")
+        params = (*source_list, cutoff)
+
+        def _chunk(conn) -> list:
+            ids = [row[0] for row in conn.execute(
+                f"SELECT m.id FROM messages m WHERE {where} LIMIT {int(chunk_rows)}", params).fetchall()]
+            if ids:
+                conn.execute(f"DELETE FROM messages WHERE id IN ({_placeholders(ids)})", ids)
+            return ids
+
+        total = chunks = 0
+        while True:
+            started = time.monotonic()
+            with translated():
+                ids = self._store.holder()._execute_write(_chunk)
+            hold_ms = (time.monotonic() - started) * 1000.0
+            if not ids:
+                break
+            total += len(ids)
+            chunks += 1
+            time.sleep(max(_FTS_REBUILD_MIN_PAUSE,
+                           (hold_ms / 1000.0) * _FTS_REBUILD_DUTY_FACTOR))
+        if total:
+            logger.info(
+                "state.db message retention: deleted %d archived message row(s) older than %.0f "
+                "day(s) from %s in %d chunk(s)", total, older_than_days,
+                ",".join(source_list), chunks)
+        return total
+
+    def trim_admission_result_cache(self, *, max_bytes: Optional[int] = None,
+                                    ttl_seconds: Optional[float] = None) -> dict:
+        """Expire and cap-evict ``gateway.admission.result.v1.*``, re-seeding the ledger first.
+
+        Never raises; an error rides in the returned dict so maintenance stays non-fatal.
+        """
+        from hermes_state_terminal import (
+            MAINTENANCE_RESULT_CACHE_MAX_BYTES,
+            _RESULT_CACHE_SEEDED_KEY,
+            trim_result_cache,
+        )
+        try:
+            def _trim(conn):
+                # Re-seed unconditionally: legacy unledgered blobs may predate an existing marker.
+                conn.execute("DELETE FROM state_meta WHERE key = ?", (_RESULT_CACHE_SEEDED_KEY,))
+                return trim_result_cache(
+                    conn,
+                    max_bytes=(MAINTENANCE_RESULT_CACHE_MAX_BYTES
+                               if max_bytes is None else max_bytes),
+                    ttl_seconds=ttl_seconds,
+                )
+
+            with translated():
+                return self._store.holder()._execute_write(_trim)
+        except Exception as exc:  # health: allow BLE001 -- cache trim never fails maintenance
+            logger.warning("state.db admission-result cache trim failed: %s", exc)
+            return {"error": str(exc)}
+
+    def optimize_fts(self) -> int:
+        """Merge fragmented FTS5 segments into one per index (``'optimize'``)."""
+        from ..admin._maintenance import _optimize_fts
+        with translated():
+            return _optimize_fts(self._store.holder())
+
+    def maybe_optimize_fts(self, *, min_interval_hours: float = 24, now: Optional[float] = None) -> int:
+        """Run :meth:`optimize_fts` at most once per *min_interval_hours*; the marker is persisted."""
+        current = time.time() if now is None else float(now)
+        if min_interval_hours and min_interval_hours > 0:
+            with translated():
+                last = self._store.holder().get_meta("last_fts_optimize")
+            try:
+                if last and current - float(last) < min_interval_hours * 3600:
+                    return 0
+            except (TypeError, ValueError):
+                pass
+        optimized = self.optimize_fts()
+        with translated():
+            self._store.holder().set_meta("last_fts_optimize", str(current))
+        return optimized
 
 
 register_repository("maintenance", SQLiteSessionMaintenance)
