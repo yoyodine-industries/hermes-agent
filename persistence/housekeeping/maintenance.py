@@ -23,6 +23,7 @@ __all__ = [
     "IMPORT_MAX_SESSION_BYTES",
     "IMPORT_MAX_TOTAL_BYTES",
     "IMPORT_MAX_TOTAL_MESSAGES",
+    "MESSAGE_RETENTION_SOURCES",
     "ORPHAN_REAP_END_REASON",
     "PRUNE_FILTER_NAMES",
     "SESSION_PROJECTION_FIELDS",
@@ -66,6 +67,11 @@ STALE_OPEN_EMPTY_SOURCES: tuple[str, ...] = ("cron", "kanban", "subagent", "tool
 
 #: Sources whose stale open rows the automatic prune reaps.
 AUTO_PRUNE_STALE_OPEN_SOURCES: tuple[str, ...] = ("cli", "cron", "kanban", "acp", "api_server", "subagent", "tool", "recovered")
+
+#: Declared stateless sources whose compaction-archived (invisible, inactive) message rows may be
+#: deleted once older than the retention window (card t_3e9bccd0). ``api_server``'s canonical
+#: Bot Chat is a forever-open session, so session-level retention can never age its archive out.
+MESSAGE_RETENTION_SOURCES: tuple[str, ...] = ("api_server",)
 
 #: Keyword names the prune filters accept.
 PRUNE_FILTER_NAMES = frozenset({

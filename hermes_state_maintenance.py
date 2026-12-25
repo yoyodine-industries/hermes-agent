@@ -719,10 +719,22 @@ class SessionMaintenanceMixin:
         cache was bounded: it seeds the ledger from the existing rows, drops the retired and
         expired ones and evicts least-recently-settled rows until the prefix fits the cap.
         Never raises."""
-        from hermes_state_terminal import trim_result_cache
+        from hermes_state_terminal import (
+            MAINTENANCE_RESULT_CACHE_MAX_BYTES,
+            _RESULT_CACHE_SEEDED_KEY,
+            trim_result_cache,
+        )
         try:
-            return self._execute_write(lambda conn: trim_result_cache(
-                conn, max_bytes=max_bytes, ttl_seconds=ttl_seconds))
+            def _trim(conn):
+                # Re-seed unconditionally: legacy unledgered blobs may predate an existing marker.
+                conn.execute("DELETE FROM state_meta WHERE key = ?", (_RESULT_CACHE_SEEDED_KEY,))
+                return trim_result_cache(
+                    conn,
+                    max_bytes=(MAINTENANCE_RESULT_CACHE_MAX_BYTES
+                               if max_bytes is None else max_bytes),
+                    ttl_seconds=ttl_seconds,
+                )
+            return self._execute_write(_trim)
         except Exception as exc:
             logger.warning("state.db admission-result cache trim failed: %s", exc)
             return {"error": str(exc)}
