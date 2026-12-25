@@ -210,6 +210,32 @@ def test_canonical_owner_is_the_authority_and_follows_compression(tmp_path, monk
         db.close()
 
 
+def test_canonical_owner_follows_a_local_reset_to_the_routed_transcript(tmp_path, monkeypatch):
+    """A local reset leaves the ``Bot Chat`` title on the ended root; the owner must pin the
+    receipt's routed successor, which is the transcript the gateway serves."""
+    import sqlite3
+    import hermes_cli.gateway_runtime as runtime
+    from persistence_assembly import open_persistence, profile_scope
+    from tests.fixtures.storage_seed import seed_session
+    from tests.fixtures.storage_holder import policy_key
+
+    monkeypatch.setattr(runtime, "discover_gateway_endpoint", _ready("authority-1"))
+    db = open_persistence(profile_scope(home=tmp_path))
+    try:
+        seed_session(db, "root", "local", title="Bot Chat", end_reason="session_reset")
+        seed_session(db, "fresh", "local", chat_id="root")
+    finally:
+        db.close()
+    receipt = {"session_id": "root", "entry": {"session_id": "fresh"}, "lineage": ["root", "fresh"]}
+    with sqlite3.connect(tmp_path / "state.db") as conn:
+        conn.execute("INSERT INTO state_meta (key, value) VALUES (?, ?)", (policy_key("root"), json.dumps(receipt)))
+    with open_persistence(profile_scope(home=tmp_path)) as db:
+        assert db.sessions.get_by_title("Bot Chat").session_id == "root"
+    owner = mailbox.find_canonical_live_owner(tmp_path)
+    assert owner is not None
+    assert owner["session_id"] == owner["live_session_id"] == "fresh"
+
+
 def test_delivery_keeps_the_sender_and_refuses_a_different_one_under_the_same_id(tmp_path, monkeypatch):
     from bots import live_delivery as mailbox
 

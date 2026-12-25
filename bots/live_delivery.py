@@ -30,14 +30,22 @@ _TERMINAL = frozenset({"settled", "failed", "cancelled", "ambiguous"})
 
 
 def _bot_chat_tip(home: Path) -> str | None:
-    """Current Bot Chat tip id, or None when the profile has no store or no Bot Chat yet."""
+    """Current Bot Chat physical transcript, or None when there is no store or no Bot Chat yet.
+
+    A local reset (``/new``, the context-overflow auto-reset) advances the chat's creation
+    receipt to a fresh transcript while leaving the ``Bot Chat`` title on the ended row;
+    compression-only ``lineage.tip`` cannot cross that edge. Resolve through the receipt so
+    delivery pins the transcript the gateway actually serves."""
     from persistence_assembly import open_persistence_reader, profile_scope, store_exists
 
     if not store_exists(profile_scope(home=home)):
         return None
     with open_persistence_reader(home) as store:
         row = store.sessions.get_by_title('Bot Chat')
-        return store.lineage.tip(row.session_id) if row else None
+        if row is None:
+            return None
+        owner = store.bindings.lineage_owner(row.session_id)
+        return store.lineage.current_segments([owner]).get(owner, row.session_id)
 
 
 def find_canonical_live_owner(profile_home: Path | str) -> dict[str, Any] | None:
