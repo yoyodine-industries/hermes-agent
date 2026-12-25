@@ -39,11 +39,23 @@ def _owner(home):
                 lease_id="authority-1", live_session_id="local-bot")
 
 
+def _mock_run_allow_git_probe(argv, *args, **kwargs):
+    """Refuse any spawn except hermes_platform's bounded macOS developer-dir probe."""
+    if list(argv[:2]) == ["/usr/bin/xcode-select", "-p"]:
+        return subprocess.CompletedProcess(argv, 0, stdout="/Library/Developer/CommandLineTools\n", stderr="")
+    raise AssertionError(f"live delivery must not spawn a CLI: {argv}")
+
+
+def _only_git_probes(calls):
+    return [list(c.args[0]) for c in calls if c.args
+            and list(c.args[0][:2]) != ["/usr/bin/xcode-select", "-p"]]
+
+
 def test_live_delivery_retry_keeps_receipt_across_owner_loss(tmp_path, monkeypatch):
     monkeypatch.setattr(Path, "home", lambda: tmp_path)
     source = tmp_path / "custom-home"
     monkeypatch.setenv("HERMES_HOME", str(source))
-    subprocess_run = Mock(side_effect=AssertionError("live owner must not spawn CLI"))
+    subprocess_run = Mock(side_effect=_mock_run_allow_git_probe)
     monkeypatch.setattr(subprocess, "run", subprocess_run)
     from hermes_cli.profiles import get_profile_dir
 
@@ -75,7 +87,7 @@ def test_live_delivery_retry_keeps_receipt_across_owner_loss(tmp_path, monkeypat
         outcome = delivery._deliver_to_bot_chat(next_job, "payload", profile)
         assert outcome and "queued" in outcome
         assert len(list((home / "runtime/bot_live_delivery").glob("*.json"))) == 2
-    subprocess_run.assert_not_called()
+    assert _only_git_probes(subprocess_run.call_args_list) == []
 
 
 def test_result_records_pending_until_terminal_receipt(tmp_path, monkeypatch):
@@ -89,7 +101,7 @@ def test_result_records_pending_until_terminal_receipt(tmp_path, monkeypatch):
     monkeypatch.setattr(mailbox, "authority_delivery", authority)
     monkeypatch.setattr(delivery._sched, "load_config", dict)
     monkeypatch.setattr(config, "load_gateway_config", lambda: None)
-    monkeypatch.setattr(subprocess, "run", Mock(side_effect=AssertionError("CLI")))
+    monkeypatch.setattr(subprocess, "run", Mock(side_effect=_mock_run_allow_git_probe))
     updates = []
     monkeypatch.setattr(jobs, "update_job", lambda key, values: updates.append(values))
     job = dict(id="digest", execution_id="run", deliver="bot-chat")
