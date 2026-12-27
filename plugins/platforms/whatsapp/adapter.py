@@ -8,6 +8,7 @@ import os
 import platform
 import re
 import signal
+import stat
 import subprocess
 from contextlib import contextmanager, suppress
 from functools import wraps
@@ -35,6 +36,20 @@ logger = logging.getLogger(__name__)
 _OWNER_REPLY_PREFIX = "[owner reply] "
 
 _RUN_TEXT = dict(capture_output=True, text=True, encoding='utf-8', errors='replace', stdin=subprocess.DEVNULL)
+
+
+def _write_pkg_hash_stamp(bridge_dir: Path, pkg_hash: str) -> None:
+    """Record package.json's hash in ``node_modules/.hermes-pkg-hash`` even when that copy came from a
+    read-only install tree (0555 dirs / 0444 files): restore owner write on the two paths first, then
+    replace the stamp rather than opening a read-only one for write."""
+    stamp = bridge_dir / "node_modules" / ".hermes-pkg-hash"
+    for path in (stamp.parent, stamp):
+        with suppress(OSError):
+            extra = stat.S_IWUSR | (stat.S_IXUSR if path.is_dir() else 0)
+            os.chmod(path, stat.S_IMODE(path.stat().st_mode) | extra)
+    with suppress(OSError):
+        stamp.unlink()
+    stamp.write_text(pkg_hash, encoding="utf-8")
 
 
 def _listener_pids_on_port(port: int) -> list:
@@ -736,7 +751,7 @@ class WhatsAppAdapter(WhatsAppBehaviorMixin, BasePlatformAdapter):
                 print(f"[{self.name}] Dependencies installed")
                 with suppress(OSError):  # Stamp is an optimization; install still succeeded
                     if _pkg_hash:
-                        _dep_stamp.write_text(_pkg_hash, encoding="utf-8")
+                        _write_pkg_hash_stamp(bridge_dir, _pkg_hash)
                 return True
             print(f"[{self.name}] npm install failed: {install_result.stderr}")
             detail = f" ({install_result.stderr.strip()[-500:]})" if install_result.stderr else ""
