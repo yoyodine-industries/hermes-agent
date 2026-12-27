@@ -6,6 +6,7 @@ with EACCES. The resolver must detect the read-only install dir and mirror the
 bridge source into a writable HERMES_HOME location instead.
 """
 import importlib
+import stat
 from pathlib import Path
 
 import pytest
@@ -55,6 +56,88 @@ def test_readonly_install_mirrors_to_hermes_home(tmp_path, monkeypatch):
     # Source was mirrored, not symlinked.
     assert (expected / "bridge.js").read_text() == "// bridge\n"
     assert (expected / "package.json").exists()
+
+
+def _make_source_tree_readonly(root: Path) -> None:
+    """Simulate a read-only release install: 0555 dirs, 0444 files (children before parents)."""
+    for p in sorted(root.rglob("*"), reverse=True):
+        p.chmod(0o444 if p.is_file() else 0o555)
+    root.chmod(0o555)
+
+
+def _restore_tree_writable(root: Path) -> None:
+    """Let pytest's tmp cleanup delete a tree the test made read-only."""
+    if not root.exists():
+        return
+    root.chmod(0o755)
+    for p in root.rglob("*"):
+        p.chmod(0o755 if p.is_dir() else 0o644)
+
+
+def test_mirror_of_0555_source_tree_is_owner_writable_and_accepts_stamp(tmp_path, monkeypatch):
+    """Regression: a release installed with 0555 dirs / 0444 files must mirror into a user-writable
+    tree. shutil.copytree copies the 0555 dir mode onto the mirror, so npm install failed with EACCES
+    and the gateway parked degraded. Every mirrored dir must have owner write, and the
+    node_modules/.hermes-pkg-hash stamp must be writable in the mirror."""
+    install_root = tmp_path / "install"
+    install_bridge = install_root / "scripts" / "whatsapp-bridge"
+    _seed_install_tree(install_bridge)
+    (install_bridge / "node_modules" / "dep").mkdir(parents=True)
+    (install_bridge / "node_modules" / "dep" / "index.js").write_text("// dep\n")
+    (install_bridge / "node_modules" / ".hermes-pkg-hash").write_text("stale\n")
+    _make_source_tree_readonly(install_bridge)
+
+    hermes_home = tmp_path / "hermes_home"
+    hermes_home.mkdir()
+
+    monkeypatch.setattr("hermes_cli._startup_fast.project_root_str", lambda: str(install_root))
+    monkeypatch.setattr("hermes_constants.get_hermes_home", lambda: hermes_home)
+    _real_touch = Path.touch
+
+    def _fake_touch(self, *a, **kw):
+        if self.name == ".write_test" and install_bridge in self.parents:
+            raise PermissionError("read-only install tree")
+        return _real_touch(self, *a, **kw)
+
+    monkeypatch.setattr(Path, "touch", _fake_touch)
+    try:
+        resolved = whatsapp_common.resolve_whatsapp_bridge_dir()
+        expected = hermes_home / "scripts" / "whatsapp-bridge"
+        assert resolved == expected
+
+        target_dirs = [expected, *(p for p in expected.rglob("*") if p.is_dir())]
+        assert expected / "node_modules" / "dep" in target_dirs
+        for directory in target_dirs:
+            assert directory.stat().st_mode & stat.S_IWUSR, f"mirrored dir lacks owner write: {directory}"
+
+        stamp = expected / "node_modules" / ".hermes-pkg-hash"
+        stamp.write_text("fresh-hash\n", encoding="utf-8")
+        assert stamp.read_text(encoding="utf-8") == "fresh-hash\n"
+    finally:
+        _restore_tree_writable(install_bridge)
+
+
+def test_pkg_hash_stamp_write_works_on_readonly_node_modules(tmp_path):
+    """The dependency stamp must still be written when the mirrored node_modules is read-only
+    (0555 dir / 0444 stamp as copied from a read-only release): restore owner write, don't just
+    fail silently and leave npm re-installing on every start."""
+    from plugins.platforms.whatsapp.adapter import _write_pkg_hash_stamp
+
+    bridge_dir = tmp_path / "mirror"
+    node_modules = bridge_dir / "node_modules"
+    node_modules.mkdir(parents=True)
+    stamp = node_modules / ".hermes-pkg-hash"
+    stamp.write_text("old\n", encoding="utf-8")
+    stamp.chmod(0o444)
+    node_modules.chmod(0o555)
+    try:
+        _write_pkg_hash_stamp(bridge_dir, "new-hash")
+        assert stamp.read_text(encoding="utf-8") == "new-hash"
+        assert node_modules.stat().st_mode & stat.S_IWUSR
+        assert stamp.stat().st_mode & stat.S_IWUSR
+    finally:
+        node_modules.chmod(0o755)
+        stamp.chmod(0o644)
 
 
 
