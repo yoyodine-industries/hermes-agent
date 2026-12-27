@@ -177,11 +177,16 @@ def _run_npm_install_deterministic(
 
 
 def _build_web_ui(web_dir: Path, *, fatal: bool = False) -> bool:
-    """Serialize dashboard rebuilds, checking freshness only after acquiring the lock."""
+    """Serialize dashboard rebuilds; a current dist returns before any lock or write.
+
+    The freshness check must precede the lock file: a read-only release tree has a
+    current dist and cannot create ``.web_ui_build.lock`` at its root.
+    """
+    if not (web_dir / "package.json").exists() or not _web_ui_build_needed(web_dir):
+        return True
+
     from hermes_cli.runtime_state import _lock
 
-    if not (web_dir / "package.json").exists():
-        return True
     try:
         with (_web_project_root(web_dir) / ".web_ui_build.lock").open("ab") as lock_file:
             _lock(lock_file.fileno(), wait=True)

@@ -132,3 +132,28 @@ def test_lock_open_failure_does_not_start_an_unprotected_build(source_products):
     assert not _build_web_ui(root / "web", fatal=True)
     assert acquired == []
     assert _events(root) == []
+
+
+@pytest.mark.platforms("posix")
+def test_current_dist_needs_no_lock_or_write_on_a_read_only_tree(tmp_path, monkeypatch):
+    """A current dist returns before the lock is opened, so a read-only release starts."""
+    use_host_node_as_pm_node(monkeypatch)
+    web, dist = _make_web_dir(tmp_path)
+    dist.mkdir(parents=True)
+    (dist / "index.html").write_text("current", encoding="utf-8")
+    stamp_product(tmp_path, "web", dist)
+    assert not _web_ui_build_needed(web)
+
+    tree = sorted(tmp_path.rglob("*"))
+    os.chmod(tmp_path, 0o555)
+    for path in sorted(tmp_path.rglob("*"), key=lambda p: len(p.parts), reverse=True):
+        os.chmod(path, 0o444 if path.is_file() else 0o555)
+    try:
+        assert _build_web_ui(web, fatal=True)
+        assert _build_web_ui(web, fatal=False)
+        assert not (tmp_path / ".web_ui_build.lock").exists()
+        assert sorted(tmp_path.rglob("*")) == tree
+    finally:
+        os.chmod(tmp_path, 0o755)
+        for path in sorted(tmp_path.rglob("*"), key=lambda p: len(p.parts)):
+            os.chmod(path, 0o755 if path.is_dir() else 0o644)
