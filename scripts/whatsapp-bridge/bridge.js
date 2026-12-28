@@ -569,7 +569,8 @@ async function startSocket() {
                 : 'Run `hermes update`, or pin a current build with whatsapp.web_version in config.yaml and restart the gateway.'));
             }
           } else {
-            console.log(`⚠️  Connection closed (reason: ${reason}). Reconnecting in ${Math.round(delayMs / 1000)}s...`);
+            const wait = delayMs >= 1000 ? `${Math.round(delayMs / 1000)}s` : `${delayMs}ms`;
+            console.log(`⚠️  Connection closed (reason: ${reason}). Reconnecting in ${wait}...`);
           }
         }
         scheduleReconnect(delayMs);

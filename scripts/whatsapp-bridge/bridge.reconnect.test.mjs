@@ -269,4 +269,30 @@ const tick = () => new Promise(resolve => setImmediate(resolve));
   assert.equal(backoff.onClose(515).delayMs, 1000);
 }
 
+// A socket that had been open for healthyOpenMs and is closed by the server with 428, 408 or
+// 500 retries at fastMs; a flap under the threshold and a 405 keep the base delay.
+{
+  let t = 0;
+  const backoff = createCloseBackoff({ baseMs: 3000, healthyOpenMs: 60000, fastMs: 250, now: () => t });
+  backoff.onOpen();
+  t = 60000;
+  assert.deepEqual(backoff.onClose(428), { delayMs: 250, refused: 0, hint: false });
+  backoff.onOpen();
+  t += 60000;
+  assert.equal(backoff.onClose(408).delayMs, 250);
+  backoff.onOpen();
+  t += 60000;
+  assert.equal(backoff.onClose(500).delayMs, 250, 'a server error after a healthy open is the fast path too');
+  backoff.onOpen();
+  t += 59999;
+  assert.equal(backoff.onClose(428).delayMs, 3000, 'a close under the healthy threshold keeps baseMs');
+  backoff.onOpen();
+  t += 59999;
+  assert.equal(backoff.onClose(500).delayMs, 3000, 'a server error under the healthy threshold keeps baseMs');
+  backoff.onOpen();
+  t += 60000;
+  assert.equal(backoff.onClose(405).delayMs, 3000, '405 keeps its own backoff');
+  assert.equal(backoff.onClose(428).delayMs, 3000, 'a close without an open keeps baseMs');
+}
+
 console.log('bridge.reconnect.test.mjs: all assertions passed');
