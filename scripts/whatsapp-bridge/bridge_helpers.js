@@ -803,15 +803,27 @@ export function createVersionSelector({ override = null, fetchers = [], fallback
  * WhatsApp Web build) repeats on every immediate retry, so consecutive 405s back off exponentially
  * up to `maxMs` instead of reconnecting every 3s forever; any other close or an open connection
  * resets the streak. A 405 is never a logout: the session stays on disk.
+ *
+ * A connection that had been open for `healthyOpenMs` and is then closed by the server with 408
+ * (timed out), 428 (connection closed) or 500 (server error) is the routine WhatsApp server-side
+ * close, not a refusal: the socket had been healthy, so retry after `fastMs` instead of the full
+ * `baseMs`. A close sooner than that after opening is a real flap and keeps `baseMs`, which is
+ * what stops a fast reconnect loop when the server keeps dropping new connections.
  */
-export function createCloseBackoff({ baseMs = 3000, maxMs = 300000, hintAfter = 3 } = {}) {
+export function createCloseBackoff({ baseMs = 3000, maxMs = 300000, hintAfter = 3,
+  healthyOpenMs = 60000, fastMs = 250, now = Date.now } = {}) {
   let refused = 0;
+  let openedAt = null;
   return {
-    onOpen() { refused = 0; },
+    onOpen() { refused = 0; openedAt = now(); },
     onClose(reason) {
+      const openMs = openedAt === null ? 0 : now() - openedAt;
+      openedAt = null;
       if (reason !== 405) {
         refused = 0;
-        return { delayMs: reason === 515 ? 1000 : baseMs, refused, hint: false };
+        const healthy = openMs >= healthyOpenMs
+          && (reason === 408 || reason === 428 || reason === 500);
+        return { delayMs: reason === 515 ? 1000 : healthy ? fastMs : baseMs, refused, hint: false };
       }
       refused += 1;
       return { delayMs: Math.min(baseMs * 2 ** (refused - 1), maxMs), refused, hint: refused >= hintAfter };
