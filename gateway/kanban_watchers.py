@@ -207,62 +207,20 @@ class GatewayKanbanWatchersMixin:
                 logger.warning("kanban notifier: artifact upload (%s) failed: %s", path, exc)
 
     def _kanban_dispatcher_boot(self) -> Optional[tuple]:
-        """Resolve config, kanban_db and the singleton lock; None when the dispatcher must not run.
+        """Retired kanban dispatcher: always refuses to start.
 
-        Config is read once at boot (restart to apply), except the auto-decompose
-        toggle which is re-read every tick. The env var is an escape hatch to
-        disable without editing YAML.
+        yaanban is the only card surface now (yaanban_* tools), so neither
+        ``kanban.dispatch_in_gateway`` nor the old env override can start the
+        embedded watcher.
         """
-        try:
-            from hermes_cli.config import load_config as _load_config
-        except Exception:
-            logger.warning("kanban dispatcher: config loader unavailable; disabled")
-            return None
-        env_override = os.environ.get("HERMES_KANBAN_DISPATCH_IN_GATEWAY", "").strip().lower()
-        if env_override in {"0", "false", "no", "off"}:
-            logger.info("kanban dispatcher: disabled via HERMES_KANBAN_DISPATCH_IN_GATEWAY env")
-            return None
-        try:
-            cfg = _load_config()
-        except Exception as exc:
-            logger.warning("kanban dispatcher: cannot load config (%s); disabled", exc)
-            return None
-        kanban_cfg = cfg.get("kanban", {}) if isinstance(cfg, dict) else {}
-        if not kanban_cfg.get("dispatch_in_gateway", True):
-            logger.info("kanban dispatcher: disabled via config kanban.dispatch_in_gateway=false")
-            return None
-        try:
-            from hermes_cli import kanban_db as _kb
-        except Exception:
-            logger.warning("kanban dispatcher: kanban_db not importable; dispatcher disabled")
-            return None
-
-        # Single-dispatcher backstop (see _acquire_singleton_lock). The lock
-        # lives at the machine-global kanban root, so it serialises ALL gateways.
-        self._kanban_dispatcher_lock_handle = None
-        _lock_path = _kb.kanban_home() / "kanban" / ".dispatcher.lock"
-        _lock_handle, _lock_state = _acquire_singleton_lock(_lock_path)
-        if _lock_state == "contended":
-            logger.info("kanban dispatcher: another gateway already holds the dispatcher "
-                        "lock (%s); this gateway will NOT dispatch.", _lock_path)
-            return None
-        if _lock_state == "held":
-            self._kanban_dispatcher_lock_handle = _lock_handle  # hold for process lifetime
-            logger.info("kanban dispatcher: holding singleton dispatcher lock (%s)", _lock_path)
-        else:
-            logger.warning("kanban dispatcher: advisory lock unavailable at %s; proceeding "
-                           "on config control alone.", _lock_path)
-        return _load_config, _kb, kanban_cfg
+        logger.warning(
+            "kanban dispatcher: kanban is removed; refusing to start the embedded dispatcher. "
+            "yaanban is the board of record (/opt/hermes_prod/state/yaanban.db, via the yaanban_* tools)."
+        )
+        return None
 
     async def _kanban_dispatcher_watcher(self) -> None:
-        """Embedded kanban dispatcher — one tick every `dispatch_interval_seconds`.
-
-        Gated by `kanban.dispatch_in_gateway` (default True); when false the
-        loop exits and an external `hermes kanban daemon` is expected. Each
-        tick runs :func:`kanban_db_dispatch.dispatch_once` in a thread; one tick's
-        failure never stops the next. Shutdown: ``self._running`` is checked
-        between ticks and the in-flight ``to_thread`` returns on its own.
-        """
+        """Embedded kanban dispatcher — retired: ``_kanban_dispatcher_boot`` always refuses."""
         boot = self._kanban_dispatcher_boot()
         if boot is None:
             return

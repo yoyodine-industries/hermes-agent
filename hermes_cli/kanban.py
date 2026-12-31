@@ -32,7 +32,7 @@ from hermes_cli.kanban_boards import _dispatch_boards
 from hermes_cli.kanban_ops import (
     _cmd_daemon, _kanban_config, _cmd_dispatch, _cmd_gc, _cmd_repair, _cmd_tail, _cmd_watch,
 )
-from hermes_cli.kanban_parser import build_parser
+from hermes_cli.kanban_parser import KANBAN_REMOVED_MESSAGE, build_parser
 
 
 # --- Flag parsing helpers ---
@@ -137,7 +137,17 @@ def _check_dispatcher_presence(hermes_home: Optional[Path] = None) -> tuple[bool
 # --- Command dispatch ---
 
 def kanban_command(args: argparse.Namespace) -> int:
-    """Entry point from ``hermes kanban …``; returns a shell-style exit code."""
+    """Entry point from ``hermes kanban …``; returns a shell-style exit code.
+
+    Kanban is retired: always refuse, name yaanban as the board of record, and
+    exit non-zero. Kept registered so callers get this message, not "unknown
+    command".
+    """
+    print(KANBAN_REMOVED_MESSAGE, file=sys.stderr)
+    return 1
+
+
+def _kanban_command_legacy(args: argparse.Namespace) -> int:
     action = getattr(args, "kanban_action", None)
     if not action:
         parser = getattr(args, "_kanban_parser", None)
@@ -1368,6 +1378,11 @@ Read-only commands are safe while an agent is running.\
 
 
 def run_slash(rest: str) -> str:
+    """``/kanban …`` is retired too: refuse with the same yaanban pointer."""
+    return KANBAN_REMOVED_MESSAGE
+
+
+def _run_slash_legacy(rest: str) -> str:
     """Execute a ``/kanban …`` string (``rest`` = everything after ``/kanban``) and return captured
     stdout/stderr. Shared by the interactive CLI and the gateway so formatting is identical."""
     import io

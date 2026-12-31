@@ -1309,7 +1309,7 @@ _TOOLS = (
     ("kanban_unblock", KANBAN_UNBLOCK_SCHEMA, _handle_unblock, "▶"),
     ("kanban_link", KANBAN_LINK_SCHEMA, _handle_link, "🔗"))
 
-for _name, _sch, _handler, _emoji in _TOOLS:
-    _gate = _check_kanban_orchestrator_mode if _name in _ORCHESTRATOR_TOOLS else _check_kanban_mode
-    registry.register(name=_name, toolset="kanban", schema=_sch, handler=_handler, emoji=_emoji,
-                      check_fn=_gate)
+# Kanban is retired fleet-wide: these tools are deliberately NOT registered.
+# yaanban (yaanban_* tools; /opt/hermes_prod/state/yaanban.db) is the board of
+# record. The handlers and schemas above stay only until the follow-up deletion
+# of the kanban modules.

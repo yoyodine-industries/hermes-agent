@@ -9,6 +9,7 @@ records and arguments is the order argparse renders in ``--help``.
 from __future__ import annotations
 
 import argparse
+import sys
 
 from hermes_cli import kanban_db as kb
 from hermes_cli import kanban_db_dispatch as kbd
@@ -454,24 +455,36 @@ _SPECS = [
 ]
 
 
+KANBAN_REMOVED_MESSAGE = (
+    "kanban is removed: the kanban card system has been retired. "
+    "yaanban is the board of record (/opt/hermes_prod/state/yaanban.db), "
+    "reached only via the yaanban_* tools."
+)
+
+
+class _RetiredKanbanParser(argparse.ArgumentParser):
+    """Accept any ``hermes kanban …`` invocation without parsing old subcommands."""
+
+    def parse_known_args(self, args=None, namespace=None):
+        namespace = namespace if namespace is not None else argparse.Namespace()
+        for key, value in self._defaults.items():
+            setattr(namespace, key, value)
+        namespace.kanban_args = list(sys.argv[1:] if args is None else args)
+        return namespace, []
+
+
 def build_parser(parent_subparsers: argparse._SubParsersAction) -> argparse.ArgumentParser:
-    """Attach the ``kanban`` subcommand tree; returns the ``kanban`` parser."""
+    """Attach the retired ``kanban`` subcommand so callers get a clear refusal.
+
+    The command stays registered (instead of argparse's "unknown command") but
+    every invocation is captured and rejected by ``kanban_command`` / ``run_slash``.
+    """
     kanban_parser = parent_subparsers.add_parser(
         "kanban",
-        help="Multi-profile collaboration board (tasks, links, comments)",
-        description="Durable SQLite-backed task board shared across Hermes profiles. "
-                    "Tasks are claimed atomically, can depend on other tasks, and "
-                    "are executed by a named profile in an isolated workspace. "
-                    "See https://hermes-agent.nousresearch.com/docs/user-guide/features/kanban.",
+        help="Removed — kanban is retired; yaanban is the board of record (yaanban_* tools)",
+        description=KANBAN_REMOVED_MESSAGE,
+        add_help=False,
     )
-    # --board scopes every subcommand to one board's DB; when omitted the
-    # resolution is HERMES_KANBAN_BOARD, then the persisted current-board
-    # file, then "default" (kanban_db.get_current_board()).
-    kanban_parser.add_argument("--board", default=None, metavar="<slug>",
-                               help="Board slug to operate on. Defaults to the current board (set "
-                                    "via `hermes kanban boards switch <slug>` or the "
-                                    "HERMES_KANBAN_BOARD env var). Use `hermes kanban boards "
-                                    "list` to see all boards.")
-    _add_commands(kanban_parser.add_subparsers(dest="kanban_action"), _SPECS)
+    kanban_parser.__class__ = _RetiredKanbanParser
     kanban_parser.set_defaults(_kanban_parser=kanban_parser)
     return kanban_parser

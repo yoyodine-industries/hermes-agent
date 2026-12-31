@@ -215,6 +215,28 @@ class TestResolveToolsetIncludeRegistry:
     def test_registry_only_toolset_static_view_is_empty(self):
         assert resolve_toolset("__definitely_not_a_real_toolset__", include_registry=False) == []
 
+class TestKanbanRemoved:
+    """Operator order: kanban is retired; yaanban is the only card surface."""
+
+    def test_kanban_toolset_not_registered(self):
+        assert "kanban" not in TOOLSETS
+        assert validate_toolset("kanban") is False
+
+    def test_no_kanban_tools_in_core_or_bundles(self):
+        assert not [t for t in TOOLSETS["hermes-cli"]["tools"]
+                    if t.startswith("kanban_")]
+        for name in ("hermes-cli", "hermes-api-server", "coding", "hermes-acp"):
+            assert not [t for t in resolve_toolset(name, include_registry=False)
+                        if t.startswith("kanban_")], name
+
+    def test_kanban_tools_module_does_not_register(self):
+        from tools import kanban_tools  # noqa: F401  (import must be side-effect free)
+        from tools.registry import registry
+
+        assert registry.get_toolset_for_tool("kanban_show") is None
+        assert registry.get_toolset_for_tool("kanban_create") is None
+
+
 class TestResolveToolsetMemo:
     """Measured-work pins for the generation-keyed resolution memo."""
 
